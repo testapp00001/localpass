@@ -1032,7 +1032,10 @@ pub fn browser_client_remove(app: AppHandle, id: String) -> CmdResult<()> {
     let broker = app
         .try_state::<crate::broker::BrokerState>()
         .ok_or("the browser connection is not running")?;
-    broker.forget_client(&id).map_err(err)
+    // Its connections are closed even when this fails; it stays listed so the user can retry.
+    broker.forget_client(&id).map_err(|e| {
+        format!("Could not save the change ({e}). Its connection was closed, but it is still paired: try again.")
+    })
 }
 
 /// The user's answer to "a browser wants to connect" and to "replace what is saved?". False when

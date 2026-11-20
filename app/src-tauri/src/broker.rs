@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +29,34 @@ pub struct ClientFile {
     clients: Mutex<BTreeMap<String, ClientRecord>>,
     /// The file existed but could not be read: the first save keeps a copy of it (RA-5).
     unreadable: AtomicBool,
+    /// Writes the file (a seam for tests: a failing writer).
+    write: Box<WriteFile>,
+}
+
+type WriteFile = dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync;
+
+/// Replaces `path` with `bytes` as one step: a temporary file in the same folder is written and
+/// flushed to disk, then renamed over the old file. On any error the old file is untouched.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        // The rename itself reaches the disk with the folder (best effort).
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 impl ClientFile {
@@ -64,24 +92,44 @@ impl ClientFile {
             protector,
             clients: Mutex::new(clients),
             unreadable: AtomicBool::new(unreadable),
+            write: Box::new(write_atomically),
         }
     }
 
+    #[cfg(test)]
+    fn with_writer(mut self, write: Box<WriteFile>) -> Self {
+        self.write = write;
+        self
+    }
+
+    /// Writes `clients` as the new file. Callers change their map in memory only after this
+    /// succeeded, so memory and file always agree.
     fn save(&self, clients: &BTreeMap<String, ClientRecord>) -> io::Result<()> {
         let list: Vec<&ClientRecord> = clients.values().collect();
-        let plain = serde_json::to_vec(&list).map_err(io::Error::other)?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&list).map_err(io::Error::other)?);
         let blob = self
             .protector
             .protect(CLIENTS_PURPOSE, &plain)
             .map_err(io::Error::other)?;
-        if self.unreadable.swap(false, Ordering::SeqCst) {
+        if self.unreadable.load(Ordering::SeqCst) {
             // A file we could not read is about to be replaced (the next pairing). A later start, or a
             // person, may still be able to use it, so keep the bytes.
             let _ = std::fs::copy(&self.path, self.path.with_extension("unreadable"));
         }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, &self.path)
+        (self.write)(&self.path, &blob)?;
+        self.unreadable.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Applies `change` to a copy of the clients, writes that, and only then makes it the clients
+    /// in memory. On a write error nothing changes.
+    fn update(&self, change: impl FnOnce(&mut BTreeMap<String, ClientRecord>)) -> io::Result<()> {
+        let mut clients = self.clients.lock().expect("clients");
+        let mut next = clients.clone();
+        change(&mut next);
+        self.save(&next)?;
+        *clients = next;
+        Ok(())
     }
 }
 
@@ -91,15 +139,21 @@ impl ClientStore for ClientFile {
     }
 
     fn insert(&self, record: ClientRecord) -> io::Result<()> {
-        let mut clients = self.clients.lock().expect("clients");
-        clients.insert(record.id.clone(), record);
-        self.save(&clients)
+        self.update(|clients| {
+            clients.insert(record.id.clone(), record);
+        })
     }
 
+    /// B-3: the client stays (in memory and in the file) unless the new file was written, so a
+    /// failed removal is visible and can be tried again; [`BrokerState::forget_client`] still
+    /// closes its connections.
     fn remove(&self, id: &str) -> io::Result<()> {
-        let mut clients = self.clients.lock().expect("clients");
-        clients.remove(id);
-        self.save(&clients)
+        if !self.clients.lock().expect("clients").contains_key(id) {
+            return Ok(());
+        }
+        self.update(|clients| {
+            clients.remove(id);
+        })
     }
 
     fn list(&self) -> Vec<ClientRecord> {
@@ -112,14 +166,19 @@ impl ClientStore for ClientFile {
     }
 
     fn touch(&self, id: &str, now_ms: u64) {
-        let mut clients = self.clients.lock().expect("clients");
-        let Some(client) = clients.get_mut(id) else {
-            return;
-        };
-        // Written at most once a minute: the timestamp is only for the settings list.
-        if now_ms.saturating_sub(client.last_used_ms) > 60_000 {
-            client.last_used_ms = now_ms;
-            let _ = self.save(&clients);
+        let due = self
+            .clients
+            .lock()
+            .expect("clients")
+            .get(id)
+            // Written at most once a minute: the timestamp is only for the settings list.
+            .is_some_and(|client| now_ms.saturating_sub(client.last_used_ms) > 60_000);
+        if due {
+            let _ = self.update(|clients| {
+                if let Some(client) = clients.get_mut(id) {
+                    client.last_used_ms = now_ms;
+                }
+            });
         }
     }
 }
@@ -700,10 +759,20 @@ impl BrokerState {
     /// Forgets a paired client and ends its open connections at once: a browser that was
     /// removed must not keep using the session it already had.
     pub fn forget_client(&self, id: &str) -> io::Result<()> {
-        self.host.clients().remove(id)?;
-        self.broker.revoke(id);
-        Ok(())
+        forget(self.host.clients(), id, |id| self.broker.revoke(id))
     }
+}
+
+/// Removes a client from the store and always revokes it (closes its connections and drops its
+/// prompts), also when the store could not be written (B-3). The write error is returned so the
+/// user sees it and can try again; the client is then still listed, in memory and in the file.
+fn forget(store: &dyn ClientStore, id: &str, revoke: impl FnOnce(&str)) -> io::Result<()> {
+    let removed = store.remove(id);
+    revoke(id);
+    if let Err(e) = &removed {
+        warn!(error = %e, "could not save that a browser or provider was forgotten");
+    }
+    removed
 }
 
 /// A paired client as the settings page shows it.
@@ -770,6 +839,55 @@ mod tests {
         assert_eq!(w.view(), v4);
         // Removing twice changes nothing but the version.
         assert_eq!(w.remove(firefox).name, None);
+    }
+
+    /// B-3: a removal whose file cannot be written leaves memory and file as they were, still
+    /// revokes the client, reports the error, and a retry works.
+    #[test]
+    fn a_failed_removal_keeps_memory_and_file_in_step_and_still_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.bin");
+        let protector = lp_engine::platform_protector();
+        let failing = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let failing = failing.clone();
+            Box::new(move |path: &Path, bytes: &[u8]| {
+                if failing.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("disk full"));
+                }
+                write_atomically(path, bytes)
+            })
+        };
+        let file = ClientFile::load(path.clone(), protector.clone()).with_writer(writer);
+        file.insert(record("c1")).unwrap();
+        file.insert(record("c2")).unwrap();
+
+        failing.store(true, Ordering::SeqCst);
+        let mut revoked = Vec::new();
+        let result = forget(&file, "c1", |id| revoked.push(id.to_string()));
+        assert_eq!(result.unwrap_err().to_string(), "disk full");
+        assert_eq!(revoked, ["c1"], "the open connections are closed anyway");
+        // Memory and file agree: c1 is still there, and listed after a restart.
+        assert!(file.get("c1").is_some());
+        let on_disk = ClientFile::load(path.clone(), protector.clone());
+        assert_eq!(on_disk.list().len(), 2);
+        assert!(on_disk.get("c1").is_some());
+        // A failed pairing does not change memory either.
+        assert!(file.insert(record("c3")).is_err());
+        assert!(file.get("c3").is_none());
+
+        // The retry succeeds and sticks.
+        failing.store(false, Ordering::SeqCst);
+        let mut revoked = Vec::new();
+        forget(&file, "c1", |id| revoked.push(id.to_string())).unwrap();
+        assert_eq!(revoked, ["c1"]);
+        assert!(file.get("c1").is_none());
+        let on_disk = ClientFile::load(path.clone(), protector);
+        assert!(on_disk.get("c1").is_none());
+        assert!(on_disk.get("c2").is_some());
+        assert!(!path.with_extension("tmp").exists());
+        // Forgetting one that is already gone is fine.
+        forget(&file, "c1", |_| {}).unwrap();
     }
 
     /// RA-5: pairing after a failed read must not destroy the unreadable file.

@@ -50,10 +50,17 @@ impl ClientBook for AppClients {
             .filter(|client| client.kind == ClientKind::Provider)
             .map(|client| client.id)
             .collect();
+        // Every one is revoked even if saving one removal fails; the first error is reported.
+        let mut first_error = None;
         for id in &providers {
-            broker.forget_client(id)?;
+            if let Err(e) = broker.forget_client(id) {
+                first_error.get_or_insert(e);
+            }
         }
-        Ok(providers.len())
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(providers.len()),
+        }
     }
 }
 

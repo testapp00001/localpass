@@ -5,6 +5,7 @@
 mod android;
 #[cfg(desktop)]
 mod applog;
+mod autolock;
 mod broker;
 mod clipboard;
 mod commands;
@@ -21,12 +22,14 @@ mod native_messaging;
 mod prompt_window;
 #[cfg(desktop)]
 mod qr;
+#[cfg(any(windows, target_os = "linux"))]
+mod session_watch;
 mod settings;
 mod windows_passkeys;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lp_engine::{Engine, EngineEvent, PairingRequest, VaultStatus};
 use lp_sync::service::SyncEvent;
@@ -40,12 +43,18 @@ pub struct AppState {
     pub engine: Engine,
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
-    pub last_activity: Mutex<Instant>,
+    pub last_activity: Mutex<autolock::Activity>,
 }
 
 impl AppState {
+    /// Something the user did, or an unlock of any kind: the idle time starts again.
     pub fn touch(&self) {
-        *self.last_activity.lock().expect("activity") = Instant::now();
+        *self.last_activity.lock().expect("activity") = autolock::Activity::now();
+    }
+
+    /// Time since [`AppState::touch`], suspended time included (see `autolock.rs`).
+    pub fn idle(&self) -> Duration {
+        self.last_activity.lock().expect("activity").idle()
     }
 
     pub fn settings(&self) -> Settings {
@@ -316,6 +325,9 @@ fn start_background(app: &AppHandle, engine: Engine) {
                     if let EngineEvent::VaultReplaced { old_device, .. } = &ev {
                         vault_replaced(&handle, old_device);
                     }
+                    if let EngineEvent::Status(status) = &ev {
+                        vault_status_changed(&handle, *status);
+                    }
                     if let Some(ui) = ui_event(ev) {
                         let _ = handle.emit("lp-event", ui);
                     }
@@ -340,28 +352,68 @@ fn start_background(app: &AppHandle, engine: Engine) {
         }
     });
 
-    // Auto-lock after inactivity.
+    // Auto-lock after inactivity (suspended time counts, see autolock.rs).
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut was_unlocked = handle.state::<AppState>().engine.status() == VaultStatus::Unlocked;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let state = handle.state::<AppState>();
+            let unlocked = state.engine.status() == VaultStatus::Unlocked;
             let minutes = state.settings().auto_lock_minutes;
-            if minutes == 0 || state.engine.status() != VaultStatus::Unlocked {
-                continue;
+            match autolock::tick(unlocked, was_unlocked, minutes, state.idle()) {
+                autolock::Tick::Nothing => {}
+                autolock::Tick::CountUnlock => state.touch(),
+                autolock::Tick::Lock => {
+                    info!("auto-locking after inactivity");
+                    state.engine.lock();
+                }
             }
-            let idle = state.last_activity.lock().expect("activity").elapsed();
-            if idle >= Duration::from_secs(u64::from(minutes) * 60) {
-                info!("auto-locking after inactivity");
-                state.engine.lock();
-            }
+            was_unlocked = state.engine.status() == VaultStatus::Unlocked;
+            // As before: only with an auto-lock time ("Never" keeps the vault open in the
+            // background too).
             #[cfg(target_os = "android")]
-            if android::background_for().is_some_and(|d| d >= android::BACKGROUND_LOCK) {
+            if was_unlocked
+                && minutes != 0
+                && android::background_for().is_some_and(|d| d >= android::BACKGROUND_LOCK)
+            {
                 info!("locking: app is in the background");
                 state.engine.lock();
             }
         }
     });
+}
+
+/// Every change of the vault's status, from any path (the unlock screen, a browser's Windows Hello
+/// unlock, the tray, auto-lock, screen lock, a recovery):
+/// * an unlock counts as activity, so the idle timer starts from it (B-2);
+/// * a lock clears what LocalPass copied, if it is still on the clipboard (L-16).
+fn vault_status_changed(app: &AppHandle, status: VaultStatus) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if status == VaultStatus::Unlocked {
+        state.touch();
+    } else if state.engine.status() != VaultStatus::Unlocked {
+        // Checked again: an unlock (and a new copy) may have followed this event already.
+        clipboard::clear_ours_now();
+    }
+}
+
+/// The screen was locked, or the computer goes to sleep or woke up (desktop, L-8).
+#[cfg(any(windows, target_os = "linux"))]
+fn session_event(app: &AppHandle, event: autolock::SessionEvent) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let unlocked = state.engine.status() == VaultStatus::Unlocked;
+    let minutes = state.settings().auto_lock_minutes;
+    if autolock::lock_for(event, unlocked, minutes, state.idle()) {
+        info!(?event, "locking the vault");
+        state.engine.lock();
+        // Now, not only from the status event: the computer may be asleep before that runs.
+        clipboard::clear_ours_now();
+    }
 }
 
 #[cfg(desktop)]
@@ -518,12 +570,17 @@ pub fn run() {
                 engine: engine.clone(),
                 settings: Mutex::new(loaded),
                 data_dir: dir,
-                last_activity: Mutex::new(Instant::now()),
+                last_activity: Mutex::new(autolock::Activity::now()),
             });
             broker::start(&handle, engine.clone(), &broker_dir, protector);
             #[cfg(windows)]
             windows_passkeys::start(&handle, engine.clone());
             start_background(&handle, engine);
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let app = handle.clone();
+                session_watch::start(std::sync::Arc::new(move |event| session_event(&app, event)));
+            }
             #[cfg(desktop)]
             setup_tray(app)?;
             if !std::env::args().any(|a| a == "--minimized") {
@@ -629,8 +686,8 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building LocalPass")
-        .run(|app, event| {
-            if let RunEvent::ExitRequested { api, code, .. } = event {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, code, .. } => {
                 // Keep running in the tray when the last window closes; explicit quit passes a code.
                 if code.is_none()
                     && app.state::<AppState>().settings().close_to_tray
@@ -639,5 +696,11 @@ pub fn run() {
                     api.prevent_exit();
                 }
             }
+            // Every orderly quit (tray Quit, the last window closed without close-to-tray) ends
+            // here: what LocalPass copied does not outlive it (L-16).
+            RunEvent::Exit => {
+                clipboard::clear_ours_now();
+            }
+            _ => {}
         });
 }
