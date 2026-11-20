@@ -186,7 +186,8 @@ pub struct RecoveryStatus {
     pub archives: Vec<RecoveryArchive>,
     /// Unlocked only: the vault this one was recovered from.
     pub recovered_from: Option<RecoveredFrom>,
-    /// Unlocked only: the source's other devices (task 3b marks those that rejoined).
+    /// Unlocked only: the source's other devices, `outstanding` or `rejoined` (a valid
+    /// `DeviceRejoined` record of that old device names a current member).
     pub outstanding_devices: Vec<RecoveryDevice>,
 }
 
@@ -267,7 +268,7 @@ pub(crate) struct Hooks {
 }
 
 /// How a commit stopped.
-enum Abort {
+pub(crate) enum Abort {
     /// Nothing changed (the staged generation, if any, was removed); the source is unfrozen.
     Clean(EngineError),
     /// Tests: stopped as if the process died; the source stays frozen.
@@ -299,7 +300,7 @@ impl Engine {
         *self.inner.hooks.lock().expect("hooks") = hooks;
     }
 
-    fn hook(&self, step: Step) -> Option<Action> {
+    pub(crate) fn hook(&self, step: Step) -> Option<Action> {
         #[cfg(test)]
         {
             let h = self.inner.hooks.lock().expect("hooks");
@@ -313,7 +314,7 @@ impl Engine {
     }
 
     /// A `Fail` or `Crash` hook at `step` as an abort.
-    fn stop_at(&self, step: Step) -> std::result::Result<(), Abort> {
+    pub(crate) fn stop_at(&self, step: Step) -> std::result::Result<(), Abort> {
         match self.hook(step) {
             Some(Action::Fail) => Err(Abort::Clean(EngineError::Invalid(format!(
                 "injected failure at {step:?}"
@@ -323,7 +324,7 @@ impl Engine {
         }
     }
 
-    fn sync_drain(&self) -> Duration {
+    pub(crate) fn sync_drain(&self) -> Duration {
         #[cfg(test)]
         if let Some(t) = self.inner.hooks.lock().expect("hooks").drain {
             return t;
@@ -331,7 +332,7 @@ impl Engine {
         SYNC_DRAIN
     }
 
-    fn preview_ttl(&self) -> Duration {
+    pub(crate) fn preview_ttl(&self) -> Duration {
         #[cfg(test)]
         if let Some(t) = self.inner.hooks.lock().expect("hooks").ttl {
             return t;
@@ -344,7 +345,7 @@ impl Engine {
     }
 
     /// Recovery always makes a format 2 vault, so this build must treat format 2 as current.
-    fn ensure_recovery_target(&self) -> Result<()> {
+    pub(crate) fn ensure_recovery_target(&self) -> Result<()> {
         if self.inner.config.current_vault_format() != LOGICAL_VAULT_FORMAT {
             return Err(EngineError::Unsupported(
                 "recovery makes a format 2 vault, which this build does not use".into(),
@@ -647,16 +648,7 @@ impl Engine {
             OpVersion::V2,
             target,
         ));
-        *self.inner.store.write().expect("store") = replica.store_handle();
-        *self.inner.vault.write().expect("vault") = Some(new_ctx);
-        let old_session = guard.replace(session);
-        ctx.phase.store(PHASE_RETIRED, Ordering::SeqCst);
-        drop(guard);
-        drop(old_session);
-        // The archive is inert: no quick unlock, no network keys.
-        if let Err(e) = generation::strip_store(&ctx.replica.store()) {
-            warn!(error = %e, "could not tidy the recovery archive now; the next start does");
-        }
+        self.switch_to(guard, ctx, new_ctx, session);
         let report = RecoveryReport {
             new_vault_fingerprint: fingerprint(vault_id.as_bytes()),
             new_generation: target,
@@ -677,13 +669,42 @@ impl Engine {
             archived = ctx.generation,
             "vault replaced by recovery"
         );
+        self.emit_replaced(&ctx.vault_id, &vault_id);
+        Ok(report)
+    }
+
+    /// The in-process switch to a generation that was just activated: the store handle and ctx
+    /// become the new ones, `session` (unlocked with the new keys) becomes the session, the old
+    /// session is dropped (wiped), the old ctx is retired ([`EngineError::VaultReplaced`] for
+    /// anything still holding it) and the old generation, now an archive, loses `keys.quick`
+    /// and `keys.net`. `guard` is the session lock, held by the caller since its checks.
+    pub(crate) fn switch_to(
+        &self,
+        mut guard: std::sync::MutexGuard<'_, Option<Unlocked>>,
+        old: &Arc<VaultCtx>,
+        new_ctx: Arc<VaultCtx>,
+        session: Unlocked,
+    ) {
+        *self.inner.store.write().expect("store") = new_ctx.replica.store_handle();
+        *self.inner.vault.write().expect("vault") = Some(new_ctx);
+        let old_session = guard.replace(session);
+        old.phase.store(PHASE_RETIRED, Ordering::SeqCst);
+        drop(guard);
+        drop(old_session);
+        // The archive is inert: no quick unlock, no network keys.
+        if let Err(e) = generation::strip_store(&old.replica.store()) {
+            warn!(error = %e, "could not tidy the recovery archive now; the next start does");
+        }
+    }
+
+    /// The events after a switch: `VaultReplaced`, `Status(Unlocked)`, `VaultChanged`.
+    pub(crate) fn emit_replaced(&self, old_vault: &VaultId, new_vault: &VaultId) {
         self.emit(EngineEvent::VaultReplaced {
-            old_vault: ctx.vault_id.to_hex(),
-            new_vault: vault_id.to_hex(),
+            old_vault: old_vault.to_hex(),
+            new_vault: new_vault.to_hex(),
         });
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         self.emit(EngineEvent::VaultChanged);
-        Ok(report)
     }
 
     /// Builds generation `target` on disk and verifies it (steps 4 and 5).
@@ -848,6 +869,7 @@ impl Engine {
     /// Whether a recovery is in progress, the recovery archives on this device and, when
     /// unlocked, what this vault was recovered from and the source's other devices.
     pub fn recovery_status(&self) -> Result<RecoveryStatus> {
+        self.expire_survivor_review();
         let state = generation::load(&self.inner.config.data_dir)?;
         let ctx = self.ctx().ok();
         let frozen = ctx
@@ -864,7 +886,12 @@ impl Engine {
             })
             .collect();
         let latest = match ctx {
-            Some(_) => match self.with_session(|s, ctx| Ok(vault_recovery_record(s, ctx))) {
+            Some(_) => match self.with_session(|s, ctx| {
+                Ok(vault_recovery_record(s, ctx).map(|r| {
+                    let rejoined = crate::survivor::rejoined_devices(s, ctx, &r);
+                    (r, rejoined)
+                }))
+            }) {
                 Ok(r) => r,
                 Err(EngineError::Locked) => None,
                 Err(e) => return Err(e),
@@ -873,7 +900,7 @@ impl Engine {
         };
         let (recovered_from, outstanding_devices) = match latest {
             None => (None, Vec::new()),
-            Some(r) => {
+            Some((r, rejoined)) => {
                 let applied: BTreeMap<&[u8], u64> = r
                     .baseline
                     .iter()
@@ -886,7 +913,12 @@ impl Engine {
                     .map(|d| RecoveryDevice {
                         name: d.name.clone(),
                         platform: d.platform.clone(),
-                        status: "outstanding".into(),
+                        status: if rejoined.contains(d.device.as_bytes()) {
+                            "rejoined"
+                        } else {
+                            "outstanding"
+                        }
+                        .into(),
                         fingerprint: fingerprint(d.device.as_bytes()),
                         is_this_device: false,
                         applied_seq: applied.get(d.device.as_bytes()).copied().unwrap_or(0),
@@ -950,7 +982,7 @@ impl Engine {
 }
 
 /// A verified generation's replica, a session unlocked with its keys, and its network keys.
-type Verified = (Arc<Replica>, Unlocked, (Key32, NoiseKeypair));
+pub(crate) type Verified = (Arc<Replica>, Unlocked, (Key32, NoiseKeypair));
 
 /// Step 5: opens generation `path` with a new connection and checks everything a replacement
 /// must be. Returns its replica, a session unlocked with the new keys and the network keys.

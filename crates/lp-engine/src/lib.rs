@@ -21,6 +21,7 @@ pub mod recovery;
 pub mod secret;
 mod session;
 pub mod snapshot;
+pub mod survivor;
 pub mod webauthn_json;
 
 use std::collections::BTreeMap;
@@ -69,6 +70,10 @@ pub use secret::SecretServiceKeys;
 pub use secret::{
     DeviceSecretStore, FileSecretStore, KeyedProtector, LocalKeySource, LocalProtect,
     PlatformProtect, ProvidedSecret, platform_protector, protect_local, unprotect_local,
+};
+pub use survivor::{
+    SurvivorChange, SurvivorEffects, SurvivorNewVault, SurvivorPreview, SurvivorReport,
+    SurvivorSkipped, SurvivorThisVault,
 };
 
 use keys::{VaultKeys, meta};
@@ -240,6 +245,9 @@ pub(crate) struct Inner {
     next_request: AtomicU64,
     /// The one pending recovery preview (its secrets are wiped on drop).
     preview: Mutex<Option<recovery::Preview>>,
+    /// The one open survivor review (`survivor.rs`): its staged generation is rolled back and
+    /// its values wiped when it is dropped unused.
+    survivor: Mutex<Option<survivor::Review>>,
     /// Serializes read-modify-write of the `generations` state file.
     generations: Mutex<()>,
     #[cfg(test)]
@@ -272,6 +280,7 @@ impl Engine {
                 approvals: Mutex::new(BTreeMap::new()),
                 next_request: AtomicU64::new(1),
                 preview: Mutex::new(None),
+                survivor: Mutex::new(None),
                 generations: Mutex::new(()),
                 #[cfg(test)]
                 hooks: Mutex::new(recovery::Hooks::default()),
@@ -542,40 +551,23 @@ impl Engine {
                 "the vault's ops do not match its format".into(),
             ));
         }
-        let format_marker = format::encode(format);
         let salt: [u8; 16] = random_bytes()?;
-        let params = self.inner.config.kdf;
-        let kek = derive_kek(password, &salt, params)?;
-        let vault_blob = keys::seal_vault_keys(&kek, b"vault", &vault_id, &keys)?;
-        let ds = self.inner.secrets.load_or_create()?;
-        let net_blob = keys::seal_net(&ds, &vault_id, &me, &keys.nk, &keys.noise)?;
-        let params_cbor = cbor::to_vec(&params)?;
-        let proof_cbor = join_proof.map(cbor::to_vec).transpose()?;
+        let kek = derive_kek(password, &salt, self.inner.config.kdf)?;
         let handle = self.store_handle();
-        {
-            let mut store = handle.lock().expect("store");
-            store.append_batch(initial_ops, now_ms())?;
-            let mut entries: Vec<(&str, &[u8])> = vec![
-                (meta::GENESIS, genesis.as_bytes()),
-                (meta::DEVICE_ID, me.as_bytes()),
-                (meta::DEVICE_NAME, device_name.as_bytes()),
-                (meta::KDF_PARAMS, &params_cbor),
-                (meta::KDF_SALT, &salt),
-                (meta::KEYS_VAULT, &vault_blob),
-                (meta::KEYS_NET, &net_blob),
-            ];
-            if let Some(p) = &proof_cbor {
-                entries.push((META_JOIN_PROOF, p));
-            }
-            // A legacy vault has no marker (absent = legacy); every later format stores it in
-            // the same transaction as its keys and before the vault id that completes it.
-            if format != LEGACY_VAULT_FORMAT {
-                entries.push((format::META_VAULT_FORMAT, &format_marker));
-            }
-            // The vault id goes last: its presence marks a complete vault.
-            entries.push((meta::VAULT_ID, vault_id.as_bytes()));
-            store.meta_set_many(&entries)?;
-        }
+        self.write_new_vault(
+            &handle,
+            NewVault {
+                format,
+                vault_id,
+                genesis,
+                keys: &keys,
+                salt: &salt,
+                kek: &kek,
+                device_name,
+                initial_ops,
+                join_proof,
+            },
+        )?;
         let replica = Arc::new(Replica::open(handle, vault_id, genesis, me, op_version)?);
         let ctx = Arc::new(VaultCtx::new(
             vault_id,
@@ -595,6 +587,48 @@ impl Engine {
         let session = Unlocked::load(keys.vk, keys.sk, &replica, clock)?;
         *self.session() = Some(session);
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
+        Ok(())
+    }
+
+    /// Writes a new vault into `handle`'s store: its initial ops, then its keys and meta in one
+    /// transaction with the vault id last (its presence marks a complete vault). `keys.vault`
+    /// is sealed with `kek` (derived from the master password and `salt` with this engine's KDF
+    /// parameters), `keys.net` with the device secret. Used for the active generation
+    /// ([`Engine::persist_new_vault`]) and for a survivor's staged generation (`survivor.rs`).
+    pub(crate) fn write_new_vault(
+        &self,
+        handle: &Arc<Mutex<Store>>,
+        v: NewVault<'_>,
+    ) -> Result<()> {
+        let me = v.keys.sk.device_id();
+        let format_marker = format::encode(v.format);
+        let vault_blob = keys::seal_vault_keys(v.kek, b"vault", &v.vault_id, v.keys)?;
+        let ds = self.inner.secrets.load_or_create()?;
+        let net_blob = keys::seal_net(&ds, &v.vault_id, &me, &v.keys.nk, &v.keys.noise)?;
+        let params_cbor = cbor::to_vec(&self.inner.config.kdf)?;
+        let proof_cbor = v.join_proof.map(cbor::to_vec).transpose()?;
+        let mut store = handle.lock().expect("store");
+        store.append_batch(v.initial_ops, now_ms())?;
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            (meta::GENESIS, v.genesis.as_bytes()),
+            (meta::DEVICE_ID, me.as_bytes()),
+            (meta::DEVICE_NAME, v.device_name.as_bytes()),
+            (meta::KDF_PARAMS, &params_cbor),
+            (meta::KDF_SALT, v.salt),
+            (meta::KEYS_VAULT, &vault_blob),
+            (meta::KEYS_NET, &net_blob),
+        ];
+        if let Some(p) = &proof_cbor {
+            entries.push((META_JOIN_PROOF, p));
+        }
+        // A legacy vault has no marker (absent = legacy); every later format stores it in
+        // the same transaction as its keys and before the vault id that completes it.
+        if v.format != LEGACY_VAULT_FORMAT {
+            entries.push((format::META_VAULT_FORMAT, &format_marker));
+        }
+        // The vault id goes last: its presence marks a complete vault.
+        entries.push((meta::VAULT_ID, v.vault_id.as_bytes()));
+        store.meta_set_many(&entries)?;
         Ok(())
     }
 
@@ -658,6 +692,8 @@ impl Engine {
     /// discarded.
     pub fn lock(&self) {
         self.discard_preview();
+        // An open survivor review needs this session: it is rolled back first.
+        self.discard_survivor_review();
         let was = self.session().take();
         if was.is_some() {
             drop(was);
@@ -1783,6 +1819,19 @@ fn peer_status(p: PeerSnapshot, names: &BTreeMap<DeviceId, String>) -> PeerStatu
     }
 }
 
+/// What [`Engine::write_new_vault`] writes.
+pub(crate) struct NewVault<'a> {
+    format: u32,
+    vault_id: VaultId,
+    genesis: DeviceId,
+    keys: &'a VaultKeys,
+    salt: &'a [u8],
+    kek: &'a Key32,
+    device_name: &'a str,
+    initial_ops: &'a [SignedOp],
+    join_proof: Option<&'a [SignedOp]>,
+}
+
 /// The salt, KDF parameters and sealed key bundle `unlock` needs, from `ctx`'s own generation.
 fn unlock_meta(ctx: &VaultCtx) -> Result<(Vec<u8>, KdfParams, Vec<u8>)> {
     let store = ctx.replica.store();
@@ -1844,6 +1893,8 @@ mod format_tests;
 mod recovery_tests;
 #[cfg(test)]
 mod snapshot_tests;
+#[cfg(test)]
+mod survivor_tests;
 
 #[cfg(test)]
 mod legacy_items_tests {

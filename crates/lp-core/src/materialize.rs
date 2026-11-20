@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clock::OpTime;
 use crate::hlc::{Hlc, MAX_FUTURE_DRIFT_MS};
 use crate::ids::{DeviceId, FolderId, ItemId, OpRef};
-use crate::model::{DataOp, FieldValue, RecoveryRecord, keys};
+use crate::model::{DataOp, FieldValue, RecoveryRecord, RejoinRecord, keys};
 
 /// Total order for LWW: the op time's order key (HLC in format 1, Lamport counter in format 2;
 /// never format 2's wall time), then author and seq as tie-breakers.
@@ -173,6 +173,13 @@ pub struct RecoveryEntry {
     pub record: RecoveryRecord,
 }
 
+/// A [`DataOp::DeviceRejoined`] record and the op that carried it.
+#[derive(Clone, Debug)]
+pub struct RejoinEntry {
+    pub stamp: Stamp,
+    pub record: RejoinRecord,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VaultState {
     pub items: BTreeMap<ItemId, ItemState>,
@@ -187,6 +194,9 @@ pub struct VaultState {
     /// Snapshots do not carry them (a snapshot is content and provenance, see
     /// `crate::snapshot`).
     pub recoveries: BTreeMap<OpRef, RecoveryEntry>,
+    /// Rejoin records ([`DataOp::DeviceRejoined`], format 2 only), by the op that carried them.
+    /// Unverified here (the reader checks the signature); display only, never membership.
+    pub rejoins: BTreeMap<OpRef, RejoinEntry>,
 }
 
 impl VaultState {
@@ -276,6 +286,17 @@ impl VaultState {
                     );
                 }
             }
+            DataOp::DeviceRejoined { rejoin, .. } => {
+                if matches!(stamp.time, OpTime::Logical(_)) {
+                    self.rejoins.insert(
+                        stamp.op_ref(),
+                        RejoinEntry {
+                            stamp,
+                            record: rejoin.clone(),
+                        },
+                    );
+                }
+            }
             DataOp::Unknown => {}
         }
     }
@@ -285,10 +306,12 @@ impl VaultState {
         let folders = self.folders.values().map(|f| &f.stamp);
         let devices = self.devices.values().map(|d| &d.stamp);
         let recoveries = self.recoveries.values().map(|r| &r.stamp);
+        let rejoins = self.rejoins.values().map(|r| &r.stamp);
         items
             .chain(folders)
             .chain(devices)
             .chain(recoveries)
+            .chain(rejoins)
             .chain(self.purged.values())
     }
 
@@ -328,6 +351,7 @@ impl VaultState {
         self.devices.clear();
         self.out_of_range.clear();
         self.recoveries.clear();
+        self.rejoins.clear();
     }
 }
 

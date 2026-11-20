@@ -371,6 +371,15 @@ fn seal_data_op<T: Serialize>(
         }
         recovery.check()?;
     }
+    if let DataOp::DeviceRejoined { rejoin, .. } = op {
+        // Only a format 2 vault can be the target of a recovery.
+        if version != OpVersion::V2 {
+            return Err(CoreError::Invalid(
+                "a rejoin record goes only into a version 2 op".into(),
+            ));
+        }
+        rejoin.check()?;
+    }
     let plain = zeroize::Zeroizing::new(cbor::to_vec(op)?);
     if plain.len() > MAX_DATA_OP_LEN {
         return Err(CoreError::Invalid(format!(
