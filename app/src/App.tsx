@@ -112,6 +112,8 @@ export default function App() {
           break;
         case "vaultReplaced":
           window.dispatchEvent(new CustomEvent("lp-vault-replaced", { detail: { oldVault: e.oldVault, newVault: e.newVault } }));
+          toast("Vault replaced. Browser connections were closed and reconnect by themselves.", "info");
+          refresh();
           break;
         case "extensionPairingCancelled":
           // The program that asked gave up; there is nothing left to answer.

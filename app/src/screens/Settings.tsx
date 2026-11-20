@@ -8,6 +8,7 @@ import { StrengthMeter } from "../components/StrengthMeter";
 import { useToast } from "../components/Toaster";
 import { AndroidSetup } from "./AndroidSetup";
 import { BrowserExtension } from "./BrowserExtension";
+import { RecoverySection } from "./Recovery";
 import { WindowsPasskeys } from "./WindowsPasskeys";
 
 const RELEASES_URL = "https://github.com/testapp00001/localpass/releases";
@@ -21,7 +22,8 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-export function Settings({ info, onInfoChange, onOpenDuplicates }: { info: AppInfo; onInfoChange: () => void; onOpenDuplicates: () => void }) {
+/** `focus` scrolls to a section when the page opens (Devices links to "recovery"). */
+export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info: AppInfo; onInfoChange: () => void; onOpenDuplicates: () => void; focus?: "recovery" }) {
   const toast = useToast();
   const [s, setS] = useState<AppSettings>(info.settings);
   const [deviceName, setDeviceName] = useState(info.deviceName ?? "");
@@ -31,6 +33,11 @@ export function Settings({ info, onInfoChange, onOpenDuplicates }: { info: AppIn
   const desktop = info.platform !== "android";
 
   useEffect(() => setS(info.settings), [info.settings]);
+  useEffect(() => setDeviceName(info.deviceName ?? ""), [info.deviceName]);
+
+  useEffect(() => {
+    if (focus === "recovery") document.getElementById("vault-recovery")?.scrollIntoView({ block: "start" });
+  }, [focus]);
 
   const update = async (patch: Partial<AppSettings>) => {
     const next = { ...s, ...patch };
@@ -238,6 +245,8 @@ export function Settings({ info, onInfoChange, onOpenDuplicates }: { info: AppIn
           </Button>
         </div>
       </Section>
+
+      <RecoverySection info={info} onInfoChange={onInfoChange} />
 
       <Section title="Danger zone">
         <div className="flex items-center justify-between gap-4 px-4 py-3">
