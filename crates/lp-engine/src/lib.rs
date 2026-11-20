@@ -250,6 +250,10 @@ pub(crate) struct Inner {
     sync_paused: AtomicBool,
     approvals: Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
     next_request: AtomicU64,
+    /// The session generation (9.3b): grows on every unlock, lock and vault replacement, so an
+    /// approval given in one session can be told apart from the next one. Changed only while the
+    /// session lock is held (or the vault slot is being emptied).
+    session_generation: AtomicU64,
     /// The one pending recovery preview (its secrets are wiped on drop).
     preview: Mutex<Option<recovery::Preview>>,
     /// The one open survivor review (`survivor.rs`): its staged generation is rolled back and
@@ -287,6 +291,7 @@ impl Engine {
                 sync_paused: AtomicBool::new(false),
                 approvals: Mutex::new(BTreeMap::new()),
                 next_request: AtomicU64::new(1),
+                session_generation: AtomicU64::new(0),
                 preview: Mutex::new(None),
                 survivor: Mutex::new(None),
                 generations: Mutex::new(()),
@@ -396,6 +401,7 @@ impl Engine {
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 drop(guard.take());
+                self.session_changed();
                 self.inner.session.clear_poison();
                 self.emit(EngineEvent::Status(VaultStatus::Locked));
                 guard
@@ -422,6 +428,35 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.inner.config
+    }
+
+    /// Records that the session changed (unlocked, locked, replaced, or the vault left).
+    pub(crate) fn session_changed(&self) {
+        self.inner.session_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The session generation (9.3b): a number that changes on every unlock, lock and vault
+    /// replacement (not the vault generation on disk, see `generation.rs`). Whoever asks the user
+    /// to approve something records it with the question and accepts the answer only while it is
+    /// unchanged, so a dialog left open over a lock (or a replacement) can no longer approve.
+    pub fn session_generation(&self) -> u64 {
+        self.inner.session_generation.load(Ordering::SeqCst)
+    }
+
+    /// The session generation and the status read together (under the session lock), so an
+    /// unlock or lock cannot fall between the two reads.
+    pub fn session_state(&self) -> (u64, VaultStatus) {
+        let has_vault = self.inner.vault.read().expect("vault").is_some();
+        let guard = self.session();
+        let generation = self.session_generation();
+        let status = if !has_vault {
+            VaultStatus::NoVault
+        } else if guard.is_some() {
+            VaultStatus::Unlocked
+        } else {
+            VaultStatus::Locked
+        };
+        (generation, status)
     }
 
     pub fn status(&self) -> VaultStatus {
@@ -593,7 +628,11 @@ impl Engine {
             OpVersion::V2 => OpClock::Logical(LamportClock::new(0)),
         };
         let session = Unlocked::load(keys.vk, keys.sk, &replica, clock)?;
-        *self.session() = Some(session);
+        {
+            let mut guard = self.session();
+            *guard = Some(session);
+            self.session_changed();
+        }
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         Ok(())
     }
@@ -690,6 +729,7 @@ impl Engine {
                 return Err(EngineError::VaultReplaced);
             }
             *guard = Some(session);
+            self.session_changed();
         }
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         self.emit(EngineEvent::VaultChanged);
@@ -702,7 +742,14 @@ impl Engine {
         self.discard_preview(true);
         // An open survivor review needs this session: it is rolled back first.
         self.discard_survivor_review();
-        let was = self.session().take();
+        let was = {
+            let mut guard = self.session();
+            let was = guard.take();
+            if was.is_some() {
+                self.session_changed();
+            }
+            was
+        };
         if was.is_some() {
             drop(was);
             self.emit(EngineEvent::Status(VaultStatus::Locked));
@@ -803,6 +850,7 @@ impl Engine {
         self.stop_sync();
         self.lock();
         *self.inner.vault.write().expect("vault") = None;
+        self.session_changed();
         self.with_store(|s| s.wipe())?;
         self.inner.secrets.delete()?;
         self.emit(EngineEvent::Status(VaultStatus::NoVault));

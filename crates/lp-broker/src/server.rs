@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::check::{Action, Session, UnlockOutcome, UserCheck};
 use crate::clients::{ClientKind, ClientRecord, ClientStore};
 use crate::framing::{MAX_MESSAGE, read_message, read_message_timed, write_message};
 use crate::protocol::{
@@ -60,6 +61,10 @@ pub struct PairingPrompt {
     pub kind: ClientKind,
     /// Six digits, also shown by the client, so the user can tell the right request apart.
     pub code: String,
+    /// The check this approval is ([`Action::Pair`], no client id yet). It may be asked on a
+    /// locked vault: the host unlocks first, and the answer counts only in the session that
+    /// unlock opened (see [`crate::check::same_session`]).
+    pub check: UserCheck,
 }
 
 /// What a request would overwrite.
@@ -106,29 +111,40 @@ impl Default for Policy {
 
 /// The app side of the broker.
 ///
-/// The futures returned by `approve_pairing`, `unlock` and `verify_user` are dropped (not
-/// completed) when the client that caused them disconnects, so an implementation should clean up
-/// in `Drop` or by being cancel-safe: close the dialog, cancel the OS operation.
+/// The futures returned by `approve_pairing`, `unlock`, `verify_user` and `confirm_overwrite` are
+/// dropped (not completed) when the client that caused them disconnects or is removed, and the
+/// approvals also when the vault locks, unlocks again or is replaced meanwhile (9.3b), so an
+/// implementation should clean up in `Drop` or by being cancel-safe: close the dialog, cancel the
+/// OS operation. Every prompt carries its [`UserCheck`]: what it approves, for which site and
+/// client, until when, in which session; a yes is taken only while that session holds.
 pub trait Host: Send + Sync + 'static {
     fn engine(&self) -> &Engine;
     fn clients(&self) -> &dyn ClientStore;
     fn policy(&self) -> Policy;
-    /// Shows the pairing request and returns whether the user approved it.
+    /// Shows the pairing request and returns whether the user approved it. Connecting needs an
+    /// unlocked vault: the host unlocks first when it is locked, and the broker refuses a yes
+    /// given while the vault is locked or in a later session.
     fn approve_pairing<'a>(&'a self, prompt: &'a PairingPrompt) -> BoxFuture<'a, bool>;
-    /// Unlocks the vault (quick unlock, or by showing the unlock screen). True once unlocked.
-    /// `client` names who is waiting for it, for the unlock screen to say so: the paired client's
-    /// name, cleaned like site text (no control or invisible characters, at most 60 characters).
-    /// Show it only as text.
-    fn unlock<'a>(&'a self, client: &'a str) -> BoxFuture<'a, bool>;
+    /// Unlocks the vault (quick unlock, or by showing the unlock screen). `check` says who is
+    /// waiting and for what ([`UserCheck::describe`]: client name and site are cleaned like site
+    /// text; show them only as text). The outcome says whether the vault was unlocked and whether
+    /// the screen showed this check when the user unlocked ([`UnlockOutcome::shown`]); only then
+    /// may that unlock count as the request's user check.
+    fn unlock<'a>(&'a self, check: &'a UserCheck) -> BoxFuture<'a, UnlockOutcome>;
     /// Checks that the user is present and verified (Windows Hello). True if they were.
     /// `reason` says what for, for example "Sign in to example.com" (control characters removed,
-    /// site-supplied text cut to 60 characters); show it where the platform allows.
-    fn verify_user<'a>(&'a self, reason: &'a str) -> BoxFuture<'a, bool>;
+    /// site-supplied text cut to 60 characters); show it, or `check`, where the platform allows,
+    /// and never log it above debug level (it can name a login).
+    fn verify_user<'a>(&'a self, check: &'a UserCheck, reason: &'a str) -> BoxFuture<'a, bool>;
     /// Asks whether a save or a new passkey may replace what the user already has (a saved
     /// password, a passkey for the same account) and returns whether they agreed. Nothing is
     /// changed without a yes; new logins and new passkeys do not ask. Like `verify_user`, the
-    /// future is dropped when the client leaves.
-    fn confirm_overwrite<'a>(&'a self, prompt: &'a OverwritePrompt) -> BoxFuture<'a, bool>;
+    /// future is dropped when the client leaves or the session ends.
+    fn confirm_overwrite<'a>(
+        &'a self,
+        check: &'a UserCheck,
+        prompt: &'a OverwritePrompt,
+    ) -> BoxFuture<'a, bool>;
 }
 
 /// An error sent back to the client: a stable `code` to branch on and a message to show.
@@ -196,6 +212,8 @@ pub struct Broker<H: Host> {
     /// Connections to close: of clients the app has just forgotten (see [`Broker::revoke`]),
     /// or all of them ([`Broker::close_all`]).
     revoked: broadcast::Sender<Close>,
+    /// The last [`UserCheck::request`] handed out.
+    checks: AtomicU64,
 }
 
 /// What [`Broker::revoke`] and [`Broker::close_all`] tell the open connections.
@@ -228,7 +246,7 @@ async fn hung_up<R: AsyncRead + Unpin>(reader: &mut R) {
 /// Text from a website (its name) made safe to show in a prompt or log: no control characters, none
 /// of the invisible ones that reorder or hide the text around them (the same set the extension's
 /// `displayText` drops), at most 60 characters.
-fn display_text(text: &str) -> String {
+pub(crate) fn display_text(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(60)
@@ -272,6 +290,48 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
+/// The page's host, from an origin the engine accepts (https, or http for localhost), made safe
+/// to show. Never page content: the origin comes from the browser or OS.
+fn page_host(origin: &str) -> Option<String> {
+    let host = display_text(&lp_core::origin::Origin::parse(origin).ok()?.host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// A relying-party id, only when it is valid for `origin` (the check the engine makes before
+/// signing), made safe to show.
+fn checked_rp(origin: &str, rp_id: &str) -> Option<String> {
+    let page = lp_core::origin::Origin::parse(origin).ok()?;
+    lp_core::origin::validate_rp_id(rp_id, &page).ok()?;
+    let id = display_text(rp_id);
+    (!id.is_empty()).then_some(id)
+}
+
+/// What a request would do once the vault is open, and for which site: shown on the unlock
+/// screen while it waits.
+fn what_for(request: &Request) -> (Action, Option<String>) {
+    match request {
+        Request::FindLogins { origin } | Request::FillLogin { origin, .. } => {
+            (Action::FillLogin, page_host(origin))
+        }
+        Request::SaveLogin { origin, .. } | Request::CheckLogin { origin, .. } => {
+            (Action::SaveLogin, page_host(origin))
+        }
+        Request::SearchItems { .. } => (Action::SearchLogins, None),
+        Request::PasskeyCreate { request, .. } => (
+            Action::CreatePasskey,
+            checked_rp(&request.origin, &request.rp_id),
+        ),
+        Request::PasskeyAssert { request, .. } => {
+            (Action::SignIn, checked_rp(&request.origin, &request.rp_id))
+        }
+        Request::PasskeyAssertAny { origin, rp_id, .. }
+        | Request::PasskeyCandidates { origin, rp_id, .. } => {
+            (Action::SignIn, checked_rp(origin, rp_id))
+        }
+        _ => (Action::Unlock, None),
+    }
+}
+
 /// What the user is told when a passkey is about to be created: the site id first (the part a
 /// clever name cannot fake), then the site's name in quotes when it has one.
 fn create_reason(rp_name: &str, rp_id: &str) -> String {
@@ -295,7 +355,71 @@ impl<H: Host> Broker<H> {
             unlock_failures: AtomicU64::new(0),
             asking: Mutex::new(()),
             revoked: broadcast::channel(16).0,
+            checks: AtomicU64::new(0),
         })
+    }
+
+    /// A new check for `action` on `site`, asked by `client` (named `name`) now, in the current
+    /// session, valid for `valid`.
+    fn new_check(
+        &self,
+        client: Option<&ClientRecord>,
+        name: &str,
+        action: Action,
+        site: Option<String>,
+        valid: Duration,
+    ) -> UserCheck {
+        let created_ms = now_ms();
+        UserCheck {
+            request: self.checks.fetch_add(1, Ordering::SeqCst) + 1,
+            action,
+            site,
+            client_id: client.map(|c| c.id.clone()),
+            client_name: display_text(name),
+            created_ms,
+            expires_ms: created_ms.saturating_add(valid.as_millis() as u64),
+            session: Session::of(self.host.engine()),
+        }
+    }
+
+    fn client_check(
+        &self,
+        client: &ClientRecord,
+        action: Action,
+        site: Option<String>,
+    ) -> UserCheck {
+        self.new_check(Some(client), &client.name, action, site, USER_ACTION)
+    }
+
+    /// Runs the host's prompt for `check` and returns its answer, but only a yes given in the
+    /// check's session with the vault unlocked counts. When the session ends first (the vault
+    /// locked, unlocked again or was replaced), the prompt is dropped at once (its dialog closes)
+    /// and the answer is no.
+    async fn while_session_holds<F>(&self, check: &UserCheck, prompt: F) -> bool
+    where
+        F: Future<Output = bool>,
+    {
+        let engine = self.host.engine();
+        let mut events = engine.subscribe();
+        let ended = async {
+            loop {
+                if !check.holds(Session::of(engine)) {
+                    return;
+                }
+                match events.recv().await {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        let answer = tokio::select! {
+            answer = prompt => answer,
+            () = ended => {
+                debug!(request = check.request, "a user check ended with its session");
+                false
+            }
+        };
+        answer && check.accepts(Session::of(engine), now_ms())
     }
 
     /// Ends every open connection of a client the app has just forgotten, and withdraws the
@@ -612,14 +736,17 @@ impl<H: Host> Broker<H> {
         // Shown in the app's dialogs and on its unlock screen: no control characters, none of the
         // invisible ones that reorder the text around them, at most 60 characters.
         let name = display_text(&name);
+        let name = if name.is_empty() {
+            "Unnamed client".to_string()
+        } else {
+            name
+        };
+        let check = self.new_check(None, &name, Action::Pair, None, PAIRING_APPROVAL);
         let prompt = PairingPrompt {
-            name: if name.is_empty() {
-                "Unnamed client".into()
-            } else {
-                name
-            },
+            name,
             kind,
             code: format!("{:06}", random_below(1_000_000).ok()?),
+            check,
         };
         send(
             writer,
@@ -630,9 +757,12 @@ impl<H: Host> Broker<H> {
         .await
         .ok()?;
         // If the client gives up while the user is deciding, withdraw the request at once so the
-        // approval prompt goes away and the next client is not told "busy".
+        // approval prompt goes away and the next client is not told "busy". A yes counts only with
+        // the vault unlocked, in the session the request was asked in (or the one unlock that
+        // followed it): a lock while the dialog is open withdraws it (L-6).
+        let asked = self.while_session_holds(&prompt.check, self.host.approve_pairing(&prompt));
         let approved = tokio::select! {
-            answer = timeout(PAIRING_APPROVAL, self.host.approve_pairing(&prompt)) => {
+            answer = timeout(PAIRING_APPROVAL, asked) => {
                 answer.unwrap_or(false)
             }
             () = hung_up(reader) => {
@@ -704,16 +834,16 @@ impl<H: Host> Broker<H> {
 
     /// Makes sure the vault is unlocked, asking the user to unlock it when `interactive`.
     ///
-    /// Returns whether *this call* unlocked it: the user has just proved who they are (quick
-    /// unlock with Windows Hello, or the master password), which the passkey requests count as
-    /// their user verification instead of asking a second time. It is never carried over to a
-    /// later request.
-    ///
-    /// `client` is the one asking; the unlock screen names it.
+    /// Returns whether *this call* unlocked it on a screen that showed this request's action and
+    /// site (`check`): the user has just proved who they are, knowing what for, which the passkey
+    /// requests count as their user verification instead of asking a second time (L-9). An
+    /// unlock that did not show it (a quick unlock with Windows Hello, a screen naming another
+    /// request) returns false, so the request asks as usual. It is never carried over to a later
+    /// request.
     async fn ensure_unlocked(
         &self,
         interactive: bool,
-        client: &ClientRecord,
+        check: &UserCheck,
     ) -> Result<bool, BrokerError> {
         match self.host.engine().status() {
             VaultStatus::Unlocked => Ok(false),
@@ -737,13 +867,11 @@ impl<H: Host> Broker<H> {
                     // said no (or ignored it), so a queue of requests does not ask again.
                     return Err(BrokerError::new("locked", "The vault is locked"));
                 }
-                let waiting = display_text(&client.name);
-                let unlocked = timeout(USER_ACTION, self.host.unlock(&waiting))
+                let outcome = timeout(USER_ACTION, self.host.unlock(check))
                     .await
-                    .unwrap_or(false)
-                    && self.host.engine().status() == VaultStatus::Unlocked;
-                if unlocked {
-                    Ok(true)
+                    .unwrap_or(UnlockOutcome::NOT_UNLOCKED);
+                if outcome.unlocked && self.host.engine().status() == VaultStatus::Unlocked {
+                    Ok(outcome.shown == Some(check.request) && check.site.is_some())
                 } else {
                     self.unlock_failures.fetch_add(1, Ordering::SeqCst);
                     Err(BrokerError::new("locked", "The vault is locked"))
@@ -759,6 +887,7 @@ impl<H: Host> Broker<H> {
         &self,
         client: &ClientRecord,
         uv: UserVerification,
+        (action, site): (Action, Option<String>),
         reason: &str,
         just_unlocked: bool,
     ) -> Result<bool, BrokerError> {
@@ -768,17 +897,27 @@ impl<H: Host> Broker<H> {
         if uv == UserVerification::Discouraged && !self.host.policy().verify_every_passkey {
             return Ok(false);
         }
-        self.confirm_reveal(client, reason).await?;
+        self.confirm_reveal(client, action, site, reason).await?;
         Ok(true)
     }
 
     /// Asks the user for Windows Hello (or the app's own check) and fails with `denied` unless they
     /// pass. Used before anything that reveals a secret or signs, whatever the user's relaxed
-    /// passkey policy says.
-    async fn confirm_reveal(&self, client: &ClientRecord, reason: &str) -> Result<(), BrokerError> {
+    /// passkey policy says. The check is bound to `action` on `site` in the current session: a
+    /// lock meanwhile ends it with `denied`.
+    async fn confirm_reveal(
+        &self,
+        client: &ClientRecord,
+        action: Action,
+        site: Option<String>,
+        reason: &str,
+    ) -> Result<(), BrokerError> {
         let approved = timeout(USER_ACTION, async {
             let _turn = self.asking.lock().await;
-            self.host.verify_user(reason).await
+            // Made after this request's turn came, so it is bound to the session it is shown in.
+            let check = self.client_check(client, action, site);
+            self.while_session_holds(&check, self.host.verify_user(&check, reason))
+                .await
         })
         .await
         .unwrap_or(false);
@@ -793,11 +932,18 @@ impl<H: Host> Broker<H> {
     async fn confirm_overwrite(
         &self,
         client: &ClientRecord,
+        site: Option<String>,
         prompt: OverwritePrompt,
     ) -> Result<(), BrokerError> {
+        let action = match prompt.kind {
+            OverwriteKind::Login => Action::OverwriteLogin,
+            OverwriteKind::Passkey => Action::OverwritePasskey,
+        };
         let agreed = timeout(USER_ACTION, async {
             let _turn = self.asking.lock().await;
-            self.host.confirm_overwrite(&prompt).await
+            let check = self.client_check(client, action, site);
+            self.while_session_holds(&check, self.host.confirm_overwrite(&check, &prompt))
+                .await
         })
         .await
         .unwrap_or(false);
@@ -833,7 +979,10 @@ impl<H: Host> Broker<H> {
             Request::Status | Request::Lock | Request::GeneratePassword { .. }
         ) {
             let may_prompt = request.is_interactive() || matches!(request, Request::Unlock);
-            just_unlocked = self.ensure_unlocked(may_prompt, client).await?;
+            let (action, site) = what_for(&request);
+            let check = self.client_check(client, action, site);
+            just_unlocked =
+                self.ensure_unlocked(may_prompt, &check).await? && check.action.is_passkey();
             // The user may have removed this client while the prompt was open.
             self.check_paired(client)?;
         }
@@ -859,8 +1008,13 @@ impl<H: Host> Broker<H> {
                 // yes each time, so a program that merely holds the client secret gets nothing
                 // silently.
                 let limit = limit.unwrap_or(50).min(200);
-                self.confirm_reveal(client, "Search the logins in your vault")
-                    .await?;
+                self.confirm_reveal(
+                    client,
+                    Action::SearchLogins,
+                    None,
+                    "Search the logins in your vault",
+                )
+                .await?;
                 to_value(&self.engine(move |e| e.search_logins(&query, limit)).await?)
             }
             Request::FillLogin {
@@ -891,7 +1045,9 @@ impl<H: Host> Broker<H> {
                             display_text(&label.title),
                             display_text(&host)
                         );
-                        self.confirm_reveal(client, &reason).await?;
+                        let site = Some(display_text(&host)).filter(|s| !s.is_empty());
+                        self.confirm_reveal(client, Action::FillLogin, site, &reason)
+                            .await?;
                         self.engine(move |e| e.fill_login_anywhere(&id, &origin))
                             .await?
                     }
@@ -937,7 +1093,8 @@ impl<H: Host> Broker<H> {
                             saved_for: change.saved_url.as_deref().map(display_text),
                             same_host: change.same_host,
                         };
-                        self.confirm_overwrite(client, prompt).await?;
+                        self.confirm_overwrite(client, page_host(&origin), prompt)
+                            .await?;
                         let id = change.id;
                         self.engine(move |e| e.update_login_password(&id, &password))
                             .await?
@@ -995,10 +1152,17 @@ impl<H: Host> Broker<H> {
                         saved_for: None,
                         same_host: true,
                     };
-                    self.confirm_overwrite(client, prompt).await?;
+                    let site = checked_rp(&request.origin, &request.rp_id);
+                    self.confirm_overwrite(client, site, prompt).await?;
                 }
                 let reason = create_reason(&request.rp_name, &request.rp_id);
-                request.user_verified = self.verified(client, uv, &reason, just_unlocked).await?;
+                let what = (
+                    Action::CreatePasskey,
+                    checked_rp(&request.origin, &request.rp_id),
+                );
+                request.user_verified = self
+                    .verified(client, uv, what, &reason, just_unlocked)
+                    .await?;
                 to_value(&self.engine(move |e| e.passkey_create(&request)).await?)
             }
             Request::PasskeyAssertAny {
@@ -1033,6 +1197,7 @@ impl<H: Host> Broker<H> {
                     chosen.user_display_name.clone(),
                 );
                 let reason = format!("Sign in to {}", display_text(&rp_id));
+                let what = (Action::SignIn, checked_rp(&origin, &rp_id));
                 let mut request = PasskeyAssertRequest {
                     origin,
                     rp_id,
@@ -1040,7 +1205,9 @@ impl<H: Host> Broker<H> {
                     client_data_hash,
                     user_verified: false,
                 };
-                request.user_verified = self.verified(client, uv, &reason, just_unlocked).await?;
+                request.user_verified = self
+                    .verified(client, uv, what, &reason, just_unlocked)
+                    .await?;
                 let assertion = self.engine(move |e| e.passkey_assert(&request)).await?;
                 to_value(&AssertedPasskey {
                     assertion,
@@ -1050,7 +1217,10 @@ impl<H: Host> Broker<H> {
             }
             Request::PasskeyAssert { mut request, uv } => {
                 let reason = format!("Sign in to {}", display_text(&request.rp_id));
-                request.user_verified = self.verified(client, uv, &reason, just_unlocked).await?;
+                let what = (Action::SignIn, checked_rp(&request.origin, &request.rp_id));
+                request.user_verified = self
+                    .verified(client, uv, what, &reason, just_unlocked)
+                    .await?;
                 to_value(&self.engine(move |e| e.passkey_assert(&request)).await?)
             }
         }

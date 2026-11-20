@@ -269,7 +269,17 @@ export interface BrowserStatus {
   /** Linux: the program of another copy of LocalPass that a browser's registration names. */
   otherCopy: string | null;
   clients: BrowserClient[];
+  /** Whether the browser connection listens, is being tried again, or failed. */
+  listener: ListenerStatus;
 }
+
+/** How the browser connection (named pipe; Linux: socket) stands. `reason` is a short text for the user. */
+export type ListenerStatus =
+  | { state: "starting" }
+  | { state: "running" }
+  | { state: "retrying"; attempt: number; of: number; reason: string; detail: string }
+  | { state: "failed"; reason: string; detail: string }
+  | { state: "unsupported" };
 
 /** Where the Windows passkey provider set-up stands (Settings > Windows passkeys). `available` is false
  *  where the section should be hidden (not Windows, or a development profile). */
@@ -303,10 +313,13 @@ export type UiEvent =
   | { type: "extensionPairingCancelled"; requestId: number }
   | { type: "confirmOverwrite"; requestId: number; kind: "login" | "passkey"; title: string; username: string; site: string; savedFor: string | null; sameHost: boolean }
   | { type: "confirmOverwriteCancelled"; requestId: number }
-  | { type: "verifyUser"; requestId: number; reason: string }
+  | { type: "verifyUser"; requestId: number; reason: string; what: string }
   | { type: "verifyUserCancelled"; requestId: number }
   | { type: "windowShown" }
   | ({ type: "unlockWaiting" } & UnlockWaiting)
+  /** Windows Hello checks the user for a browser or the provider: what for, or null once it ended. */
+  | { type: "userCheck"; requestId: number; what: string | null }
+  | { type: "brokerStatus"; status: ListenerStatus }
   /** A recovery or rejoin replaced the vault (vault ids in hex); `status` and `vaultChanged` follow. */
   | { type: "vaultReplaced"; oldVault: string; newVault: string };
 
@@ -314,6 +327,8 @@ export type UiEvent =
 export interface UnlockWaiting {
   version: number;
   name: string | null;
+  /** What the waiting request would do ("Chrome extension wants to sign in to example.com with a passkey"). */
+  what: string | null;
 }
 
 /** One part of the phone's set-up: "unknown" means Android does not let an app read it. */
@@ -591,6 +606,8 @@ export const api = {
   /** False when the request had already ended, so the answer reached no one. */
   brokerRespond: (requestId: number, approve: boolean) => invoke<boolean>("broker_respond", { requestId, approve }),
   brokerUnlockWaiting: () => invoke<UnlockWaiting>("broker_unlock_waiting"),
+  /** "Try again" for a browser connection that could not start; false when it is not waiting for that. */
+  brokerRetry: () => invoke<boolean>("broker_retry"),
   /** Linux: the master password for a browser's "is it you?" check. */
   brokerVerify: (requestId: number, password: string) =>
     invoke<"accepted" | "wrong" | "refused">("broker_verify", { requestId, password }),

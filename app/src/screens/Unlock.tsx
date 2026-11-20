@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Fingerprint, KeyRound, Lock } from "lucide-react";
 import { api, errorText, type AppInfo, type UnlockWaiting } from "../lib/api";
+import { waitingText } from "../lib/broker";
 import { Button, Card, ErrorText, FormatNotice, PasswordInput } from "../components/ui";
 
 export function Unlock({ info, onUnlocked }: { info: AppInfo; onUnlocked: () => void }) {
@@ -13,7 +14,7 @@ export function Unlock({ info, onUnlocked }: { info: AppInfo; onUnlocked: () => 
   // The browser waiting for this unlock, if one asked for it. The screen asks on mount and also
   // listens; whichever answer is newer (higher version) wins, so an event that came before the
   // screen was listening is not lost and a slow first answer does not undo a newer event.
-  const [waiting, setWaiting] = useState<UnlockWaiting>({ version: -1, name: null });
+  const [waiting, setWaiting] = useState<UnlockWaiting>({ version: -1, name: null, what: null });
   useEffect(() => {
     const take = (next: UnlockWaiting) => setWaiting((current) => (next.version > current.version ? next : current));
     const onWaiting = (e: Event) => take((e as CustomEvent<UnlockWaiting>).detail);
@@ -80,9 +81,9 @@ export function Unlock({ info, onUnlocked }: { info: AppInfo; onUnlocked: () => 
           {info.deviceName && <p className="text-sm text-slate-500 dark:text-slate-400">{info.deviceName}</p>}
           <FormatNotice migrationRequired={info.migrationRequired} unsupportedFormat={info.unsupportedFormat} />
         </div>
-        {waiting.name && (
+        {waitingText(waiting) && (
           <p role="status" className="mb-4 rounded-lg bg-indigo-50 px-3 py-2 text-center text-sm text-indigo-900 dark:bg-indigo-950 dark:text-indigo-100">
-            {waiting.name} is waiting: unlock LocalPass to continue.
+            {waitingText(waiting)}
           </p>
         )}
         <form

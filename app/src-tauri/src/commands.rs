@@ -915,6 +915,8 @@ pub struct BrowserStatus {
     /// instead of this copy.
     other_copy: Option<String>,
     clients: Vec<crate::broker::ClientInfo>,
+    /// Whether the browser connection listens, is being tried again, or failed (and why; L-11).
+    listener: lp_broker::startup::ListenerStatus,
 }
 
 fn browser_status_of(app: &AppHandle, state: &AppState) -> BrowserStatus {
@@ -934,6 +936,10 @@ fn browser_status_of(app: &AppHandle, state: &AppState) -> BrowserStatus {
             list
         })
         .unwrap_or_default();
+    let listener = app
+        .try_state::<crate::broker::BrokerState>()
+        .map(|b| b.listener_status())
+        .unwrap_or(lp_broker::startup::ListenerStatus::Unsupported);
     #[cfg(windows)]
     let (available, os, browsers, other_copy) = {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -982,6 +988,7 @@ fn browser_status_of(app: &AppHandle, state: &AppState) -> BrowserStatus {
         browsers,
         other_copy,
         clients,
+        listener,
     }
 }
 
@@ -1058,7 +1065,17 @@ pub fn broker_unlock_waiting(app: AppHandle) -> crate::broker::WaitingView {
         .unwrap_or(crate::broker::WaitingView {
             version: 0,
             name: None,
+            what: None,
         })
+}
+
+/// "Try again" for a browser connection that could not start (L-11). False when it is not
+/// waiting to be tried again (it runs, or is starting).
+#[tauri::command]
+pub fn broker_retry(app: AppHandle) -> bool {
+    use tauri::Manager;
+    app.try_state::<crate::broker::BrokerState>()
+        .is_some_and(|broker| broker.retry_listener())
 }
 
 /// A master password typed into the dialog of a browser's "is it you?" check (Linux). A wrong

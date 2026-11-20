@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use lp_broker::server::BoxFuture;
 use lp_broker::{
     Broker, ClientStore, Host, MemoryClientStore, OverwritePrompt, PairingPrompt, Policy,
+    UnlockOutcome, UserCheck,
 };
 use lp_core::crypto::KdfParams;
 use lp_engine::{Engine, EngineConfig, EngineEvent, FileSecretStore, ItemInput, ItemQuery};
@@ -46,26 +47,37 @@ impl Host for DevHost {
     fn approve_pairing<'a>(&'a self, prompt: &'a PairingPrompt) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             println!("PAIRED {} code={}", prompt.name, prompt.code);
-            true
+            // Connecting needs an unlocked vault (the app unlocks first, as here).
+            self.engine.status() == lp_engine::VaultStatus::Unlocked
+                || self.engine.unlock(MASTER).is_ok()
         })
     }
-    fn unlock<'a>(&'a self, _client: &'a str) -> BoxFuture<'a, bool> {
+    fn unlock<'a>(&'a self, check: &'a UserCheck) -> BoxFuture<'a, UnlockOutcome> {
         Box::pin(async move {
             if self.hold_unlock.load(Ordering::SeqCst) {
                 let (answer, answered) = tokio::sync::oneshot::channel();
                 *self.unlock_answer.lock().expect("unlock answer") = Some(answer);
                 println!("UNLOCK?");
                 if !answered.await.unwrap_or(false) {
-                    return false;
+                    return UnlockOutcome::NOT_UNLOCKED;
                 }
             }
-            self.engine.unlock(MASTER).is_ok()
+            if self.engine.unlock(MASTER).is_ok() {
+                // As if the unlock screen had shown what the request is for.
+                UnlockOutcome::unlocked_showing(check)
+            } else {
+                UnlockOutcome::NOT_UNLOCKED
+            }
         })
     }
-    fn verify_user<'a>(&'a self, _reason: &'a str) -> BoxFuture<'a, bool> {
+    fn verify_user<'a>(&'a self, _check: &'a UserCheck, _reason: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
-    fn confirm_overwrite<'a>(&'a self, _prompt: &'a OverwritePrompt) -> BoxFuture<'a, bool> {
+    fn confirm_overwrite<'a>(
+        &'a self,
+        _check: &'a UserCheck,
+        _prompt: &'a OverwritePrompt,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
 }

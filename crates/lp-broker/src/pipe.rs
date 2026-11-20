@@ -46,17 +46,17 @@ pub fn pipe_name() -> String {
     pipe_name_for(profile_from_env().as_deref())
 }
 
-#[cfg(all(windows, feature = "server"))]
-pub use platform::serve;
 #[cfg(windows)]
 pub use platform::{Stream, connect, connect_profile};
+#[cfg(all(windows, feature = "server"))]
+pub use platform::{serve, serve_until};
 
 #[cfg(target_os = "linux")]
 mod unix;
-#[cfg(all(target_os = "linux", feature = "server"))]
-pub use unix::serve;
 #[cfg(target_os = "linux")]
 pub use unix::{Stream, connect, connect_profile};
+#[cfg(all(target_os = "linux", feature = "server"))]
+pub use unix::{serve, serve_until};
 
 #[cfg(windows)]
 mod platform {
@@ -246,11 +246,22 @@ mod platform {
         /// (for example another process already owns the name).
         pub async fn serve<H: Host>(
             broker: Arc<Broker<H>>,
+            stop: watch::Receiver<bool>,
+        ) -> io::Result<()> {
+            serve_until(broker, stop, Box::new(|| {})).await
+        }
+
+        /// Like [`serve`], and calls `ready` once the pipe exists (see
+        /// [`crate::startup::supervise`]).
+        pub async fn serve_until<H: Host>(
+            broker: Arc<Broker<H>>,
             mut stop: watch::Receiver<bool>,
+            ready: crate::startup::Ready,
         ) -> io::Result<()> {
             let name = crate::pipe::pipe_name();
             let mut security = UserOnly::new()?;
             let mut first = true;
+            let mut ready = Some(ready);
             loop {
                 let mut options = ServerOptions::new();
                 options
@@ -262,6 +273,9 @@ mod platform {
                     options.create_with_security_attributes_raw(&name, security.as_ptr())
                 }?;
                 first = false;
+                if let Some(ready) = ready.take() {
+                    ready();
+                }
                 tokio::select! {
                     connected = server.connect() => {
                         if let Err(e) = connected {
@@ -279,7 +293,7 @@ mod platform {
     }
 
     #[cfg(feature = "server")]
-    pub use listener::serve;
+    pub use listener::{serve, serve_until};
 
     /// Connects to the app's pipe, waiting briefly if it is busy. The pipe is the one
     /// `LOCALPASS_PROFILE` selects (or the default).

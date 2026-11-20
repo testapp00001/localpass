@@ -830,6 +830,7 @@ impl Engine {
         *self.inner.store.write().expect("store") = new_ctx.replica.store_handle();
         *self.inner.vault.write().expect("vault") = Some(new_ctx);
         let old_session = guard.replace(session);
+        self.session_changed();
         old.phase.store(PHASE_RETIRED, Ordering::SeqCst);
         drop(guard);
         drop(old_session);

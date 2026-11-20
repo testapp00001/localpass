@@ -7,7 +7,7 @@ import { Button, ErrorText, Modal, PasswordInput } from "./ui";
  * A browser asks "is it you?" (Linux has no Windows Hello): the master password answers it.
  * The password goes straight to Rust; five wrong tries or Cancel refuse the request.
  */
-export function VerifyDialog({ request, onClose }: { request: { requestId: number; reason: string } | null; onClose: () => void }) {
+export function VerifyDialog({ request, onClose }: { request: { requestId: number; reason: string; what: string } | null; onClose: () => void }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,6 +74,7 @@ export function VerifyDialog({ request, onClose }: { request: { requestId: numbe
           <p className="text-center">
             Your browser asks for your vault: <b>{request.reason}</b>
           </p>
+          <p className="text-center text-sm text-slate-500">{request.what}.</p>
           <PasswordInput placeholder="Master password" aria-label="Master password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
           {error && <ErrorText>{error}</ErrorText>}
           <p className="text-center text-sm text-slate-500">Confirm only if you just did this yourself.</p>

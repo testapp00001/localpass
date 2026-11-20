@@ -200,11 +200,22 @@ mod listener {
     /// (for example another app is already listening).
     pub async fn serve<H: Host>(
         broker: Arc<Broker<H>>,
+        stop: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        serve_until(broker, stop, Box::new(|| {})).await
+    }
+
+    /// Like [`serve`], and calls `ready` once the socket listens (see
+    /// [`crate::startup::supervise`]).
+    pub async fn serve_until<H: Host>(
+        broker: Arc<Broker<H>>,
         mut stop: watch::Receiver<bool>,
+        ready: crate::startup::Ready,
     ) -> io::Result<()> {
         let path = socket_path(super::profile_from_env().as_deref())?;
         let listener = bind_private(&path).await?;
         let _cleanup = RemoveOnDrop(path);
+        ready();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -228,7 +239,7 @@ mod listener {
 }
 
 #[cfg(feature = "server")]
-pub use listener::serve;
+pub use listener::{serve, serve_until};
 
 #[cfg(test)]
 mod tests {

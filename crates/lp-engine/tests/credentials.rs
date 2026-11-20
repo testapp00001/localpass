@@ -951,3 +951,36 @@ fn the_engine_says_when_a_passkey_would_be_replaced() {
             .is_none()
     );
 }
+
+/// 9.3b: the session generation changes on every unlock and lock (and on leaving the vault), and
+/// not on a lock of a vault that was already locked or on a no-op unlock.
+#[test]
+fn the_session_generation_changes_with_every_session() {
+    use lp_engine::VaultStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    assert_eq!(e.session_state(), (0, VaultStatus::NoVault));
+    e.create_vault("test master pw", "Test device").unwrap();
+    let (created, status) = e.session_state();
+    assert_eq!(status, VaultStatus::Unlocked);
+    assert!(created > 0);
+    // Already unlocked: nothing changes.
+    e.unlock("test master pw").unwrap();
+    assert_eq!(e.session_generation(), created);
+    e.lock();
+    let locked = e.session_generation();
+    assert!(locked > created);
+    e.lock();
+    assert_eq!(
+        e.session_generation(),
+        locked,
+        "locking twice is one change"
+    );
+    e.unlock("test master pw").unwrap();
+    let again = e.session_state();
+    assert!(again.0 > locked);
+    assert_eq!(again.1, VaultStatus::Unlocked);
+    e.leave_vault().unwrap();
+    assert!(e.session_state().0 > again.0);
+    assert_eq!(e.status(), VaultStatus::NoVault);
+}

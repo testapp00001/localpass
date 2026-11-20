@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { FolderOpen, Globe, Trash2 } from "lucide-react";
 import { api, errorText, type BrowserStatus, type Settings as AppSettings } from "../lib/api";
 import { timeAgo } from "../lib/format";
+import { listenerProblem } from "../lib/broker";
 import { Button, Card, IconButton, Toggle } from "../components/ui";
 import { useToast } from "../components/Toaster";
 
@@ -23,7 +24,11 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
   useEffect(() => {
     reload();
     window.addEventListener("lp-browser-paired", reload);
-    return () => window.removeEventListener("lp-browser-paired", reload);
+    window.addEventListener("lp-broker-status", reload);
+    return () => {
+      window.removeEventListener("lp-browser-paired", reload);
+      window.removeEventListener("lp-broker-status", reload);
+    };
   }, [reload]);
 
   if (!status?.available) return null;
@@ -36,6 +41,15 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
   const missing = linux ? status.browsers.filter((b) => b.present && !b.registered).map((b) => b.name) : [];
   const otherCopy = linux ? status.otherCopy : null;
   const found = present.length > 0 ? joinNames(present) : "your browsers";
+  const problem = listenerProblem(status.listener);
+
+  const retry = async () => {
+    try {
+      if (!(await api.brokerRetry())) reload();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   const run = async (action: () => Promise<BrowserStatus>) => {
     setBusy(true);
@@ -61,6 +75,19 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
     <section className="space-y-2">
       <h2 className="px-1 text-sm font-semibold text-slate-500 uppercase dark:text-slate-400">Browser extension</h2>
       <Card className="divide-y divide-slate-100 py-1 dark:divide-slate-800">
+        {problem && (
+          <div role="alert" className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-red-700 dark:text-red-400">The browser connection is not running</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{problem.text}</div>
+            </div>
+            {problem.canRetry && (
+              <Button className="shrink-0" onClick={() => void retry()}>
+                Try again
+              </Button>
+            )}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-4 px-4 py-3">
           <div className="min-w-0">
             <div className="text-sm font-medium">1. Let {found} reach LocalPass</div>

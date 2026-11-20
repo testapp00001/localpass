@@ -11,7 +11,7 @@ use lp_broker::client::{Client, ClientError, Credentials, Options, Paired};
 use lp_broker::server::BoxFuture;
 use lp_broker::{
     Broker, ClientKind, ClientStore, Host, MemoryClientStore, OverwritePrompt, PairingPrompt,
-    Policy,
+    Policy, UnlockOutcome, UserCheck,
 };
 use lp_core::crypto::KdfParams;
 use lp_engine::{Engine, EngineConfig, FileSecretStore, ItemInput};
@@ -27,6 +27,8 @@ pub struct Cancelled {
     pub approvals: AtomicUsize,
     pub unlocks: AtomicUsize,
     pub verifies: AtomicUsize,
+    /// `confirm_overwrite` prompts dropped before they finished.
+    pub overwrites: AtomicUsize,
 }
 
 /// Bumps its counter when dropped before `finish`.
@@ -63,6 +65,12 @@ pub struct TestHost {
     pub approval_gate: Option<Arc<Notify>>,
     pub unlock_gate: Option<Arc<Notify>>,
     pub verify_gate: Option<Arc<Notify>>,
+    /// Holds `confirm_overwrite` until notified.
+    pub confirm_gate: Option<Arc<Notify>>,
+    /// Whether the unlock screen showed the waiting request (the unlock-counts-as-check rule).
+    pub shows_check: AtomicBool,
+    /// Every check the host was handed (unlock, verify, overwrite, pairing), in order.
+    pub checks: Mutex<Vec<UserCheck>>,
     pub unlock_works: AtomicBool,
     pub verify: AtomicBool,
     /// What the user answers when asked whether something may be overwritten.
@@ -96,6 +104,7 @@ impl Host for TestHost {
         Box::pin(async move {
             let watch = Watch::new(&self.cancelled.approvals);
             self.prompts.lock().unwrap().push(prompt.clone());
+            self.checks.lock().unwrap().push(prompt.check.clone());
             if let Some(gate) = &self.approval_gate {
                 gate.notified().await;
             }
@@ -103,22 +112,34 @@ impl Host for TestHost {
             self.approve.load(Ordering::SeqCst)
         })
     }
-    fn unlock<'a>(&'a self, client: &'a str) -> BoxFuture<'a, bool> {
+    fn unlock<'a>(&'a self, check: &'a UserCheck) -> BoxFuture<'a, UnlockOutcome> {
         Box::pin(async move {
             let watch = Watch::new(&self.cancelled.unlocks);
             self.unlocks.fetch_add(1, Ordering::SeqCst);
-            self.unlock_clients.lock().unwrap().push(client.to_string());
+            self.unlock_clients
+                .lock()
+                .unwrap()
+                .push(check.client_name.clone());
+            self.checks.lock().unwrap().push(check.clone());
             if let Some(gate) = &self.unlock_gate {
                 gate.notified().await;
             }
             watch.finish();
-            self.unlock_works.load(Ordering::SeqCst) && self.engine.unlock(MASTER).is_ok()
+            if !(self.unlock_works.load(Ordering::SeqCst) && self.engine.unlock(MASTER).is_ok()) {
+                return UnlockOutcome::NOT_UNLOCKED;
+            }
+            if self.shows_check.load(Ordering::SeqCst) {
+                UnlockOutcome::unlocked_showing(check)
+            } else {
+                UnlockOutcome::UNLOCKED_UNSHOWN
+            }
         })
     }
-    fn verify_user<'a>(&'a self, reason: &'a str) -> BoxFuture<'a, bool> {
+    fn verify_user<'a>(&'a self, check: &'a UserCheck, reason: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let watch = Watch::new(&self.cancelled.verifies);
             self.verifies.fetch_add(1, Ordering::SeqCst);
+            self.checks.lock().unwrap().push(check.clone());
             self.reasons.lock().unwrap().push(reason.to_string());
             if let Some(gate) = &self.verify_gate {
                 gate.notified().await;
@@ -127,9 +148,19 @@ impl Host for TestHost {
             self.verify.load(Ordering::SeqCst)
         })
     }
-    fn confirm_overwrite<'a>(&'a self, prompt: &'a OverwritePrompt) -> BoxFuture<'a, bool> {
+    fn confirm_overwrite<'a>(
+        &'a self,
+        check: &'a UserCheck,
+        prompt: &'a OverwritePrompt,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            let watch = Watch::new(&self.cancelled.overwrites);
             self.overwrites.lock().unwrap().push(prompt.clone());
+            self.checks.lock().unwrap().push(check.clone());
+            if let Some(gate) = &self.confirm_gate {
+                gate.notified().await;
+            }
+            watch.finish();
             self.confirm.load(Ordering::SeqCst)
         })
     }
@@ -146,6 +177,15 @@ pub fn setup(approval_gate: bool, unlock_gate: bool) -> Setup {
 }
 
 pub fn setup_with(approval_gate: bool, unlock_gate: bool, verify_gate: bool) -> Setup {
+    setup_gated(approval_gate, unlock_gate, verify_gate, false)
+}
+
+pub fn setup_gated(
+    approval_gate: bool,
+    unlock_gate: bool,
+    verify_gate: bool,
+    confirm_gate: bool,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let mut config = EngineConfig::new(Path::new(dir.path()), "test");
     config.kdf = KdfParams::insecure_for_tests();
@@ -164,6 +204,9 @@ pub fn setup_with(approval_gate: bool, unlock_gate: bool, verify_gate: bool) -> 
         approval_gate: gate(approval_gate),
         unlock_gate: gate(unlock_gate),
         verify_gate: gate(verify_gate),
+        confirm_gate: gate(confirm_gate),
+        shows_check: AtomicBool::new(true),
+        checks: Mutex::new(Vec::new()),
         unlock_works: AtomicBool::new(true),
         verify: AtomicBool::new(true),
         confirm: AtomicBool::new(true),

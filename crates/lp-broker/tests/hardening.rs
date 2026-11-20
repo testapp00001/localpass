@@ -916,3 +916,230 @@ async fn closing_all_connections_ends_every_session_and_keeps_the_pairings() {
         );
     }
 }
+
+// ---- 9.3b (L-6, L-9): every approval is bound to its request, site, client and session ----
+
+use lp_broker::Action;
+
+fn overwrite_setup() -> (Setup, String) {
+    let s = setup_gated(false, false, false, true);
+    let id = s
+        .host
+        .engine
+        .save_item(&login_item(
+            "Example",
+            "https://example.com",
+            "alice",
+            "pw1",
+        ))
+        .unwrap();
+    (s, id)
+}
+
+#[tokio::test]
+async fn a_replace_question_open_while_the_vault_locks_is_withdrawn_and_a_late_yes_is_refused() {
+    let (s, id) = overwrite_setup();
+    let mut c = paired_login(&s).await;
+    let pending = c
+        .send_request(&save("https://example.com", "alice", "pw2"))
+        .await
+        .unwrap();
+    eventually("the replace question", || {
+        s.host.overwrites.lock().unwrap().len() == 1
+    })
+    .await;
+    let asked = s.host.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(asked.action, Action::OverwriteLogin);
+    assert_eq!(asked.site.as_deref(), Some("example.com"));
+    assert_eq!(asked.client_name, "Chrome extension");
+    assert!(asked.client_id.is_some());
+    assert!(asked.expires_ms > asked.created_ms);
+    assert_eq!(asked.session.status, VaultStatus::Unlocked);
+
+    // The vault locks: the dialog is taken down at once and the request is denied.
+    s.host.engine.lock();
+    eventually("the replace question to be withdrawn", || {
+        s.host.cancelled.overwrites.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(error_code(c.response(pending).await), "denied");
+    // The user's late yes (a stale dialog) reaches nothing.
+    s.host.confirm_gate.as_ref().unwrap().notify_one();
+    s.host.engine.unlock(MASTER).unwrap();
+    assert_eq!(s.host.engine.get_item(&id).unwrap().password, "pw1");
+}
+
+#[tokio::test]
+async fn a_yes_given_after_a_lock_and_unlock_is_refused() {
+    let (s, id) = overwrite_setup();
+    let mut c = paired_login(&s).await;
+    let pending = c
+        .send_request(&save("https://example.com", "alice", "pw2"))
+        .await
+        .unwrap();
+    eventually("the replace question", || {
+        s.host.overwrites.lock().unwrap().len() == 1
+    })
+    .await;
+    // Locked and unlocked again before the answer: another session.
+    s.host.engine.lock();
+    s.host.engine.unlock(MASTER).unwrap();
+    s.host.confirm_gate.as_ref().unwrap().notify_one();
+    assert_eq!(error_code(c.response(pending).await), "denied");
+    assert_eq!(s.host.engine.get_item(&id).unwrap().password, "pw1");
+}
+
+#[tokio::test]
+async fn a_replace_question_is_withdrawn_when_the_client_leaves_or_is_removed() {
+    let (s, id) = overwrite_setup();
+    // Disconnect.
+    let mut c = paired_login(&s).await;
+    c.send_request(&save("https://example.com", "alice", "pw2"))
+        .await
+        .unwrap();
+    eventually("the replace question", || {
+        s.host.overwrites.lock().unwrap().len() == 1
+    })
+    .await;
+    drop(c);
+    eventually("the question to be withdrawn", || {
+        s.host.cancelled.overwrites.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // Revoke.
+    let (_first, paired) = pair(&s, ClientKind::Extension).await;
+    let mut c = login(&s, &paired.credentials).await;
+    let pending = c
+        .send_request(&save("https://example.com", "alice", "pw3"))
+        .await
+        .unwrap();
+    eventually("the second replace question", || {
+        s.host.overwrites.lock().unwrap().len() == 2
+    })
+    .await;
+    s.host
+        .clients
+        .remove(&paired.credentials.client_id)
+        .unwrap();
+    s.broker.revoke(&paired.credentials.client_id);
+    eventually("the second question to be withdrawn", || {
+        s.host.cancelled.overwrites.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(c.response(pending).await.is_err());
+    assert_eq!(s.host.engine.get_item(&id).unwrap().password, "pw1");
+}
+
+#[tokio::test]
+async fn a_pairing_approved_while_the_vault_is_locked_is_refused() {
+    let s = setup(true, false);
+    s.host.engine.lock();
+    let pairing = tokio::spawn({
+        let stream = connect_stream(&s);
+        async move {
+            lp_broker::client::Client::pair(stream, &options(ClientKind::Extension), |_| {}).await
+        }
+    });
+    eventually("the pairing question", || {
+        s.host.prompts.lock().unwrap().len() == 1
+    })
+    .await;
+    let check = s.host.prompts.lock().unwrap()[0].check.clone();
+    assert_eq!(check.action, Action::Pair);
+    assert_eq!(check.client_id, None);
+    assert_eq!(check.session.status, VaultStatus::Locked);
+    // The host's dialog answers yes but nobody unlocked: refused, nothing stored.
+    s.host.approval_gate.as_ref().unwrap().notify_one();
+    assert!(matches!(pairing.await.unwrap(), Err(ClientError::Denied)));
+    assert!(s.host.clients.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_pairing_dialog_open_while_the_vault_locks_is_withdrawn() {
+    let s = setup(true, false);
+    let pairing = tokio::spawn({
+        let stream = connect_stream(&s);
+        async move {
+            lp_broker::client::Client::pair(stream, &options(ClientKind::Extension), |_| {}).await
+        }
+    });
+    eventually("the pairing question", || {
+        s.host.prompts.lock().unwrap().len() == 1
+    })
+    .await;
+    s.host.engine.lock();
+    eventually("the pairing question to be withdrawn", || {
+        s.host.cancelled.approvals.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(matches!(pairing.await.unwrap(), Err(ClientError::Denied)));
+    assert!(s.host.clients.list().is_empty());
+    // A stale yes afterwards changes nothing.
+    s.host.approval_gate.as_ref().unwrap().notify_one();
+    assert!(s.host.clients.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_pairing_asked_on_a_locked_vault_counts_after_the_one_unlock() {
+    let s = setup(true, false);
+    s.host.engine.lock();
+    let pairing = tokio::spawn({
+        let stream = connect_stream(&s);
+        async move {
+            lp_broker::client::Client::pair(stream, &options(ClientKind::Extension), |_| {}).await
+        }
+    });
+    eventually("the pairing question", || {
+        s.host.prompts.lock().unwrap().len() == 1
+    })
+    .await;
+    // The app unlocks first, then the user approves.
+    s.host.engine.unlock(MASTER).unwrap();
+    s.host.approval_gate.as_ref().unwrap().notify_one();
+    assert!(pairing.await.unwrap().is_ok());
+    assert_eq!(s.host.clients.list().len(), 1);
+}
+
+#[tokio::test]
+async fn a_hello_check_open_while_the_vault_locks_is_withdrawn() {
+    let s = setup_with(false, false, true);
+    let id = s
+        .host
+        .engine
+        .save_item(&login_item("Example", "https://example.com", "alice", "pw"))
+        .unwrap();
+    let mut c = paired_login(&s).await;
+    let pending = c
+        .send_request(&force_fill(&id, "https://other.example"))
+        .await
+        .unwrap();
+    eventually("the user check", || {
+        s.host.verifies.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let asked = s.host.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(asked.action, Action::FillLogin);
+    assert_eq!(asked.site.as_deref(), Some("other.example"));
+    s.host.engine.lock();
+    eventually("the check to be withdrawn", || {
+        s.host.cancelled.verifies.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(error_code(c.response(pending).await), "denied");
+}
+
+#[tokio::test]
+async fn every_check_has_its_own_request_id() {
+    let (s, _id) = overwrite_setup();
+    let mut c = paired_login(&s).await;
+    s.host.confirm_gate.as_ref().unwrap().notify_one();
+    ok(c.request(&save("https://example.com", "alice", "pw2"))
+        .await);
+    s.host.confirm_gate.as_ref().unwrap().notify_one();
+    ok(c.request(&save("https://example.com", "alice", "pw3"))
+        .await);
+    let checks = s.host.checks.lock().unwrap().clone();
+    let ids: std::collections::BTreeSet<u64> = checks.iter().map(|c| c.request).collect();
+    assert_eq!(ids.len(), checks.len(), "{checks:?}");
+}

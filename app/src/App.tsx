@@ -9,6 +9,7 @@ import { Unlock } from "./screens/Unlock";
 import { Shell } from "./screens/Shell";
 import { VerifyDialog } from "./components/VerifyDialog";
 import { ScanOverlay } from "./components/ScanOverlay";
+import { approvalsStayOpen } from "./lib/broker";
 
 function applyTheme(theme: string) {
   const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -36,7 +37,9 @@ export default function App() {
     sameHost: boolean;
   } | null>(null);
   // A browser asks the user to prove it is them (Linux: the master password).
-  const [verify, setVerify] = useState<{ requestId: number; reason: string } | null>(null);
+  const [verify, setVerify] = useState<{ requestId: number; reason: string; what: string } | null>(null);
+  // Windows Hello is checking the user for a browser: what for (Hello itself shows no text).
+  const [helloFor, setHelloFor] = useState<{ requestId: number; what: string } | null>(null);
   const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
   const lastTouch = useRef(0);
 
@@ -62,7 +65,13 @@ export default function App() {
       switch (e.type) {
         case "status":
           refresh();
-          if (e.status !== "unlocked") setPairing(null);
+          if (!approvalsStayOpen(e.status)) {
+            // Nothing a browser asked may be answered over a locked vault (Rust refuses it too).
+            setPairing(null);
+            setBrowserPairing(null);
+            setOverwrite(null);
+            setVerify(null);
+          }
           break;
         case "vaultChanged":
           window.dispatchEvent(new Event("lp-vault-changed"));
@@ -99,7 +108,7 @@ export default function App() {
           setOverwrite((current) => (current?.requestId === e.requestId ? null : current));
           break;
         case "verifyUser":
-          setVerify({ requestId: e.requestId, reason: e.reason });
+          setVerify({ requestId: e.requestId, reason: e.reason, what: e.what });
           break;
         case "verifyUserCancelled":
           setVerify((current) => (current?.requestId === e.requestId ? null : current));
@@ -108,7 +117,13 @@ export default function App() {
           window.dispatchEvent(new Event("lp-window-shown"));
           break;
         case "unlockWaiting":
-          window.dispatchEvent(new CustomEvent("lp-unlock-waiting", { detail: { version: e.version, name: e.name } }));
+          window.dispatchEvent(new CustomEvent("lp-unlock-waiting", { detail: { version: e.version, name: e.name, what: e.what } }));
+          break;
+        case "userCheck":
+          setHelloFor(e.what ? { requestId: e.requestId, what: e.what } : (current) => (current?.requestId === e.requestId ? null : current));
+          break;
+        case "brokerStatus":
+          window.dispatchEvent(new Event("lp-broker-status"));
           break;
         case "vaultReplaced":
           window.dispatchEvent(new CustomEvent("lp-vault-replaced", { detail: { oldVault: e.oldVault, newVault: e.newVault } }));
@@ -217,6 +232,11 @@ export default function App() {
       {info.status === "locked" && <Unlock info={info} onUnlocked={refresh} />}
       {info.status === "unlocked" && <Shell info={info} lastSyncMs={lastSyncMs} onInfoChange={refresh} />}
       <ScanOverlay />
+      {helloFor && (
+        <div role="status" className="fixed inset-x-4 top-4 z-50 mx-auto max-w-md rounded-lg bg-indigo-600 px-4 py-3 text-center text-sm text-white shadow-lg">
+          Windows Hello: {helloFor.what}. Confirm only if you just did this yourself.
+        </div>
+      )}
       <VerifyDialog request={verify} onClose={() => setVerify(null)} />
 
       <Modal

@@ -134,6 +134,8 @@ enum UiEvent {
     VerifyUser {
         request_id: u64,
         reason: String,
+        /// Who asks and for what, from the checked site (9.3b).
+        what: String,
     },
     /// The client withdrew that check (or it ended): close the dialog.
     #[cfg(not(windows))]
@@ -149,6 +151,21 @@ enum UiEvent {
     UnlockWaiting {
         version: u64,
         name: Option<String>,
+        /// What the waiting request would do, for example "Chrome extension wants to sign in to
+        /// example.com with a passkey" (only the checked site; 9.3b).
+        what: Option<String>,
+    },
+    /// Windows Hello is checking the user for a browser or the provider: what for (`Some`, shown
+    /// in the window while it lasts; Hello itself shows no text), or `None` once it ended.
+    #[cfg(windows)]
+    UserCheck {
+        request_id: u64,
+        what: Option<String>,
+    },
+    /// How the browser connection (named pipe, Linux socket) stands (L-11).
+    #[cfg(any(windows, target_os = "linux"))]
+    BrokerStatus {
+        status: lp_broker::startup::ListenerStatus,
     },
     /// A recovery (or a rejoin) replaced the vault (vault ids in hex). `Status` and
     /// `VaultChanged` follow; browser and provider sessions were closed and the old quick-unlock
@@ -671,6 +688,7 @@ pub fn run() {
             commands::browser_remove,
             commands::browser_client_remove,
             commands::broker_respond,
+            commands::broker_retry,
             commands::broker_unlock_waiting,
             #[cfg(all(desktop, not(windows)))]
             commands::broker_verify,

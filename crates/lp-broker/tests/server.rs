@@ -1075,3 +1075,44 @@ async fn the_real_named_pipe_works_and_cannot_be_squatted() {
     stop.send(true).unwrap();
     server.await.unwrap().expect("server stops cleanly");
 }
+
+/// 9.3b (L-9): the unlock counts as the passkey request's user check only when the unlock screen
+/// showed that request (its action and site); otherwise the request asks as usual.
+#[tokio::test]
+async fn an_unlock_counts_as_the_check_only_when_it_showed_this_request() {
+    let s = setup(false, false);
+    let mut c = paired_login(&s).await;
+    let item_id = passkey_then_lock(&s, &mut c).await;
+
+    // The screen showed this request: one prompt.
+    ok(c.request(&assert_request(&item_id)).await);
+    assert_eq!(s.host.verifies.load(Ordering::SeqCst), 0);
+    let shown = s.host.checks.lock().unwrap().last().unwrap().clone();
+    assert_eq!(shown.action, lp_broker::Action::SignIn);
+    assert_eq!(shown.site.as_deref(), Some("example.com"));
+    assert_eq!(
+        shown.describe(),
+        "Chrome extension wants to sign in to example.com with a passkey"
+    );
+
+    // Unlocked without showing it (a quick unlock): the normal check follows.
+    s.host.engine.lock();
+    s.host.shows_check.store(false, Ordering::SeqCst);
+    let signed = ok(c.request(&assert_request(&item_id)).await);
+    assert_eq!(s.host.verifies.load(Ordering::SeqCst), 1);
+    assert_eq!(uv_flag(&signed), lp_core::passkey::FLAG_UV);
+
+    // An rp id that does not belong to the page shows no site, so no shortcut either; the engine
+    // then refuses the request itself.
+    s.host.engine.lock();
+    s.host.shows_check.store(true, Ordering::SeqCst);
+    let mut wrong = assert_request(&item_id);
+    wrong["rpId"] = json!("evil.example");
+    assert!(c.request(&wrong).await.is_err());
+    let asked = s.host.checks.lock().unwrap();
+    let unlock = asked
+        .iter()
+        .rev()
+        .find(|c| c.action == lp_broker::Action::SignIn && c.site.is_none());
+    assert!(unlock.is_some(), "{asked:?}");
+}
