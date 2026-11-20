@@ -861,3 +861,58 @@ async fn the_windows_provider_may_not_check_logins() {
         "forbidden"
     );
 }
+
+// ---- 9.2.3c: a replaced vault closes every session; the clients stay paired ----
+
+#[tokio::test]
+async fn closing_all_connections_ends_every_session_and_keeps_the_pairings() {
+    let s = setup(false, true);
+    let id = s
+        .host
+        .engine
+        .save_item(&login_item("Example", "https://example.com", "alice", "pw"))
+        .unwrap();
+    let (_p1, first) = pair(&s, ClientKind::Extension).await;
+    let (_p2, second) = pair(&s, ClientKind::Extension).await;
+    let mut waiting = login(&s, &first.credentials).await;
+    let mut idle = login(&s, &second.credentials).await;
+    ok(idle.request(&json!({"op": "status"})).await);
+    s.host.engine.lock();
+
+    let pending = waiting
+        .send_request(&json!({"op": "fillLogin", "itemId": id, "origin": "https://example.com"}))
+        .await
+        .unwrap();
+    eventually("the unlock prompt", || {
+        s.host.unlocks.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    s.broker.close_all();
+
+    // The prompt is withdrawn and both connections end.
+    eventually("the unlock prompt to be withdrawn", || {
+        s.host.cancelled.unlocks.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(matches!(
+        waiting.response(pending).await,
+        Err(ClientError::Closed)
+    ));
+    let next = idle.request(&json!({"op": "status"})).await;
+    assert!(
+        matches!(next, Err(ClientError::Closed | ClientError::Io(_))),
+        "{next:?}"
+    );
+
+    // Both are still paired: a fresh handshake works for each.
+    assert!(s.host.clients.get(&first.credentials.client_id).is_some());
+    assert!(s.host.clients.get(&second.credentials.client_id).is_some());
+    for creds in [&first.credentials, &second.credentials] {
+        let mut again = login(&s, creds).await;
+        assert_eq!(
+            ok(again.request(&json!({"op": "status"})).await)["status"],
+            "locked"
+        );
+    }
+}

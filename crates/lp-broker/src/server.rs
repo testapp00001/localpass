@@ -193,8 +193,16 @@ pub struct Broker<H: Host> {
     /// One Windows Hello (or similar) prompt at a time: the OS shows one anyway, and a flood of
     /// requests must not queue a pile of dialogs.
     asking: Mutex<()>,
-    /// Ids of clients the app has just forgotten (see [`Broker::revoke`]).
-    revoked: broadcast::Sender<String>,
+    /// Connections to close: of clients the app has just forgotten (see [`Broker::revoke`]),
+    /// or all of them ([`Broker::close_all`]).
+    revoked: broadcast::Sender<Close>,
+}
+
+/// What [`Broker::revoke`] and [`Broker::close_all`] tell the open connections.
+#[derive(Clone, Debug)]
+enum Close {
+    Client(String),
+    All,
 }
 
 fn to_value<T: Serialize>(value: &T) -> Outcome {
@@ -295,7 +303,14 @@ impl<H: Host> Broker<H> {
     /// even without this call a removed client's next request is refused (and a request that
     /// was waiting for the user reveals nothing), because each one re-checks the store.
     pub fn revoke(&self, client_id: &str) {
-        let _ = self.revoked.send(client_id.to_string());
+        let _ = self.revoked.send(Close::Client(client_id.to_string()));
+    }
+
+    /// Ends every open connection (also one still in its handshake) and withdraws the prompts
+    /// their requests were waiting on, for example after the vault was replaced by a recovery.
+    /// The clients stay paired: they connect again with a fresh handshake.
+    pub fn close_all(&self) {
+        let _ = self.revoked.send(Close::All);
     }
 
     /// Whether the client is still the one the store holds (not forgotten, not re-paired).
@@ -316,11 +331,12 @@ impl<H: Host> Broker<H> {
         }
     }
 
-    /// Resolves when `client` has been forgotten.
-    async fn wait_revoked(&self, ids: &mut broadcast::Receiver<String>, client: &ClientRecord) {
+    /// Resolves when `client` has been forgotten or every connection is to close.
+    async fn wait_revoked(&self, ids: &mut broadcast::Receiver<Close>, client: &ClientRecord) {
         loop {
             match ids.recv().await {
-                Ok(id) if id == client.id => return,
+                Ok(Close::Client(id)) if id == client.id => return,
+                Ok(Close::All) => return,
                 Ok(_) | Err(RecvError::Lagged(_)) => {
                     if !self.still_paired(client) {
                         return;
@@ -375,7 +391,7 @@ impl<H: Host> Broker<H> {
             let read = tokio::select! {
                 read = read_message_timed(&mut reader, IDLE_TIMEOUT, HANDSHAKE_STEP) => read,
                 () = self.wait_revoked(&mut revoked, &client) => {
-                    info!(client = %client.id, "closing the connection of a client that was removed");
+                    info!(client = %client.id, "closing a broker connection (client removed or all closed)");
                     break;
                 }
             };

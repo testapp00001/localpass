@@ -164,6 +164,172 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Replace this vault with a new one (new keys and identity, the same content). Upgrades
+    /// an old-format vault and removes devices: every other device must rejoin with `lp rejoin`.
+    /// The old vault is kept as an archive.
+    Recover {
+        /// Replace without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Join a recovered vault with the code shown on its device, while this device still has
+    /// its old vault, and import this device's changes the new vault does not have.
+    Rejoin {
+        /// The 8-digit code (or a localpass://pair?... QR payload).
+        code: String,
+        /// Address of the inviting device, if discovery can't find it.
+        #[arg(long)]
+        addr: Vec<String>,
+        /// This device's name in the new vault (default: its current name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Which changes to import: `all`, `none` or a comma-separated list of change ids.
+        /// Default: ask for each change, or `none` when not run interactively. `none` still
+        /// joins the new vault and keeps the old one as an archive.
+        #[arg(long)]
+        import: Option<String>,
+    },
+    /// Show recovery archives and, unlocked, the devices that still have to rejoin.
+    RecoveryStatus,
+    /// Delete a recovery archive (generation and vault fingerprint from `recovery-status`).
+    ArchiveDelete {
+        generation: u64,
+        fingerprint: String,
+    },
+}
+
+/// What `lp rejoin --import` asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum ImportChoice {
+    All,
+    None,
+    Ids(Vec<String>),
+}
+
+fn parse_import(s: &str) -> Result<ImportChoice> {
+    let s = s.trim();
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "all" => ImportChoice::All,
+        "none" => ImportChoice::None,
+        _ => {
+            let ids: Vec<String> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect();
+            if ids.is_empty() {
+                bail!("--import takes all, none or a comma-separated list of change ids");
+            }
+            ImportChoice::Ids(ids)
+        }
+    })
+}
+
+fn ask_yes(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    line.trim().eq_ignore_ascii_case("y")
+}
+
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+/// Unlocks with the master password and returns it (recovery checks it again).
+fn unlock_with_password(cli: &Cli, engine: &Engine) -> Result<Zeroizing<String>> {
+    if engine.status() == VaultStatus::NoVault {
+        bail!("no vault here yet: run `lp init` or `lp join`");
+    }
+    let pw = password(cli, "Master password: ")?;
+    if engine.status() == VaultStatus::Locked {
+        engine.unlock(&pw).context("unlock")?;
+    }
+    Ok(pw)
+}
+
+fn print_preview(p: &lp_engine::RecoveryPreview) {
+    let c = &p.counts;
+    println!(
+        "Vault {} (format {}, generation {})",
+        p.source.vault_fingerprint, p.source.format, p.source.generation
+    );
+    println!(
+        "  items {} (+{} in the trash), folders {}, passkeys {}, earlier values {}, \
+         conflicted fields {}, deleted for good {}",
+        c.live_items,
+        c.trashed_items,
+        c.folders,
+        c.passkeys,
+        c.history_values,
+        c.conflicted_fields,
+        c.purged
+    );
+    let r = &p.review;
+    if r.future_dated + r.out_of_range + r.flagged > 0 || r.undecryptable > 0 {
+        println!(
+            "  to check: {} future-dated, {} out of range, {} flagged, {} undecryptable",
+            r.future_dated, r.out_of_range, r.flagged, r.undecryptable
+        );
+    }
+    let others: Vec<_> = p.devices.iter().filter(|d| !d.is_this_device).collect();
+    if others.is_empty() {
+        println!("  no other device");
+    } else {
+        println!(
+            "  other devices ({} must rejoin):",
+            p.effects.devices_that_must_rejoin
+        );
+        for d in others {
+            println!(
+                "    {:<20} {:<8} {:<8} {}",
+                d.name, d.platform, d.status, d.fingerprint
+            );
+        }
+    }
+    println!("What happens:");
+    println!("  - a new vault with new keys; this device gets a new identity");
+    println!("  - the old vault stays on this device as an archive");
+    println!("  - other devices must join the new vault again (`lp rejoin`)");
+    println!("  - browser and Windows passkey sessions close and reconnect");
+    if p.effects.quick_unlock_will_be_disabled {
+        println!("  - quick unlock is turned off (turn it on again afterwards)");
+    }
+    if p.effects.legacy_migration {
+        println!("  - the vault is upgraded to the current format");
+    }
+}
+
+/// One review line. The engine never puts a secret value into a change.
+fn change_line(n: usize, ch: &lp_engine::SurvivorChange) -> String {
+    let mut line = format!(
+        "{n:>3}. {}{} {}",
+        if ch.conflict { "! " } else { "" },
+        ch.kind,
+        ch.item_title.as_deref().unwrap_or("")
+    );
+    if let Some(label) = ch.field_label.as_deref().or(ch.field.as_deref()) {
+        line.push_str(&format!(" / {label}"));
+    }
+    if ch.secret {
+        line.push_str(" (secret, not shown)");
+    } else {
+        if let Some(v) = &ch.this_value {
+            line.push_str(&format!(": here {v:?}"));
+        }
+        if let Some(v) = &ch.new_vault_value {
+            line.push_str(&format!(", new vault {v:?}"));
+        }
+    }
+    if let Some(note) = &ch.note {
+        line.push_str(&format!(" ({note})"));
+    }
+    line.push_str(&format!("\n       id {}", ch.id));
+    line
 }
 
 fn password(cli: &Cli, prompt: &str) -> Result<Zeroizing<String>> {
@@ -708,6 +874,165 @@ async fn main() -> Result<()> {
             engine.leave_vault()?;
             println!("vault data removed from this device");
         }
+        Cmd::Recover { yes } => {
+            let pw = unlock_with_password(&cli, &engine)?;
+            println!("Checking the vault...");
+            let preview = engine.recovery_preview(&pw).await?;
+            print_preview(&preview);
+            if !yes && !(interactive() && ask_yes("Replace the vault now?")) {
+                engine.recovery_cancel(&preview.token)?;
+                println!("nothing was changed");
+                engine.stop_sync();
+                return Ok(());
+            }
+            let report = engine.recovery_commit(&preview.token).await?;
+            println!(
+                "Vault replaced. New vault {} (generation {}); the old one is archive {}.",
+                report.new_vault_fingerprint, report.new_generation, report.archived_generation
+            );
+            println!(
+                "  carried over: {} items, {} folders, {} values",
+                report.replay.items, report.replay.folders, report.replay.entries
+            );
+            if !report.devices_to_rejoin.is_empty() {
+                println!("  devices that must rejoin (run `lp invite` here, `lp rejoin` there):");
+                for d in &report.devices_to_rejoin {
+                    println!("    {:<20} {}", d.name, d.fingerprint);
+                }
+            }
+            if report.quick_unlock_was_enabled {
+                println!("  quick unlock was turned off; turn it on again in the app");
+            }
+            for w in &report.warnings {
+                println!("  warning: {w}");
+            }
+        }
+        Cmd::Rejoin {
+            code,
+            addr,
+            name,
+            import,
+        } => {
+            let choice = import.as_deref().map(parse_import).transpose()?;
+            let pw = unlock_with_password(&cli, &engine)?;
+            let name = match name {
+                Some(n) => n.clone(),
+                None => engine.device_name().unwrap_or_default(),
+            };
+            println!("Looking for the inviting device...");
+            let preview = engine.survivor_join(code, addr, &pw, &name).await?;
+            println!(
+                "New vault {}{}",
+                preview.new_vault.fingerprint,
+                match &preview.new_vault.source_fingerprint {
+                    Some(src) => format!(" (recovered from {src})"),
+                    None => String::new(),
+                }
+            );
+            if !preview.new_vault.baseline_applies {
+                println!("  it was not recovered from this vault: every value here is offered");
+            }
+            println!(
+                "{} change(s) here that the new vault does not have (! = changed on both):",
+                preview.changes.len()
+            );
+            for (i, ch) in preview.changes.iter().enumerate() {
+                println!("{}", change_line(i + 1, ch));
+            }
+            let s = &preview.skipped;
+            println!(
+                "  not offered: {} identical, {} deleted for good in the new vault, {} \
+                 undecryptable, {} passkeys already there",
+                s.identical, s.purged_in_new_vault, s.undecryptable, s.passkey_already_there
+            );
+            let choice = choice.unwrap_or_else(|| {
+                if interactive() {
+                    let picked = preview
+                        .changes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| ask_yes(&format!("Import change {}?", i + 1)))
+                        .map(|(_, ch)| ch.id.clone())
+                        .collect();
+                    ImportChoice::Ids(picked)
+                } else {
+                    ImportChoice::None
+                }
+            });
+            let selected: Vec<String> = match choice {
+                ImportChoice::All => preview.changes.iter().map(|c| c.id.clone()).collect(),
+                ImportChoice::None => Vec::new(),
+                ImportChoice::Ids(ids) => ids,
+            };
+            if let Some(unknown) = selected
+                .iter()
+                .find(|id| !preview.changes.iter().any(|c| &c.id == *id))
+            {
+                engine.survivor_cancel(&preview.token)?;
+                bail!("unknown change id {unknown}; nothing was changed");
+            }
+            let report = match engine.survivor_commit(&preview.token, &selected).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = engine.survivor_cancel(&preview.token);
+                    return Err(e.into());
+                }
+            };
+            println!(
+                "Joined the new vault {} (generation {}); the old one is archive {}.",
+                report.new_vault_fingerprint, report.new_generation, report.archived_generation
+            );
+            println!(
+                "  imported {}, not selected {}, conflicts to resolve {}",
+                report.imported, report.skipped, report.conflicts
+            );
+            if report.quick_unlock_was_enabled {
+                println!("  quick unlock was turned off; turn it on again in the app");
+            }
+            for w in &report.warnings {
+                println!("  warning: {w}");
+            }
+            sync_briefly(&engine).await;
+        }
+        Cmd::RecoveryStatus => {
+            if engine.status() == VaultStatus::Locked {
+                unlock(&cli, &engine)?;
+            }
+            let st = engine.recovery_status()?;
+            if st.in_progress {
+                println!("A recovery or rejoin is in progress.");
+            }
+            if let Some(from) = &st.recovered_from {
+                println!(
+                    "This vault was recovered from {} (format {}) {}",
+                    from.vault_fingerprint,
+                    from.format,
+                    ago(Some(from.taken_ms))
+                );
+            }
+            for d in &st.outstanding_devices {
+                println!("  {:<20} {:<12} {}", d.name, d.status, d.fingerprint);
+            }
+            if st.archives.is_empty() {
+                println!("No recovery archives.");
+            }
+            for a in &st.archives {
+                println!(
+                    "Archive: generation {} vault {} (format {}) archived {}",
+                    a.generation,
+                    a.vault_fingerprint,
+                    a.format,
+                    ago(Some(a.archived_ms))
+                );
+            }
+        }
+        Cmd::ArchiveDelete {
+            generation,
+            fingerprint,
+        } => {
+            engine.delete_recovery_archive(*generation, fingerprint)?;
+            println!("archive {generation} deleted");
+        }
         Cmd::Doctor | Cmd::Gen { .. } => unreachable!(),
     }
     engine.stop_sync();
@@ -750,5 +1075,70 @@ async fn sync_briefly(engine: &Engine) {
         if ok > 0 {
             println!("pushed to {ok} device(s)");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("lp").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn recovery_subcommands_parse() {
+        assert!(matches!(
+            parse(&["recover", "--yes"]).unwrap().cmd,
+            Cmd::Recover { yes: true }
+        ));
+        let rejoin = parse(&[
+            "rejoin",
+            "1234-5678",
+            "--addr",
+            "192.168.1.2:7300",
+            "--import",
+            "none",
+        ])
+        .unwrap();
+        match rejoin.cmd {
+            Cmd::Rejoin {
+                code, addr, import, ..
+            } => {
+                assert_eq!(code, "1234-5678");
+                assert_eq!(addr, ["192.168.1.2:7300"]);
+                assert_eq!(import.as_deref(), Some("none"));
+            }
+            _ => panic!("not rejoin"),
+        }
+        assert!(matches!(
+            parse(&["recovery-status"]).unwrap().cmd,
+            Cmd::RecoveryStatus
+        ));
+        assert!(matches!(
+            parse(&["archive-delete", "0", "ABCD-EFGH-IJKL-MNOP"])
+                .unwrap()
+                .cmd,
+            Cmd::ArchiveDelete { generation: 0, .. }
+        ));
+        assert!(parse(&["archive-delete", "x", "y"]).is_err());
+    }
+
+    #[test]
+    fn import_choices() {
+        assert_eq!(parse_import("all").unwrap(), ImportChoice::All);
+        assert_eq!(parse_import(" NONE ").unwrap(), ImportChoice::None);
+        assert_eq!(
+            parse_import("item:a, field:b:password,").unwrap(),
+            ImportChoice::Ids(vec!["item:a".into(), "field:b:password".into()])
+        );
+        assert!(parse_import(" , ").is_err());
     }
 }

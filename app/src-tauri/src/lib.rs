@@ -141,6 +141,13 @@ enum UiEvent {
         version: u64,
         name: Option<String>,
     },
+    /// A recovery (or a rejoin) replaced the vault (vault ids in hex). `Status` and
+    /// `VaultChanged` follow; browser and provider sessions were closed and the old quick-unlock
+    /// credential removed (the UI may offer to turn quick unlock on again).
+    VaultReplaced {
+        old_vault: String,
+        new_vault: String,
+    },
 }
 
 fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
@@ -151,8 +158,15 @@ fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
         EngineEvent::PairingFinished { device, error } => {
             UiEvent::PairingFinished { device, error }
         }
-        // `Status` and `VaultChanged` follow it; the UI's reaction is a later task (9.2.3c).
-        EngineEvent::VaultReplaced { .. } => return None,
+        // `Status` and `VaultChanged` follow it.
+        EngineEvent::VaultReplaced {
+            old_vault,
+            new_vault,
+            ..
+        } => UiEvent::VaultReplaced {
+            old_vault,
+            new_vault,
+        },
         EngineEvent::Sync(s) => match s {
             SyncEvent::SyncCompleted {
                 peer,
@@ -260,6 +274,36 @@ pub(crate) fn main_window_showing(app: &AppHandle) -> bool {
         .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
 }
 
+/// Drops what belonged to a vault that a recovery or rejoin replaced: every browser and provider
+/// session closes (the clients stay paired and reconnect with a fresh handshake, so nothing
+/// keeps answering for the old vault), and the old quick-unlock credential goes (the engine
+/// already turned quick unlock off): Windows Hello's key is named after the old device id,
+/// Android keeps a biometric blob. Best effort, logged.
+fn vault_replaced(app: &AppHandle, old_device: &str) {
+    if let Some(broker) = app.try_state::<broker::BrokerState>() {
+        broker.broker.close_all();
+        info!("vault replaced: browser and provider sessions closed");
+    }
+    #[cfg(windows)]
+    {
+        let old = old_device.to_string();
+        tauri::async_runtime::spawn_blocking(move || match hello::try_delete(&old) {
+            Ok(()) => info!("vault replaced: the old Windows Hello key was removed"),
+            Err(e) => info!(error = %e, "vault replaced: no old Windows Hello key removed"),
+        });
+    }
+    #[cfg(target_os = "android")]
+    if let Some(state) = app.try_state::<AppState>() {
+        match std::fs::remove_file(commands::biometric_blob_path(&state)) {
+            Ok(()) => info!("vault replaced: the old biometric unlock was removed"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(error = %e, "vault replaced: the old biometric unlock stays"),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = old_device;
+}
+
 fn start_background(app: &AppHandle, engine: Engine) {
     // Forward engine events to the UI.
     let handle = app.clone();
@@ -269,6 +313,9 @@ fn start_background(app: &AppHandle, engine: Engine) {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if let EngineEvent::VaultReplaced { old_device, .. } = &ev {
+                        vault_replaced(&handle, old_device);
+                    }
                     if let Some(ui) = ui_event(ev) {
                         let _ = handle.emit("lp-event", ui);
                     }
@@ -454,6 +501,18 @@ pub fn run() {
             let loaded = settings::load(&dir);
             #[cfg(target_os = "android")]
             android::set_lock_when_away(loaded.auto_lock_minutes != 0);
+            // A biometric blob without quick unlock (a recovery turned it off, maybe while the
+            // app was not there to see it) can no longer unlock anything: remove it.
+            #[cfg(target_os = "android")]
+            {
+                let blob = dir.join("biometric.blob");
+                if !engine.quick_unlock_enabled() && blob.exists() {
+                    match std::fs::remove_file(&blob) {
+                        Ok(()) => info!("removed a biometric unlock that no longer applies"),
+                        Err(e) => warn!(error = %e, "could not remove a stale biometric unlock"),
+                    }
+                }
+            }
             let broker_dir = dir.clone();
             app.manage(AppState {
                 engine: engine.clone(),
@@ -542,6 +601,14 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::leave_vault,
+            commands::recovery_preview,
+            commands::recovery_commit,
+            commands::recovery_cancel,
+            commands::recovery_status,
+            commands::recovery_delete_archive,
+            commands::survivor_join,
+            commands::survivor_commit,
+            commands::survivor_cancel,
             commands::browser_status,
             commands::browser_install,
             commands::browser_remove,

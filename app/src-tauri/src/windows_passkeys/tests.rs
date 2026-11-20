@@ -16,7 +16,7 @@ use super::model::{
     System, clean_path, has_plugin_api, parse_manifest_package, parse_packages, parse_report,
     query_script, register_script, remove_script, same_path,
 };
-use super::sync::Debounce;
+use super::sync::{Debounce, wants_cache_run};
 
 const BUNDLE: &str = r"C:\Apps\LocalPass\windows-passkeys";
 const APP: &str = r"C:\Apps\LocalPass\localpass.exe";
@@ -969,6 +969,37 @@ fn a_locked_vault_drops_the_pending_run() {
     d.clear();
     assert_eq!(d.wait(t0 + Duration::from_secs(10)), None);
     assert!(!d.take(t0 + Duration::from_secs(10)));
+}
+
+#[test]
+fn a_replaced_vault_triggers_one_cache_run() {
+    use lp_engine::{EngineEvent, VaultStatus};
+    // What a recovery or a survivor's rejoin emits, in order.
+    let replacement = [
+        EngineEvent::VaultReplaced {
+            old_vault: "aa".into(),
+            new_vault: "bb".into(),
+            old_device: "cc".into(),
+            new_device: "dd".into(),
+        },
+        EngineEvent::Status(VaultStatus::Unlocked),
+        EngineEvent::VaultChanged,
+    ];
+    let quiet = Duration::from_secs(3);
+    let t0 = Instant::now();
+    let mut d = Debounce::new(quiet);
+    for (i, ev) in replacement.iter().enumerate() {
+        assert!(wants_cache_run(ev), "{i}");
+        d.event(t0 + Duration::from_millis(i as u64));
+    }
+    assert!(
+        d.take(t0 + quiet + Duration::from_millis(2)),
+        "one run is due"
+    );
+    d.finish();
+    assert_eq!(d.wait(t0 + Duration::from_secs(10)), None, "only one");
+    // A lock does not ask for a run.
+    assert!(!wants_cache_run(&EngineEvent::Status(VaultStatus::Locked)));
 }
 
 // ---- the real OS, with a throwaway package ----

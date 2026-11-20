@@ -520,7 +520,7 @@ async fn recovered_pair(pd: &Path, ld: &Path) -> (Engine, Engine, String) {
 /// preview and commit (the commit then answers `StalePreview`); take a new preview then.
 async fn recover(e: &Engine) {
     for _ in 0..10 {
-        let p = e.recovery_preview(PW).unwrap();
+        let p = e.recovery_preview(PW).await.unwrap();
         match e.recovery_commit(&p.token).await {
             Ok(_) => return,
             Err(EngineError::StalePreview) => tokio::time::sleep(Duration::from_millis(50)).await,

@@ -79,6 +79,18 @@ impl Nudge {
     }
 }
 
+/// Whether `event` (re)starts the quiet period before a cache run: a vault change, an unlock and a
+/// replaced vault (a recovery or rejoin, which `Status(Unlocked)` and `VaultChanged` follow too):
+/// the new vault's passkeys must reach the cache.
+pub fn wants_cache_run(event: &EngineEvent) -> bool {
+    matches!(
+        event,
+        EngineEvent::VaultChanged
+            | EngineEvent::Status(VaultStatus::Unlocked)
+            | EngineEvent::VaultReplaced { .. }
+    )
+}
+
 /// Starts the task that follows the engine's events. Called once, from the app's setup.
 pub fn spawn(manager: Arc<Manager>, engine: Engine, nudge: Nudge) {
     let mut events = engine.subscribe();
@@ -88,8 +100,8 @@ pub fn spawn(manager: Arc<Manager>, engine: Engine, nudge: Nudge) {
             let wait = debounce.wait(Instant::now());
             tokio::select! {
                 event = events.recv() => match event {
-                    Ok(EngineEvent::VaultChanged | EngineEvent::Status(VaultStatus::Unlocked))
-                    | Err(RecvError::Lagged(_)) => debounce.event(Instant::now()),
+                    Ok(ev) if wants_cache_run(&ev) => debounce.event(Instant::now()),
+                    Err(RecvError::Lagged(_)) => debounce.event(Instant::now()),
                     Ok(_) => {}
                     Err(RecvError::Closed) => break,
                 },

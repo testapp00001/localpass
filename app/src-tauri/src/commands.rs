@@ -6,7 +6,8 @@ use std::time::Duration;
 use lp_core::passgen::PasswordOptions;
 use lp_engine::{
     DeviceInfo, DuplicateGroup, Engine, FolderView, FormatState, ImportReport, InviteInfo,
-    ItemInput, ItemQuery, ItemSummary, ItemView, SyncStatus, TotpCode, VaultStatus,
+    ItemInput, ItemQuery, ItemSummary, ItemView, RecoveryPreview, RecoveryReport, RecoveryStatus,
+    SurvivorPreview, SurvivorReport, SyncStatus, TotpCode, VaultStatus,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -87,7 +88,7 @@ fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
 }
 
 #[cfg(target_os = "android")]
-fn biometric_blob_path(state: &AppState) -> std::path::PathBuf {
+pub(crate) fn biometric_blob_path(state: &AppState) -> std::path::PathBuf {
     state.data_dir.join("biometric.blob")
 }
 
@@ -742,6 +743,109 @@ pub fn leave_vault(state: State<'_, AppState>) -> CmdResult<()> {
         crate::hello::delete(&id);
     }
     state.engine.leave_vault().map_err(err)
+}
+
+// ---- vault recovery and rejoining a recovered vault (Phase 9.2) ----
+//
+// The DTOs carry no secret value (see `lp_engine::recovery` and `lp_engine::survivor`). While a
+// preview is pending, sync is paused; while a commit or review runs, the vault is frozen.
+
+/// Checks the master password again and says what replacing the vault would do. Sync pauses
+/// until the preview is committed, cancelled, expires or the vault locks.
+#[tauri::command]
+pub async fn recovery_preview(
+    state: State<'_, AppState>,
+    password: String,
+) -> CmdResult<RecoveryPreview> {
+    let password = Zeroizing::new(password);
+    let preview = state
+        .engine
+        .recovery_preview(&password)
+        .await
+        .map_err(err)?;
+    state.touch();
+    Ok(preview)
+}
+
+/// Replaces the vault as the preview `token` described.
+#[tauri::command]
+pub async fn recovery_commit(
+    state: State<'_, AppState>,
+    token: String,
+) -> CmdResult<RecoveryReport> {
+    let report = state.engine.recovery_commit(&token).await.map_err(err)?;
+    state.touch();
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn recovery_cancel(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    state.engine.recovery_cancel(&token).map_err(err)
+}
+
+#[tauri::command]
+pub fn recovery_status(state: State<'_, AppState>) -> CmdResult<RecoveryStatus> {
+    state.engine.recovery_status().map_err(err)
+}
+
+/// Deletes the recovery archive `generation`; `fingerprint` must be its vault fingerprint as
+/// `recovery_status` lists it (the user types or confirms it).
+#[tauri::command]
+pub async fn recovery_delete_archive(
+    state: State<'_, AppState>,
+    generation: u64,
+    fingerprint: String,
+) -> CmdResult<()> {
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine
+            .delete_recovery_archive(generation, &fingerprint)
+            .map_err(err)
+    })
+    .await
+}
+
+/// Joins the recovered vault `input` (invite code or QR payload) belongs to while this device
+/// still has its old vault, and lists this device's changes the new vault does not have.
+#[tauri::command]
+pub async fn survivor_join(
+    state: State<'_, AppState>,
+    input: String,
+    addrs: Vec<String>,
+    password: String,
+    device_name: String,
+) -> CmdResult<SurvivorPreview> {
+    let password = Zeroizing::new(password);
+    let preview = state
+        .engine
+        .survivor_join(&input, &addrs, &password, device_name.trim())
+        .await
+        .map_err(err)?;
+    state.touch();
+    Ok(preview)
+}
+
+/// Imports the `selected` changes (ids from the preview) and switches to the new vault.
+#[tauri::command]
+pub async fn survivor_commit(
+    state: State<'_, AppState>,
+    token: String,
+    selected: Vec<String>,
+) -> CmdResult<SurvivorReport> {
+    let report = state
+        .engine
+        .survivor_commit(&token, &selected)
+        .await
+        .map_err(err)?;
+    state.touch();
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn survivor_cancel(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    // Rolling the staged generation back deletes files: off the UI thread.
+    let engine = state.engine.clone();
+    blocking(move || engine.survivor_cancel(&token).map_err(err)).await
 }
 
 // ---- browser extension and passkey provider connection ----

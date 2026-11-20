@@ -306,7 +306,9 @@ export type UiEvent =
   | { type: "verifyUser"; requestId: number; reason: string }
   | { type: "verifyUserCancelled"; requestId: number }
   | { type: "windowShown" }
-  | ({ type: "unlockWaiting" } & UnlockWaiting);
+  | ({ type: "unlockWaiting" } & UnlockWaiting)
+  /** A recovery or rejoin replaced the vault (vault ids in hex); `status` and `vaultChanged` follow. */
+  | { type: "vaultReplaced"; oldVault: string; newVault: string };
 
 /** Which browser (broker client) waits for an unlock; `version` grows with every change. */
 export interface UnlockWaiting {
@@ -325,6 +327,182 @@ export interface AndroidSetup {
   localNetwork: SetupState;
 }
 export type SetupTarget = "autofill" | "credentials" | "app" | "security";
+
+// ---- vault recovery and rejoining (Rust: lp_engine::recovery, lp_engine::survivor) ----
+// None of these carries a secret value.
+
+export interface RecoverySource {
+  vaultFingerprint: string;
+  format: number;
+  generation: number;
+  /** Snapshot revision (hex). */
+  revision: string;
+  takenMs: number;
+}
+
+export interface ThisDeviceInfo {
+  fingerprint: string;
+  name: string;
+  platform: string;
+}
+
+export interface RecoveryCounts {
+  liveItems: number;
+  trashedItems: number;
+  /** Folders that are not deleted. */
+  folders: number;
+  /** Passkeys outside the trash. */
+  passkeys: number;
+  historyValues: number;
+  conflictedFields: number;
+  purged: number;
+}
+
+export interface RecoveryReview {
+  futureDated: number;
+  outOfRange: number;
+  flagged: number;
+  undecryptable: number;
+}
+
+export interface RecoveryDevice {
+  name: string;
+  platform: string;
+  /** Preview: "active" | "revoked" | "pending"; report: "mustRejoin"; status: "outstanding" | "rejoined". */
+  status: string;
+  fingerprint: string;
+  isThisDevice: boolean;
+  appliedSeq: number;
+}
+
+export interface RecoveryEffects {
+  devicesThatMustRejoin: number;
+  quickUnlockWillBeDisabled: boolean;
+  browserAndProviderSessionsClose: boolean;
+  sourceKeptAsArchive: boolean;
+  legacyMigration: boolean;
+}
+
+export interface RecoveryPreview {
+  /** Commits (`recoveryCommit`) or cancels (`recoveryCancel`) this preview. Sync is paused meanwhile. */
+  token: string;
+  source: RecoverySource;
+  thisDevice: ThisDeviceInfo;
+  counts: RecoveryCounts;
+  review: RecoveryReview;
+  devices: RecoveryDevice[];
+  effects: RecoveryEffects;
+}
+
+export interface ReplayReport {
+  items: number;
+  folders: number;
+  purges: number;
+  entries: number;
+  ops: number;
+  skippedItems: string[];
+  skippedPurgedItems: string[];
+  skippedPasskeys: string[];
+  skippedFolders: string[];
+  skippedPurges: string[];
+  unresolvedBases: number;
+}
+
+export interface RecoveryReport {
+  newVaultFingerprint: string;
+  newGeneration: number;
+  archivedGeneration: number;
+  replay: ReplayReport;
+  devicesToRejoin: RecoveryDevice[];
+  /** Quick unlock was on before: offer to turn it on again. */
+  quickUnlockWasEnabled: boolean;
+  warnings: string[];
+}
+
+export interface RecoveryArchive {
+  generation: number;
+  vaultFingerprint: string;
+  format: number;
+  archivedMs: number;
+}
+
+export interface RecoveredFrom {
+  vaultFingerprint: string;
+  format: number;
+  takenMs: number;
+}
+
+export interface RecoveryStatus {
+  inProgress: boolean;
+  archives: RecoveryArchive[];
+  /** Unlocked only. */
+  recoveredFrom: RecoveredFrom | null;
+  /** Unlocked only: the source's other devices, "outstanding" or "rejoined". */
+  outstandingDevices: RecoveryDevice[];
+}
+
+export interface SurvivorNewVault {
+  fingerprint: string;
+  recovered: boolean;
+  baselineApplies: boolean;
+  sourceFingerprint: string | null;
+}
+
+export interface SurvivorThisVault {
+  fingerprint: string;
+  format: number;
+}
+
+export type SurvivorChangeKind = "newItem" | "changedField" | "deletedForGood" | "folder";
+
+export interface SurvivorChange {
+  /** Stable id, passed back in `selected`. */
+  id: string;
+  kind: SurvivorChangeKind;
+  conflict: boolean;
+  itemId: string | null;
+  itemTitle: string | null;
+  field: string | null;
+  fieldLabel: string | null;
+  /** A secret field: no value is shown. */
+  secret: boolean;
+  thisValue: string | null;
+  newVaultValue: string | null;
+  note: string | null;
+}
+
+export interface SurvivorSkipped {
+  identical: number;
+  purgedInNewVault: number;
+  undecryptable: number;
+  passkeyAlreadyThere: number;
+}
+
+export interface SurvivorEffects {
+  sourceKeptAsArchive: boolean;
+  quickUnlockWillBeDisabled: boolean;
+  browserAndProviderSessionsClose: boolean;
+}
+
+export interface SurvivorPreview {
+  token: string;
+  newVault: SurvivorNewVault;
+  thisVault: SurvivorThisVault;
+  changes: SurvivorChange[];
+  skipped: SurvivorSkipped;
+  effects: SurvivorEffects;
+}
+
+export interface SurvivorReport {
+  newVaultFingerprint: string;
+  newGeneration: number;
+  archivedGeneration: number;
+  imported: number;
+  skipped: number;
+  conflicts: number;
+  quickUnlockWasEnabled: boolean;
+  warnings: string[];
+}
 
 export function onEvent(handler: (e: UiEvent) => void): Promise<UnlistenFn> {
   return listen<UiEvent>("lp-event", (e) => handler(e.payload));
@@ -396,6 +574,16 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   leaveVault: () => invoke<void>("leave_vault"),
+  recoveryPreview: (password: string) => invoke<RecoveryPreview>("recovery_preview", { password }),
+  recoveryCommit: (token: string) => invoke<RecoveryReport>("recovery_commit", { token }),
+  recoveryCancel: (token: string) => invoke<void>("recovery_cancel", { token }),
+  recoveryStatus: () => invoke<RecoveryStatus>("recovery_status"),
+  recoveryDeleteArchive: (generation: number, fingerprint: string) =>
+    invoke<void>("recovery_delete_archive", { generation, fingerprint }),
+  survivorJoin: (input: string, addrs: string[], password: string, deviceName: string) =>
+    invoke<SurvivorPreview>("survivor_join", { input, addrs, password, deviceName }),
+  survivorCommit: (token: string, selected: string[]) => invoke<SurvivorReport>("survivor_commit", { token, selected }),
+  survivorCancel: (token: string) => invoke<void>("survivor_cancel", { token }),
   browserStatus: () => invoke<BrowserStatus>("browser_status"),
   browserInstall: () => invoke<BrowserStatus>("browser_install"),
   browserRemove: () => invoke<BrowserStatus>("browser_remove"),

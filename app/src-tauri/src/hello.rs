@@ -275,5 +275,12 @@ pub fn verify_user(cancel: &CancelHandle, why: &'static str) -> Result<(), Strin
 }
 
 pub fn delete(vault_id: &str) {
-    let _ = KeyCredentialManager::DeleteAsync(&credential_name(vault_id)).and_then(|op| op.join());
+    let _ = try_delete(vault_id);
+}
+
+/// [`delete`] with the outcome (a missing credential is an error too), for the log.
+pub fn try_delete(vault_id: &str) -> Result<(), String> {
+    KeyCredentialManager::DeleteAsync(&credential_name(vault_id))
+        .and_then(|op| op.join())
+        .map_err(|e| e.message().to_string())
 }

@@ -84,7 +84,8 @@ fn code(e: &EngineError) -> &'static str {
         | EngineError::MigrationRequired
         | EngineError::UnsupportedVaultFormat { .. }
         | EngineError::RecoveryInProgress
-        | EngineError::VaultReplaced => "unsupported",
+        | EngineError::VaultReplaced
+        | EngineError::SyncStillRunning => "unsupported",
         EngineError::PasskeyExists => "passkeyExists",
         EngineError::StalePreview => "invalid",
         _ => "error",
@@ -224,6 +225,7 @@ mod tests {
         );
         assert_eq!(code(&EngineError::RecoveryInProgress), "unsupported");
         assert_eq!(code(&EngineError::VaultReplaced), "unsupported");
+        assert_eq!(code(&EngineError::SyncStillRunning), "unsupported");
         assert_eq!(code(&EngineError::StalePreview), "invalid");
     }
 }

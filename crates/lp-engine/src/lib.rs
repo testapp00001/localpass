@@ -136,11 +136,15 @@ pub enum EngineEvent {
         device: Option<String>,
         error: Option<String>,
     },
-    /// A recovery replaced this device's vault with a new one (vault ids in hex).
-    /// `Status(Unlocked)` and `VaultChanged` follow. Clients drop anything tied to the old vault.
+    /// A recovery (or a survivor's rejoin) replaced this device's vault with a new one (vault
+    /// and device ids in hex; this device has a new identity in the new vault).
+    /// `Status(Unlocked)` and `VaultChanged` follow. Clients drop anything tied to the old vault
+    /// or the old device id (browser sessions, a quick-unlock credential named after it).
     VaultReplaced {
         old_vault: String,
         new_vault: String,
+        old_device: String,
+        new_device: String,
     },
 }
 
@@ -241,6 +245,9 @@ pub(crate) struct Inner {
     /// Someone asked for sync to stay on (`start_sync`) rather than for one round (`sync_once`): the
     /// background round must then leave the service running when it ends.
     sync_wanted: AtomicBool,
+    /// A recovery preview is being made or is pending (`recovery.rs`): sync stays off so no
+    /// incoming change makes the preview stale. Writes still work (and make it stale).
+    sync_paused: AtomicBool,
     approvals: Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
     next_request: AtomicU64,
     /// The one pending recovery preview (its secrets are wiped on drop).
@@ -277,6 +284,7 @@ impl Engine {
                 session: Mutex::new(None),
                 sync: Mutex::new(None),
                 sync_wanted: AtomicBool::new(false),
+                sync_paused: AtomicBool::new(false),
                 approvals: Mutex::new(BTreeMap::new()),
                 next_request: AtomicU64::new(1),
                 preview: Mutex::new(None),
@@ -691,7 +699,7 @@ impl Engine {
     /// Wipes decrypted data from memory. Sync keeps running. A pending recovery preview is
     /// discarded.
     pub fn lock(&self) {
-        self.discard_preview();
+        self.discard_preview(true);
         // An open survivor review needs this session: it is rolled back first.
         self.discard_survivor_review();
         let was = self.session().take();
@@ -1604,15 +1612,23 @@ impl Engine {
     }
 
     /// Starts background sync (works while locked) and keeps it on until [`Engine::stop_sync`].
+    /// While a recovery preview is pending, sync is only noted as wanted and starts when the
+    /// preview ends.
     pub async fn start_sync(&self) -> Result<()> {
         self.ensure_sync_allowed()?;
         self.inner.sync_wanted.store(true, Ordering::SeqCst);
+        if self.sync_paused() {
+            return Ok(());
+        }
         self.start_service().await
     }
 
-    async fn start_service(&self) -> Result<()> {
+    pub(crate) async fn start_service(&self) -> Result<()> {
         // The single path that starts the listener, dialer, mDNS and scheduler.
         self.ensure_sync_allowed()?;
+        if self.sync_paused() {
+            return Err(EngineError::RecoveryInProgress);
+        }
         if self.sync_running() {
             return Ok(());
         }
@@ -1637,6 +1653,11 @@ impl Engine {
             if slot.is_some() {
                 svc.shutdown();
                 return Ok(());
+            }
+            // A preview that started pausing meanwhile: its shutdown took the slot already.
+            if self.inner.sync_paused.load(Ordering::SeqCst) {
+                svc.shutdown();
+                return Err(EngineError::RecoveryInProgress);
             }
             *slot = Some(svc);
         }
@@ -1708,7 +1729,7 @@ impl Engine {
 
     /// Stops sync and waits, at most `limit`, until every sync session that was already running
     /// has ended. True when none is left (or sync was not running).
-    async fn shut_down_service_and_wait(&self, limit: Duration) -> bool {
+    pub(crate) async fn shut_down_service_and_wait(&self, limit: Duration) -> bool {
         let svc = self.inner.sync.lock().expect("sync").take();
         match svc {
             Some(s) => s.shutdown_and_wait(limit).await,
@@ -1719,6 +1740,9 @@ impl Engine {
     /// Syncs with every reachable peer now and waits.
     pub async fn sync_now(&self) -> Result<Vec<SyncAttempt>> {
         self.ensure_sync_allowed()?;
+        if self.sync_paused() {
+            return Err(EngineError::RecoveryInProgress);
+        }
         let sync = self.sync_service().ok_or(EngineError::SyncNotRunning)?;
         let res = sync.sync_now().await;
         if self.catch_up().unwrap_or(false) {
@@ -1729,6 +1753,9 @@ impl Engine {
 
     pub async fn sync_with(&self, addr: SocketAddr, allow_public: bool) -> Result<()> {
         self.ensure_sync_allowed()?;
+        if self.sync_paused() {
+            return Err(EngineError::RecoveryInProgress);
+        }
         let sync = self.sync_service().ok_or(EngineError::SyncNotRunning)?;
         sync.sync_with(addr, allow_public).await?;
         if self.catch_up().unwrap_or(false) {

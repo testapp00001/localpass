@@ -414,7 +414,7 @@ impl Engine {
         })
         .await
         .map_err(|e| EngineError::Invalid(e.to_string()))??;
-        self.discard_preview();
+        self.discard_preview(false);
 
         // Freeze exactly like a recovery commit.
         if ctx
@@ -1123,7 +1123,7 @@ impl Engine {
             imported,
             "joined the new vault as a survivor"
         );
-        self.emit_replaced(&source.vault_id, &new_vault);
+        self.emit_replaced(&source);
         Ok(report)
     }
 }

@@ -52,7 +52,7 @@ fn single(dir: &Path) -> Engine {
 }
 
 async fn recover(e: &Engine) -> RecoveryReport {
-    let preview = e.recovery_preview(PW).unwrap();
+    let preview = e.recovery_preview(PW).await.unwrap();
     e.recovery_commit(&preview.token).await.unwrap()
 }
 
@@ -112,7 +112,7 @@ async fn recovery_replaces_identity_and_keys_and_keeps_every_value() {
     let old = phone.ctx().unwrap();
     let (old_vk, old_nk, old_noise, old_salt) = old_keys(&phone);
 
-    let preview = phone.recovery_preview(PW).unwrap();
+    let preview = phone.recovery_preview(PW).await.unwrap();
     assert_eq!(preview.source.format, LOGICAL_VAULT_FORMAT);
     assert_eq!(preview.source.generation, 0);
     assert_eq!(
@@ -384,7 +384,7 @@ async fn a_legacy_vault_migrates_to_a_writable_format_2_vault() {
     e.unlock(PW).unwrap();
     let source = e.snapshot().unwrap();
     let before = op_count(&e);
-    let preview = e.recovery_preview(PW).unwrap();
+    let preview = e.recovery_preview(PW).await.unwrap();
     assert_eq!(op_count(&e), before, "a preview writes nothing");
     assert!(preview.effects.legacy_migration);
     assert_eq!(preview.source.format, LEGACY_VAULT_FORMAT);
@@ -422,7 +422,7 @@ async fn stale_and_invalid_previews_change_nothing() {
     phone.save_item(&login("Mail", "pw-1")).unwrap();
 
     assert!(matches!(
-        phone.recovery_preview("not the password"),
+        phone.recovery_preview("not the password").await,
         Err(EngineError::WrongPassword)
     ));
     assert!(matches!(
@@ -431,7 +431,7 @@ async fn stale_and_invalid_previews_change_nothing() {
     ));
 
     // A local edit after the preview.
-    let p = phone.recovery_preview(PW).unwrap();
+    let p = phone.recovery_preview(PW).await.unwrap();
     phone.save_item(&login("Edit", "pw")).unwrap();
     let before = source_state(&phone);
     assert!(matches!(
@@ -443,58 +443,86 @@ async fn stale_and_invalid_previews_change_nothing() {
     assert!(phone.sync_running(), "sync is back on");
     phone.save_item(&login("Works", "pw")).unwrap();
 
-    // An incoming sync after the preview.
-    let p = phone.recovery_preview(PW).unwrap();
+    // An incoming sync after the preview cannot land: sync is paused while it is pending. A
+    // cancel with a wrong token keeps the preview (and the pause); the right one ends both.
+    let phone_addr = addr(&phone).parse().unwrap();
+    let p = phone.recovery_preview(PW).await.unwrap();
+    assert!(!phone.sync_running(), "paused by the preview");
     laptop.save_item(&login("From laptop", "pw")).unwrap();
-    sync(&laptop, &phone).await;
+    assert!(laptop.sync_with(phone_addr, false).await.is_err());
+    assert!(matches!(
+        phone.sync_now().await,
+        Err(EngineError::RecoveryInProgress)
+    ));
+    phone.start_sync().await.unwrap();
+    assert!(!phone.sync_running(), "only noted while paused");
+    assert!(matches!(
+        phone.recovery_cancel("00"),
+        Err(EngineError::StalePreview)
+    ));
+    assert!(!phone.sync_running());
+    phone.recovery_cancel(&p.token).unwrap();
+    wait_for_sync(&phone).await;
+    nothing_staged(pd.path());
     assert!(matches!(
         phone.recovery_commit(&p.token).await,
         Err(EngineError::StalePreview)
     ));
-    nothing_staged(pd.path());
     // ... and sync works again.
     laptop.save_item(&login("Again", "pw")).unwrap();
     sync(&laptop, &phone).await;
 
     // A second preview replaces the first; a wrong token does not use it up.
-    let first = phone.recovery_preview(PW).unwrap();
-    let second = phone.recovery_preview(PW).unwrap();
+    let first = phone.recovery_preview(PW).await.unwrap();
+    let second = phone.recovery_preview(PW).await.unwrap();
     assert!(matches!(
         phone.recovery_commit(&first.token).await,
         Err(EngineError::StalePreview)
     ));
-    // Locking discards it.
+    // Locking discards it, and sync comes back.
+    assert!(!phone.sync_running());
     phone.lock();
+    wait_for_sync(&phone).await;
     phone.unlock(PW).unwrap();
     assert!(matches!(
         phone.recovery_commit(&second.token).await,
         Err(EngineError::StalePreview)
     ));
-    // Expiry.
+    // Expiry (the commit checks it).
     phone.set_recovery_hooks(Hooks {
         ttl: Some(Duration::ZERO),
         at: None,
         ..Default::default()
     });
-    let p = phone.recovery_preview(PW).unwrap();
+    let p = phone.recovery_preview(PW).await.unwrap();
     std::thread::sleep(Duration::from_millis(5));
     assert!(matches!(
         phone.recovery_commit(&p.token).await,
         Err(EngineError::StalePreview)
     ));
+    wait_for_sync(&phone).await;
+    // Expiry with nobody asking: the preview's timer ends the pause.
+    phone.set_recovery_hooks(Hooks {
+        ttl: Some(Duration::from_millis(200)),
+        at: None,
+        ..Default::default()
+    });
+    let _unused = phone.recovery_preview(PW).await.unwrap();
+    assert!(!phone.sync_running());
+    wait_for_sync(&phone).await;
     phone.set_recovery_hooks(Hooks::default());
     nothing_staged(pd.path());
 
     // Locked: no preview.
     phone.lock();
     assert!(matches!(
-        phone.recovery_preview(PW),
+        phone.recovery_preview(PW).await,
         Err(EngineError::Locked)
     ));
     phone.unlock(PW).unwrap();
 
     // A token works once.
-    let p = phone.recovery_preview(PW).unwrap();
+    let p = phone.recovery_preview(PW).await.unwrap();
     phone.recovery_commit(&p.token).await.unwrap();
     assert!(matches!(
         phone.recovery_commit(&p.token).await,
@@ -503,8 +531,8 @@ async fn stale_and_invalid_previews_change_nothing() {
     assert_eq!(generation::load(pd.path()).unwrap().active, 1);
 }
 
-#[test]
-fn a_vault_from_a_newer_build_is_not_recovered() {
+#[tokio::test]
+async fn a_vault_from_a_newer_build_is_not_recovered() {
     let dir = tempfile::tempdir().unwrap();
     {
         let e = open(dir.path(), CURRENT_VAULT_FORMAT);
@@ -520,7 +548,7 @@ fn a_vault_from_a_newer_build_is_not_recovered() {
     }
     let e = open(dir.path(), CURRENT_VAULT_FORMAT);
     assert!(matches!(
-        e.recovery_preview(PW),
+        e.recovery_preview(PW).await,
         Err(EngineError::UnsupportedVaultFormat { .. })
     ));
     assert!(!dir.path().join(STATE_FILE).exists());
@@ -545,7 +573,7 @@ async fn a_crash_at_any_step_resolves_on_restart_without_a_partial_vault() {
             at: Some((step, Action::Crash)),
             ..Default::default()
         });
-        let p = e.recovery_preview(PW).unwrap();
+        let p = e.recovery_preview(PW).await.unwrap();
         assert!(e.recovery_commit(&p.token).await.is_err(), "{step:?}");
         if step == Step::DuringReplay {
             assert!(
@@ -607,7 +635,7 @@ async fn a_failed_recovery_changes_nothing_and_everything_works_after() {
             at: Some((step, action)),
             ..Default::default()
         });
-        let p = phone.recovery_preview(PW).unwrap();
+        let p = phone.recovery_preview(PW).await.unwrap();
         match phone.recovery_commit(&p.token).await {
             Err(e) => assert!(e.to_string().contains(expect), "{step:?}: {e}"),
             Ok(r) => panic!("{step:?}: {r:?}"),
@@ -755,7 +783,7 @@ fn quick_unlock_is_turned_off_by_a_recovery() {
     e.quick_unlock_enable(&quick).unwrap();
     assert!(e.quick_unlock_enabled());
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let p = e.recovery_preview(PW).unwrap();
+    let p = rt.block_on(e.recovery_preview(PW)).unwrap();
     assert!(p.effects.quick_unlock_will_be_disabled);
     let report = rt.block_on(e.recovery_commit(&p.token)).unwrap();
     assert!(report.quick_unlock_was_enabled);
@@ -942,13 +970,15 @@ async fn a_sync_session_still_running_stops_the_commit_before_staging() {
         drain: Some(Duration::from_millis(300)),
         ..Default::default()
     });
-    // An inbound connection that has sent nothing yet: its session task keeps running.
+    // An inbound connection that has sent nothing yet: its session task keeps running. The
+    // preview pauses sync first, so it is the preview that stops (the commit drains as a
+    // backstop).
     let quiet = tokio::net::TcpStream::connect(addr(&e)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let p = e.recovery_preview(PW).unwrap();
-    let err = e.recovery_commit(&p.token).await.unwrap_err();
+    let err = e.recovery_preview(PW).await.unwrap_err();
     assert!(matches!(err, EngineError::SyncStillRunning), "{err}");
     assert!(err.to_string().contains("try again"));
+    wait_for_sync(&e).await;
     // Nothing was staged or changed; writes and sync work again.
     nothing_staged(dir.path());
     assert_eq!(source_state(&e), before);
@@ -962,6 +992,78 @@ async fn a_sync_session_still_running_stops_the_commit_before_staging() {
     e.set_recovery_hooks(Hooks::default());
     let report = recover(&e).await;
     assert_eq!(report.new_generation, 1);
+}
+
+/// Waits (bounded) until sync runs again after a preview ended.
+async fn wait_for_sync(e: &Engine) {
+    for _ in 0..100 {
+        if e.sync_running() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("sync did not start again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_preview_pauses_sync_so_a_peer_change_cannot_make_it_stale() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop) = pair(pd.path(), ld.path()).await;
+    phone.save_item(&login("Mail", "pw-1")).unwrap();
+    sync(&laptop, &phone).await;
+    let phone_addr = addr(&phone).parse().unwrap();
+    let p = phone.recovery_preview(PW).await.unwrap();
+    assert!(!phone.sync_running());
+    // The peer's change cannot reach the phone while the preview is pending ...
+    laptop.save_item(&login("From laptop", "pw")).unwrap();
+    assert!(laptop.sync_with(phone_addr, false).await.is_err());
+    // ... so the commit is not stale.
+    let report = phone.recovery_commit(&p.token).await.unwrap();
+    assert_eq!(report.new_generation, 1);
+    wait_for_sync(&phone).await;
+    let titles: Vec<String> = phone
+        .list_items(&ItemQuery::default())
+        .unwrap()
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert!(titles.contains(&"Mail".to_string()));
+    assert!(!titles.contains(&"From laptop".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_commit_and_a_wrong_cancel_handle_the_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = single(dir.path());
+    e.start_sync().await.unwrap();
+    // A wrong token keeps the preview and the pause.
+    let p = e.recovery_preview(PW).await.unwrap();
+    assert!(e.recovery_cancel("ab").is_err());
+    assert!(!e.sync_running());
+    // A replacing preview keeps sync paused; the first token is gone.
+    let second = e.recovery_preview(PW).await.unwrap();
+    assert!(matches!(
+        e.recovery_cancel(&p.token),
+        Err(EngineError::StalePreview)
+    ));
+    assert!(!e.sync_running());
+    // A stale commit (a local edit) resumes sync.
+    e.save_item(&login("Edit", "pw")).unwrap();
+    assert!(matches!(
+        e.recovery_commit(&second.token).await,
+        Err(EngineError::StalePreview)
+    ));
+    wait_for_sync(&e).await;
+    // Sync stopped by the user stays off after a cancel.
+    let p = e.recovery_preview(PW).await.unwrap();
+    e.stop_sync();
+    e.recovery_cancel(&p.token).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!e.sync_running());
+    // Without sync: a preview and its commit work as before.
+    let report = recover(&e).await;
+    assert_eq!(report.new_generation, 1);
+    assert!(!e.sync_running());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -997,7 +1099,7 @@ async fn a_vault_being_replaced_refuses_every_write_sync_and_pairing() {
         at: Some((Step::BeforeStaging, Action::Crash)),
         ..Default::default()
     });
-    let p = e.recovery_preview(PW).unwrap();
+    let p = e.recovery_preview(PW).await.unwrap();
     assert!(e.recovery_commit(&p.token).await.is_err());
     assert!(!e.sync_running(), "sync stopped");
     let before = source_state(&e);
@@ -1017,7 +1119,7 @@ async fn a_vault_being_replaced_refuses_every_write_sync_and_pairing() {
     frozen(e.invite_respond(1, true));
     frozen(e.change_master_password(PW, "another master pw"));
     frozen(e.quick_unlock_enable(&Key32::random().unwrap()));
-    frozen(e.recovery_preview(PW).map(|_| ()));
+    frozen(e.recovery_preview(PW).await.map(|_| ()));
     frozen(e.leave_vault());
     assert!(e.recovery_status().unwrap().in_progress);
     // Reading still works.

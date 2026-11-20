@@ -110,6 +110,9 @@ export default function App() {
         case "unlockWaiting":
           window.dispatchEvent(new CustomEvent("lp-unlock-waiting", { detail: { version: e.version, name: e.name } }));
           break;
+        case "vaultReplaced":
+          window.dispatchEvent(new CustomEvent("lp-vault-replaced", { detail: { oldVault: e.oldVault, newVault: e.newVault } }));
+          break;
         case "extensionPairingCancelled":
           // The program that asked gave up; there is nothing left to answer.
           setBrowserPairing((current) => (current?.requestId === e.requestId ? null : current));

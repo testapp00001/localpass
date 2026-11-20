@@ -232,6 +232,9 @@ pub(crate) struct Preview {
     revision: Vec<u8>,
     created: Instant,
     ttl: Duration,
+    /// The runtime the preview was made on: sync resumes on it when the preview ends, also
+    /// from a thread outside it ([`Engine::lock`], [`Engine::recovery_cancel`]).
+    rt: tokio::runtime::Handle,
 }
 
 // ---- test hooks ----
@@ -340,8 +343,62 @@ impl Engine {
         PREVIEW_TTL
     }
 
-    pub(crate) fn discard_preview(&self) {
-        drop(self.inner.preview.lock().expect("preview").take());
+    /// Drops the pending preview ([`Engine::lock`], [`Engine::leave_vault`], a survivor join).
+    /// `resume`: start sync again if it is wanted (a survivor join, which stops sync itself
+    /// right after, passes false).
+    pub(crate) fn discard_preview(&self, resume: bool) {
+        let pending = self.inner.preview.lock().expect("preview").take();
+        if let Some(p) = pending {
+            let rt = p.rt.clone();
+            drop(p);
+            self.end_sync_pause(&rt, resume);
+        }
+    }
+
+    /// Ends a preview whose time is up and resumes sync. Checked lazily (sync starts, the
+    /// status, a cancel or commit) and by a timer each preview starts.
+    pub(crate) fn expire_preview(&self) {
+        let expired = {
+            let mut slot = self.inner.preview.lock().expect("preview");
+            match slot.as_ref() {
+                Some(p) if p.created.elapsed() > p.ttl => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(p) = expired {
+            let rt = p.rt.clone();
+            drop(p);
+            info!("a recovery preview expired");
+            self.end_sync_pause(&rt, true);
+        }
+    }
+
+    /// Sync is paused for a recovery preview being made or pending (an expired one is ended
+    /// first).
+    pub(crate) fn sync_paused(&self) -> bool {
+        self.expire_preview();
+        self.inner.sync_paused.load(Ordering::SeqCst)
+    }
+
+    /// Lifts the sync pause unless another preview is pending, and with `resume` starts sync
+    /// again (on `rt`, so this works from any thread) if it is wanted and the vault is live.
+    fn end_sync_pause(&self, rt: &tokio::runtime::Handle, resume: bool) {
+        {
+            let slot = self.inner.preview.lock().expect("preview");
+            if slot.is_some() {
+                return;
+            }
+            self.inner.sync_paused.store(false, Ordering::SeqCst);
+        }
+        let live = self.ctx().is_ok_and(|c| c.check_live().is_ok());
+        if resume && live && self.inner.sync_wanted.load(Ordering::SeqCst) {
+            let engine = self.clone();
+            rt.spawn(async move {
+                if let Err(e) = engine.start_service().await {
+                    warn!(error = %e, "sync did not start again after a recovery preview");
+                }
+            });
+        }
     }
 
     /// Recovery always makes a format 2 vault, so this build must treat format 2 as current.
@@ -356,10 +413,16 @@ impl Engine {
 
     /// Checks the master password again, captures the vault and says what a recovery would do.
     /// The preview is kept (one at a time, a new one replaces it) until it is committed,
-    /// [`Engine::lock`] or [`Engine::leave_vault`] runs, or [`PREVIEW_TTL`] passes. Needs an
-    /// unlocked vault that is current or migration-required. Runs Argon2id twice (the check and
-    /// the new key): call off the UI thread. Writes nothing.
-    pub fn recovery_preview(&self, password: &str) -> Result<RecoveryPreview> {
+    /// cancelled ([`Engine::recovery_cancel`]), [`Engine::lock`] or [`Engine::leave_vault`]
+    /// runs, or [`PREVIEW_TTL`] passes. Needs an unlocked vault that is current or
+    /// migration-required. Runs Argon2id twice (the check and the new key) off the async
+    /// thread. Writes nothing.
+    ///
+    /// Sync is paused while the preview is pending (stopped and drained, at most
+    /// [`SYNC_DRAIN`]; a session still running then answers [`EngineError::SyncStillRunning`]
+    /// and keeps nothing), so no incoming change makes the commit stale; it resumes, if it was
+    /// on, when the preview ends without a commit. Local edits still make the commit stale.
+    pub async fn recovery_preview(&self, password: &str) -> Result<RecoveryPreview> {
         self.ensure_recovery_target()?;
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
@@ -372,15 +435,62 @@ impl Engine {
             return Err(EngineError::RecoveryInProgress);
         }
         let (salt, params, blob) = unlock_meta(&ctx)?;
-        drop(keys::open_vault_keys(
-            &derive_kek(password, &salt, params)?,
-            b"vault",
-            &ctx.vault_id,
-            &ctx.me,
-            &blob,
-        )?);
-        let new_salt = Zeroizing::new(random_bytes::<16>()?);
-        let kek = derive_kek(password, &*new_salt, self.inner.config.kdf)?;
+        let (pw, kdf) = (Zeroizing::new(password.to_string()), self.inner.config.kdf);
+        let (vault_id, me) = (ctx.vault_id, ctx.me);
+        let (new_salt, kek) = tokio::task::spawn_blocking(move || -> Result<_> {
+            drop(keys::open_vault_keys(
+                &derive_kek(&pw, &salt, params)?,
+                b"vault",
+                &vault_id,
+                &me,
+                &blob,
+            )?);
+            let new_salt = Zeroizing::new(random_bytes::<16>()?);
+            let kek = derive_kek(&pw, &*new_salt, kdf)?;
+            Ok((new_salt, kek))
+        })
+        .await
+        .map_err(|e| EngineError::Invalid(e.to_string()))??;
+
+        // Pause sync before the snapshot, so the preview stays current.
+        let rt = tokio::runtime::Handle::current();
+        self.inner.sync_paused.store(true, Ordering::SeqCst);
+        if !self.shut_down_service_and_wait(self.sync_drain()).await {
+            self.end_sync_pause(&rt, true);
+            return Err(EngineError::SyncStillRunning);
+        }
+        let (this, source, on) = (self.clone(), ctx.clone(), rt.clone());
+        let made =
+            tokio::task::spawn_blocking(move || this.make_preview(&source, new_salt, kek, on))
+                .await
+                .map_err(|e| EngineError::Invalid(e.to_string()))
+                .and_then(|r| r);
+        match made {
+            Ok(preview) => {
+                let (weak, ttl) = (Arc::downgrade(&self.inner), self.preview_ttl());
+                rt.spawn(async move {
+                    tokio::time::sleep(ttl + Duration::from_millis(10)).await;
+                    if let Some(inner) = weak.upgrade() {
+                        Engine { inner }.expire_preview();
+                    }
+                });
+                Ok(preview)
+            }
+            Err(e) => {
+                self.end_sync_pause(&rt, true);
+                Err(e)
+            }
+        }
+    }
+
+    /// The snapshot and DTO of a preview; keeps the preview (replacing a pending one).
+    fn make_preview(
+        &self,
+        ctx: &Arc<VaultCtx>,
+        new_salt: Zeroizing<[u8; 16]>,
+        kek: Key32,
+        rt: tokio::runtime::Handle,
+    ) -> Result<RecoveryPreview> {
         let (quick, name) = {
             let store = ctx.replica.store();
             (
@@ -391,7 +501,7 @@ impl Engine {
                     .unwrap_or_default(),
             )
         };
-        let (snapshot, counts) = self.with_ctx_session(&ctx, |s, ctx| {
+        let (snapshot, counts) = self.with_ctx_session(ctx, |s, ctx| {
             Ok((capture(s, &ctx.replica)?, counts_of(&s.state)))
         })?;
         // Refused here already when the record could not be written.
@@ -437,8 +547,19 @@ impl Engine {
             generation: ctx.generation,
             created: Instant::now(),
             ttl: self.preview_ttl(),
+            rt,
         });
         Ok(preview)
+    }
+
+    /// Ends the pending preview `token` without a recovery; sync resumes if it was on. A token
+    /// that names nothing answers [`EngineError::StalePreview`] and keeps the pending preview.
+    pub fn recovery_cancel(&self, token: &str) -> Result<()> {
+        let preview = self.take_preview(token)?;
+        let rt = preview.rt.clone();
+        drop(preview);
+        self.end_sync_pause(&rt, true);
+        Ok(())
     }
 
     /// Replaces the vault as the preview `token` described (see the module notes). The preview
@@ -446,23 +567,18 @@ impl Engine {
     /// expired or used, or the vault changed since the preview; then nothing was changed.
     pub async fn recovery_commit(&self, token: &str) -> Result<RecoveryReport> {
         let preview = self.take_preview(token)?;
-        self.ensure_recovery_target()?;
-        let ctx = self.ctx()?;
-        if ctx.generation != preview.generation || ctx.vault_id != preview.snapshot.source.vault_id
-        {
-            return Err(EngineError::StalePreview);
-        }
-        if ctx
-            .phase
-            .compare_exchange(PHASE_LIVE, PHASE_FROZEN, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(ctx
-                .check_live()
-                .err()
-                .unwrap_or(EngineError::RecoveryInProgress));
-        }
-        // Frozen: every write, sync start and pairing step is refused from here on.
+        let rt = preview.rt.clone();
+        let ctx = match self.freeze_for_commit(&preview) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                drop(preview);
+                self.end_sync_pause(&rt, true);
+                return Err(e);
+            }
+        };
+        // Frozen: every write, sync start and pairing step is refused from here on, so the
+        // preview's pause is lifted (the failure paths below restart sync themselves).
+        self.end_sync_pause(&rt, false);
         let sync_wanted = self.inner.sync_wanted.load(Ordering::SeqCst);
         self.invite_cancel();
         // Sessions that were already running are separate tasks: staging starts only once
@@ -505,19 +621,45 @@ impl Engine {
         }
     }
 
-    /// Takes the pending preview if `token` names it: used up from here on. A token that names
-    /// no preview leaves the pending one alone; an expired preview is dropped.
-    fn take_preview(&self, token: &str) -> Result<Preview> {
-        let mut slot = self.inner.preview.lock().expect("preview");
-        let given = HEXLOWER.decode(token.trim().to_ascii_lowercase().as_bytes());
-        if slot
-            .as_ref()
-            .is_none_or(|p| given.as_deref() != Ok(&p.token[..]))
+    /// Step b's checks and the freeze.
+    fn freeze_for_commit(&self, preview: &Preview) -> Result<Arc<VaultCtx>> {
+        self.ensure_recovery_target()?;
+        let ctx = self.ctx()?;
+        if ctx.generation != preview.generation || ctx.vault_id != preview.snapshot.source.vault_id
         {
             return Err(EngineError::StalePreview);
         }
-        let preview = slot.take().ok_or(EngineError::StalePreview)?;
+        if ctx
+            .phase
+            .compare_exchange(PHASE_LIVE, PHASE_FROZEN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ctx
+                .check_live()
+                .err()
+                .unwrap_or(EngineError::RecoveryInProgress));
+        }
+        Ok(ctx)
+    }
+
+    /// Takes the pending preview if `token` names it: used up from here on. A token that names
+    /// no preview leaves the pending one alone; an expired preview is dropped (sync resumes).
+    fn take_preview(&self, token: &str) -> Result<Preview> {
+        let preview = {
+            let mut slot = self.inner.preview.lock().expect("preview");
+            let given = HEXLOWER.decode(token.trim().to_ascii_lowercase().as_bytes());
+            if slot
+                .as_ref()
+                .is_none_or(|p| given.as_deref() != Ok(&p.token[..]))
+            {
+                return Err(EngineError::StalePreview);
+            }
+            slot.take().ok_or(EngineError::StalePreview)?
+        };
         if preview.created.elapsed() > preview.ttl {
+            let rt = preview.rt.clone();
+            drop(preview);
+            self.end_sync_pause(&rt, true);
             return Err(EngineError::StalePreview);
         }
         Ok(preview)
@@ -669,7 +811,7 @@ impl Engine {
             archived = ctx.generation,
             "vault replaced by recovery"
         );
-        self.emit_replaced(&ctx.vault_id, &vault_id);
+        self.emit_replaced(ctx);
         Ok(report)
     }
 
@@ -697,11 +839,18 @@ impl Engine {
         }
     }
 
-    /// The events after a switch: `VaultReplaced`, `Status(Unlocked)`, `VaultChanged`.
-    pub(crate) fn emit_replaced(&self, old_vault: &VaultId, new_vault: &VaultId) {
+    /// The events after a switch to the now active vault: `VaultReplaced`, `Status(Unlocked)`,
+    /// `VaultChanged`. `old` is the replaced vault's ctx.
+    pub(crate) fn emit_replaced(&self, old: &VaultCtx) {
+        let new = self.ctx().ok();
         self.emit(EngineEvent::VaultReplaced {
-            old_vault: old_vault.to_hex(),
-            new_vault: new_vault.to_hex(),
+            old_vault: old.vault_id.to_hex(),
+            new_vault: new
+                .as_ref()
+                .map(|c| c.vault_id.to_hex())
+                .unwrap_or_default(),
+            old_device: old.me.to_hex(),
+            new_device: new.as_ref().map(|c| c.me.to_hex()).unwrap_or_default(),
         });
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         self.emit(EngineEvent::VaultChanged);
@@ -870,6 +1019,7 @@ impl Engine {
     /// unlocked, what this vault was recovered from and the source's other devices.
     pub fn recovery_status(&self) -> Result<RecoveryStatus> {
         self.expire_survivor_review();
+        self.expire_preview();
         let state = generation::load(&self.inner.config.data_dir)?;
         let ctx = self.ctx().ok();
         let frozen = ctx

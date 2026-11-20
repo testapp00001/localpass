@@ -190,6 +190,17 @@ fn run_sync_once(dir: PathBuf, secret: Key32, timeout: Duration) -> String {
                 let ok = attempts.iter().filter(|a| a.result.is_ok()).count();
                 format!("synced with {ok} of {} reachable devices", attempts.len())
             }
+            // A recovery preview, commit or rejoin review, or a vault it has just replaced: a
+            // plain summary as above (the worker is not retried before its next periodic run).
+            Ok(Err(lp_engine::EngineError::RecoveryInProgress)) => {
+                "sync off: the vault is being replaced".to_string()
+            }
+            Ok(Err(lp_engine::EngineError::VaultReplaced)) => {
+                "sync off: the vault was just replaced".to_string()
+            }
+            Ok(Err(lp_engine::EngineError::SyncStillRunning)) => {
+                "sync off: another sync is finishing".to_string()
+            }
             Ok(Err(e)) => format!("sync failed: {e}"),
             Err(_) => "timed out".to_string(),
         }
