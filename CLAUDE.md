@@ -56,6 +56,7 @@ bunx tsc --noEmit
 # Real browser end to end with the installed Chrome (BROWSER=edge for Edge; on Linux also chromium|brave|vivaldi). run.ts and passkeys.ts run on Windows and on Linux (headless, throwaway HOME/profile/runtime dir, LP_CHROME_HEADED=1 shows the window); app.ts, host.ts and windows-*.ts are Windows only:
 cargo build -p lp-broker --examples && cd extension && bun run build --e2e && bun run e2e/run.ts
 bun run e2e/app.ts       # the real debug app (own profile + WebView2 folder) with Settings, pairing approval, fill and a passkey; needs `cargo build -p localpass --features custom-protocol`
+bun run e2e/app-recovery.ts  # Windows: the recovery screens in the real debug app against `lp` as the other device (replace a vault, archive delete, survivor join with review); needs `cargo build -p localpass --features custom-protocol` and `cargo build -p lp-cli`, no browser
 bun run e2e/passkeys.ts  # passkeys against a local relying party (SimpleWebAuthn): register, sign in, conditional UI, locked vault, wrong site, fallback
 bun run e2e/host.ts      # localpass.exe as the native-messaging helper (pass the release exe path to test the GUI build)
 bun run e2e/windows-provider.ts  # ASSISTED: the real Windows passkey provider checked by a local SimpleWebAuthn relying party in a throwaway Edge profile; needs a person (Windows sheet, Hello), flags --all|--cancel|--locked|--app-closed, `--virtual` is the unattended self-test (notes, "Phase 4.6")
