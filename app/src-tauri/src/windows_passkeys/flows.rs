@@ -292,7 +292,12 @@ pub fn pair(ctx: &Ctx<'_>) -> Result<Status, String> {
     ctx.clients
         .forget_providers()
         .map_err(|e| format!("Could not forget the old pairing: {e}"))?;
-    let out = ctx.provider("pair", &["--force"], PAIR_TIMEOUT)?;
+    // The broker hears a new client only while the pairing window is open (9.3c, L-5); this
+    // button is the user opening it, for the provider only. Closed again however `pair` ends.
+    ctx.clients.open_provider_pairing()?;
+    let out = ctx.provider("pair", &["--force"], PAIR_TIMEOUT);
+    ctx.clients.close_pairing();
+    let out = out?;
     if !out.success() {
         return Err(format!("Pairing did not finish: {}", out.message()));
     }

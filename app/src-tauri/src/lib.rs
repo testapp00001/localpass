@@ -109,6 +109,11 @@ enum UiEvent {
     ExtensionPairingCancelled {
         request_id: u64,
     },
+    /// The pairing window for browsers and the Windows provider opened, closed, or a client
+    /// started pairing in it (who, and the code both sides show). 9.3c.
+    BrokerPairingWindow {
+        status: lp_broker::PairingStatus,
+    },
     /// A browser or the Windows provider wants to replace something saved (a login's password, a
     /// passkey for the same account). Nothing changes unless the user agrees.
     ConfirmOverwrite {
@@ -688,6 +693,9 @@ pub fn run() {
             commands::browser_remove,
             commands::browser_client_remove,
             commands::broker_respond,
+            commands::broker_pairing_open,
+            commands::broker_pairing_close,
+            commands::broker_pairing_status,
             commands::broker_retry,
             commands::broker_unlock_waiting,
             #[cfg(all(desktop, not(windows)))]

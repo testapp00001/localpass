@@ -62,6 +62,26 @@ impl ClientBook for AppClients {
             None => Ok(providers.len()),
         }
     }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        let broker = self
+            .0
+            .try_state::<BrokerState>()
+            .ok_or("the browser connection is not running")?;
+        // Runs on a blocking thread: the window's expiry watcher needs the async runtime.
+        let _runtime = tauri::async_runtime::handle().inner().enter();
+        broker
+            .broker
+            .open_pairing(Some(ClientKind::Provider))
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    fn close_pairing(&self) {
+        if let Some(broker) = self.0.try_state::<BrokerState>() {
+            broker.broker.close_pairing();
+        }
+    }
 }
 
 pub struct Manager {

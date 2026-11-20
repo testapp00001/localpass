@@ -1,29 +1,44 @@
 //! Messages between a client (the browser extension through the native helper, or the OS
-//! passkey provider) and the app.
+//! passkey provider) and the app: broker protocol version 2 (9.3c, audit L-5 and L-10).
 //!
-//! A connection starts with a handshake and then carries requests:
+//! Every frame is a 4-byte little-endian length and a body ([`crate::framing`]). The first frame
+//! from the client is a plaintext JSON [`ClientMessage::Hello`]; the second is the first Noise
+//! handshake message. After that every frame is binary: its first byte says what it is.
 //!
 //! ```text
-//! client                                   app
-//!   Hello{name, kind, clientId?}  ------>
-//!                                 <------  Challenge{nonce}   (known client)
-//!   Auth{clientNonce, proof}      ------>
-//!                                 <------  Ready{status, serverProof}
+//! client                                         app
+//!   {"type":"hello","v":2,"kind":..,"name":..,"clientId":..}  ->   (paired client)
+//!   0x00 ‖ Noise NNpsk0 "-> psk, e"                           ->
+//!                                                  <-  0x00 ‖ Noise "<- e, ee"
+//!                                                  <-  0x01 ‖ {"type":"ready","status":..,"appVersion":..}
+//!   0x01 ‖ {"id":1,"op":..}                                   ->
+//!                                                  <-  0x01 ‖ {"id":1,"ok":..}
 //!
-//!   Hello{name, kind}             ------>                      (new client)
-//!                                 <------  Unpaired
-//!   Pair                          ------>
-//!                                 <------  Pairing{code}       (shown in both UIs)
-//!                                 <------  Paired{clientId, secret, status} | Denied
-//!
-//!   {id, op, ...}                 ------>  {id, ok, result | error}
+//!   {"type":"hello","v":2,"kind":..,"name":..}                ->   (pairing; only while the
+//!   0x00 ‖ Noise NN "-> e"                                    ->    user has the app's pairing
+//!                                                  <-  0x00 ‖ Noise "<- e, ee"     window open)
+//!                                                  <-  0x01 ‖ {"type":"pairing","code":"123456"}
+//!                                                  <-  0x01 ‖ {"type":"paired","clientId":..,"secret":..,"status":..}
+//!                                                           | {"type":"denied"}
 //! ```
 //!
-//! `proof` and `serverProof` are HMAC-SHA256 values keyed with the client's secret, so each side
-//! proves it knows the secret without sending it, and a process squatting on the pipe name
-//! can't impersonate the app.
+//! * `0x00`: a Noise handshake message. `0x01`: a Noise transport message ([`crate::channel`]),
+//!   whose plaintext is a 1-byte flag (0 final, 1 more) and a chunk of at most 60 000 bytes of a
+//!   JSON message; a message is at most [`crate::framing::MAX_MESSAGE`] bytes once reassembled.
+//! * A frame that starts with `{` is a plaintext JSON [`ServerMessage`] refusal, only before the
+//!   handshake has finished: `updateRequired`, `pairingClosed`, `authFailed`, or
+//!   `error{code: "busy" | "retryLater" | "tooMany"}`. The connection closes after it.
+//! * A `hello` with any other `v` (every older client) gets `{"type":"updateRequired","min":2}`
+//!   and nothing else: no pairing, no prompt, no unlock, no fallback.
+//!
+//! Paired clients use `Noise_NNpsk0_25519_ChaChaPoly_SHA256` with the PSK derived from the secret
+//! they got when they paired ([`crate::channel::psk`]), so a pairing made with version 1 keeps
+//! working. Pairing uses `Noise_NN_25519_ChaChaPoly_SHA256`; the six-digit code both sides show is
+//! derived from its handshake hash ([`crate::channel::comparison_code`]), and the new secret only
+//! ever travels inside the encrypted channel.
 
-use lp_core::crypto::hmac_sha256;
+use std::fmt;
+
 use lp_core::passgen::PasswordOptions;
 use lp_core::passkey::{
     PasskeyAssertRequest, PasskeyAssertion, PasskeyCreateRequest, b64u, b64u_list,
@@ -34,25 +49,7 @@ use serde_json::Value;
 
 use crate::clients::ClientKind;
 
-pub const PROTOCOL_VERSION: u32 = 1;
-
-/// Domain separation for the client's half of the handshake proof.
-pub const CLIENT_PROOF_LABEL: &[u8] = b"lp-broker/client/v1";
-/// Domain separation for the app's half of the handshake proof.
-pub const SERVER_PROOF_LABEL: &[u8] = b"lp-broker/server/v1";
-
-/// The handshake proof: HMAC-SHA256 keyed with the client's secret over the label, both nonces
-/// and the client id. The client sends it with [`CLIENT_PROOF_LABEL`], the app answers with
-/// [`SERVER_PROOF_LABEL`].
-pub fn proof(
-    label: &[u8],
-    secret: &[u8],
-    server_nonce: &[u8],
-    client_nonce: &[u8],
-    id: &str,
-) -> [u8; 32] {
-    hmac_sha256(secret, &[label, server_nonce, client_nonce, id.as_bytes()])
-}
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -63,25 +60,35 @@ pub enum ClientMessage {
         name: String,
         #[serde(default)]
         kind: ClientKind,
-        #[serde(default, rename = "clientId")]
+        /// Present for a client that paired before; absent to pair.
+        #[serde(default, rename = "clientId", skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
     },
-    Auth {
-        #[serde(rename = "clientNonce")]
-        client_nonce: String,
-        proof: String,
-    },
-    Pair,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// What the app sends. The first four are plaintext refusals before the handshake ends; the rest
+/// travel only inside the encrypted channel.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ServerMessage {
-    Challenge {
-        nonce: String,
+    /// The client speaks an older protocol: it has to be updated.
+    UpdateRequired {
+        min: u32,
     },
-    /// The client id is unknown (never paired, or removed in the app).
-    Unpaired,
+    /// A new client asked to pair while the app's pairing window is closed.
+    PairingClosed,
+    /// The client id is unknown (never paired, or removed) or the handshake failed (wrong secret).
+    AuthFailed,
+    Error {
+        code: String,
+        message: String,
+    },
+    /// The first encrypted message to a paired client.
+    Ready {
+        status: VaultStatus,
+        #[serde(rename = "appVersion")]
+        app_version: String,
+    },
     /// A pairing request is waiting for the user; `code` is also shown in the app.
     Pairing {
         code: String,
@@ -92,18 +99,33 @@ pub enum ServerMessage {
         secret: String,
         status: VaultStatus,
     },
-    Ready {
-        status: VaultStatus,
-        #[serde(rename = "serverProof")]
-        server_proof: String,
-        #[serde(rename = "appVersion")]
-        app_version: String,
-    },
     Denied,
-    Error {
-        code: String,
-        message: String,
-    },
+}
+
+impl ServerMessage {
+    /// The message's `type`, for errors and logs (never its contents: `paired` holds a secret).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ServerMessage::UpdateRequired { .. } => "updateRequired",
+            ServerMessage::PairingClosed => "pairingClosed",
+            ServerMessage::AuthFailed => "authFailed",
+            ServerMessage::Error { .. } => "error",
+            ServerMessage::Ready { .. } => "ready",
+            ServerMessage::Pairing { .. } => "pairing",
+            ServerMessage::Paired { .. } => "paired",
+            ServerMessage::Denied => "denied",
+        }
+    }
+}
+
+impl fmt::Debug for ServerMessage {
+    // `paired` carries the client's secret: it must never end up in logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerMessage::Error { code, .. } => write!(f, "ServerMessage::Error({code})"),
+            other => write!(f, "ServerMessage::{}", other.kind()),
+        }
+    }
 }
 
 /// How strictly the site wants the user checked, as in WebAuthn.
@@ -353,30 +375,41 @@ mod tests {
     #[test]
     fn handshake_messages_use_camel_case() {
         let hello: ClientMessage = serde_json::from_str(
-            r#"{"type":"hello","v":1,"name":"Chrome","kind":"provider","clientId":"abc"}"#,
+            r#"{"type":"hello","v":2,"name":"Chrome","kind":"provider","clientId":"abc"}"#,
         )
         .unwrap();
         assert!(matches!(
             hello,
             ClientMessage::Hello {
+                v: 2,
                 kind: ClientKind::Provider,
                 ..
             }
         ));
-        assert!(matches!(
-            serde_json::from_str::<ClientMessage>(r#"{"type":"pair"}"#).unwrap(),
-            ClientMessage::Pair
-        ));
         let ready = serde_json::to_string(&ServerMessage::Ready {
             status: VaultStatus::Locked,
-            server_proof: "p".into(),
             app_version: "1".into(),
         })
         .unwrap();
         assert_eq!(
             ready,
-            r#"{"type":"ready","status":"locked","serverProof":"p","appVersion":"1"}"#
+            r#"{"type":"ready","status":"locked","appVersion":"1"}"#
         );
+        assert_eq!(
+            serde_json::to_string(&ServerMessage::UpdateRequired { min: 2 }).unwrap(),
+            r#"{"type":"updateRequired","min":2}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMessage::PairingClosed).unwrap(),
+            r#"{"type":"pairingClosed"}"#
+        );
+        // A paired message never shows its secret when printed.
+        let paired = ServerMessage::Paired {
+            client_id: "c".into(),
+            secret: "very-secret".into(),
+            status: VaultStatus::Unlocked,
+        };
+        assert!(!format!("{paired:?}").contains("very-secret"));
     }
 
     #[test]

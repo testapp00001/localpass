@@ -1,7 +1,9 @@
 //! The named pipe the app listens on (on Linux, a Unix socket in the user's runtime folder: see
-//! `unix`). Only the user who runs the app can open it, and remote connections are refused. Clients
-//! prove they know their secret, and the app proves the same back, so a process that grabs the pipe
-//! name first still can't pass itself off as the app.
+//! `unix`). Only the user who runs the app can open it, and remote connections are refused. A paired
+//! client and the app run a Noise handshake keyed with the client's secret (protocol 2,
+//! [`crate::channel`]), so a process that grabs the pipe name first, or relays between the two, can
+//! neither pass itself off as the app nor read or change the requests. The name keeps its `v1` so
+//! that older clients still reach the app and are told to update.
 
 use std::io;
 

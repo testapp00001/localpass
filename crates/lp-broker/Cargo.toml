@@ -10,17 +10,19 @@ license.workspace = true
 default = ["server", "client"]
 # The app's side: request handling against the engine, the named-pipe listener and the
 # native-messaging helper.
-server = ["dep:lp-engine", "tokio/io-std"]
+# It includes the client: the native-messaging helper ends the encrypted channel itself.
+server = ["client", "dep:lp-engine", "tokio/io-std"]
 # A Rust client (the Windows passkey provider uses it): framing, protocol types, the pipe
 # connection and the handshake. It must not pull in the engine, sync or storage crates:
 # build it with `--no-default-features --features client` to check.
-client = []
+client = ["dep:snow"]
 
 [dependencies]
 lp-core.workspace = true
 lp-engine = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+snow = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -60,6 +62,14 @@ required-features = ["server"]
 
 [[test]]
 name = "hardening"
+required-features = ["server", "client"]
+
+[[test]]
+name = "protocol_v2"
+required-features = ["server", "client"]
+
+[[test]]
+name = "nmhost_stdio"
 required-features = ["server", "client"]
 
 [[example]]

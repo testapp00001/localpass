@@ -1,6 +1,7 @@
 //! The native-messaging helper as a real child process: frames go in on its stdin and come out
 //! of its stdout exactly as a browser would use it, with the app on the other side of a real
-//! named pipe (on Linux, a Unix socket in a runtime folder of the test's own).
+//! named pipe (on Linux, a Unix socket in a runtime folder of the test's own). The helper ends the
+//! encrypted channel and speaks the stdio protocol of 9.3c (`{"t": ...}` messages).
 
 #![cfg(any(windows, target_os = "linux"))]
 
@@ -95,7 +96,8 @@ impl Helper {
             .arg(origin)
             .env("LOCALPASS_PROFILE", profile)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         command.env("XDG_RUNTIME_DIR", runtime_dir());
         let child = command
@@ -130,18 +132,30 @@ impl Helper {
     }
 
     fn finish(mut self) -> i32 {
+        self.finish_with_stderr().0
+    }
+
+    /// Closes stdin, waits, and returns the exit code and everything written to stderr.
+    fn finish_with_stderr(&mut self) -> (i32, String) {
         drop(self.child.stdin.take());
-        self.child.wait().unwrap().code().unwrap_or(-1)
+        let code = self.child.wait().unwrap().code().unwrap_or(-1);
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        (code, stderr)
     }
 }
 
-fn start_app(
-    profile: &str,
-) -> (
+/// The running test app: its stop switch, the listener task, its data folder and the broker.
+type App = (
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<std::io::Result<()>>,
     tempfile::TempDir,
-) {
+    Arc<Broker<SimpleHost>>,
+);
+
+fn start_app(profile: &str) -> App {
     // SAFETY: only this test binary reads the variables, before the pipe is created.
     unsafe { std::env::set_var("LOCALPASS_PROFILE", profile) };
     #[cfg(target_os = "linux")]
@@ -163,30 +177,73 @@ fn start_app(
         clients: MemoryClientStore::default(),
     });
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let server = tokio::spawn(lp_broker::pipe::serve(Broker::new(host), stopped));
-    (stop, server, dir)
+    let broker = Broker::new(host);
+    let server = tokio::spawn(lp_broker::pipe::serve(broker.clone(), stopped));
+    (stop, server, dir, broker)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frames_travel_between_stdio_and_the_pipe() {
+async fn the_stdio_protocol_pairs_relays_and_logs_in_again() {
     let profile = format!("nmhost-{}", std::process::id());
-    let (stop, server, _dir) = start_app(&profile);
+    let (stop, server, _dir, broker) = start_app(&profile);
     tokio::time::sleep(Duration::from_millis(300)).await;
+    broker.open_pairing(None).unwrap();
 
     let result = tokio::task::spawn_blocking(move || {
+        // Pair: the code first, then the credentials, then requests on the same port.
+        let mut helper = Helper::start(&allowed_origin(), &profile);
+        helper.send(&json!({"t": "pair", "name": "Chrome extension"}));
+        let shown = helper.recv().unwrap();
+        assert_eq!(shown["t"], "pairing", "{shown}");
+        assert_eq!(shown["code"].as_str().unwrap().len(), 6);
+        let paired = helper.recv().unwrap();
+        assert_eq!(paired["t"], "paired", "{paired}");
+        assert_eq!(paired["status"], "unlocked");
+        let client_id = paired["clientId"].as_str().unwrap().to_string();
+        let secret = paired["secret"].as_str().unwrap().to_string();
+        helper.send(&json!({"t": "req", "body": {"id": 1, "op": "status"}}));
+        let reply = helper.recv().unwrap();
+        assert_eq!(reply["t"], "res");
+        assert_eq!(reply["body"]["id"], 1);
+        assert_eq!(reply["body"]["result"]["status"], "unlocked");
+        // The browser closing the port ends the helper cleanly, and nothing was logged.
+        let (code, stderr) = helper.finish_with_stderr();
+        assert_eq!(code, 0);
+        assert!(!stderr.contains(&secret), "the secret reached stderr");
+
+        // A second helper logs in with the stored secret.
+        let mut helper = Helper::start(&allowed_origin(), &profile);
+        helper.send(&json!({"t": "open", "clientId": client_id, "secret": secret}));
+        let ready = helper.recv().unwrap();
+        assert_eq!(ready["t"], "ready", "{ready}");
+        assert_eq!(ready["status"], "unlocked");
+        helper.send(&json!({"t": "req", "body": {"id": 7, "op": "status"}}));
+        assert_eq!(helper.recv().unwrap()["body"]["id"], 7);
+        let (code, stderr) = helper.finish_with_stderr();
+        assert_eq!(code, 0);
+        assert!(!stderr.contains(&secret), "the secret reached stderr");
+
+        // A wrong secret is refused and never turns into a pairing.
+        let mut helper = Helper::start(&allowed_origin(), &profile);
+        let wrong = lp_core::passkey::b64u::encode(&[3u8; 32]);
+        helper.send(&json!({"t": "open", "clientId": client_id, "secret": wrong}));
+        let refused = helper.recv().unwrap();
+        assert_eq!(refused["t"], "error");
+        assert_eq!(refused["code"], "authFailed");
+        // The window was used up by the first pairing: asking to pair now is refused.
+        helper.send(&json!({"t": "pair", "name": "Chrome extension"}));
+        assert_eq!(helper.recv().unwrap()["code"], "pairingClosed");
+        assert_eq!(helper.finish(), 0);
+
+        // What an extension from before protocol 2 sends first.
         let mut helper = Helper::start(&allowed_origin(), &profile);
         helper.send(
             &json!({"type": "hello", "v": 1, "name": "Chrome extension", "kind": "extension"}),
         );
-        assert_eq!(helper.recv().unwrap()["type"], "unpaired");
-        helper.send(&json!({"type": "pair"}));
-        assert_eq!(helper.recv().unwrap()["type"], "pairing");
-        assert_eq!(helper.recv().unwrap()["type"], "paired");
-        helper.send(&json!({"id": 1, "op": "status"}));
-        let reply = helper.recv().unwrap();
-        assert_eq!(reply["id"], 1);
-        assert_eq!(reply["result"]["status"], "unlocked");
-        // The browser closing the port ends the helper cleanly.
+        let old = helper.recv().unwrap();
+        assert_eq!(old["t"], "error");
+        assert_eq!(old["code"], "updateRequired");
+        assert!(helper.recv().is_none(), "the helper ends");
         helper.finish()
     })
     .await
@@ -200,7 +257,7 @@ async fn frames_travel_between_stdio_and_the_pipe() {
 fn the_helper_refuses_other_extensions() {
     let mut helper = Helper::start("chrome-extension://someotherextensionid/", "nmhost-refuse");
     let reply = helper.recv().expect("a refusal message");
-    assert_eq!(reply["type"], "hostError");
+    assert_eq!(reply["t"], "error");
     assert_eq!(reply["code"], "forbidden");
     assert_eq!(helper.finish(), 1);
 }
@@ -208,8 +265,10 @@ fn the_helper_refuses_other_extensions() {
 #[test]
 fn the_helper_reports_that_the_app_is_not_running() {
     let mut helper = Helper::start(&allowed_origin(), "nmhost-no-app");
+    let secret = lp_core::passkey::b64u::encode(&[0u8; 32]);
+    helper.send(&json!({"t": "open", "clientId": "someone", "secret": secret}));
     let reply = helper.recv().expect("an error message");
-    assert_eq!(reply["type"], "hostError");
+    assert_eq!(reply["t"], "error");
     assert_eq!(reply["code"], "appNotRunning");
     assert_eq!(helper.finish(), 0);
 }

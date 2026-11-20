@@ -8,7 +8,10 @@
 //!   another user, a client refuses a server that another user runs (phase 5.3, RB-5/RC-1);
 //! * a second app on the same name is refused, and a socket a crashed app left behind is replaced.
 //!
-//! A process of this same user is the known same-user case: the secret handshake covers it once paired.
+//! A process of this same user is the known same-user case: once a client is paired, the Noise handshake of
+//! protocol 2 keyed with its secret covers it (a process in the middle can neither finish the handshake nor
+//! read or change what follows); pairing itself is only heard while the user has the app's pairing window
+//! open, and its code comes from the pairing handshake.
 
 use std::ffi::OsStr;
 use std::io;

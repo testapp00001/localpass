@@ -15,8 +15,8 @@ use lp_broker::check::{Approvals, Session};
 use lp_broker::server::BoxFuture;
 use lp_broker::startup::{ListenerStatus, Retry};
 use lp_broker::{
-    Broker, ClientRecord, ClientStore, Host, OverwritePrompt, PairingPrompt, Policy, UnlockOutcome,
-    UserCheck,
+    Broker, ClientRecord, ClientStore, Host, OverwritePrompt, PairingPrompt, PairingStatus, Policy,
+    UnlockOutcome, UserCheck,
 };
 use lp_engine::{Engine, LocalProtect, VaultStatus};
 use serde::Serialize;
@@ -526,13 +526,10 @@ impl Host for AppHost {
 
     fn approve_pairing<'a>(&'a self, prompt: &'a PairingPrompt) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            // Taken before the unlock, so the window is put back only after the dialog, not
-            // between the unlock and the dialog.
             let mut window = self.prompt_window(PromptKind::Pairing);
-            // Connecting a browser needs the vault unlocked, so a passer-by can't approve one.
-            if self.engine.status() != VaultStatus::Unlocked
-                && !self.unlock(&prompt.check).await.unlocked
-            {
+            // Pairing only starts while the user has the pairing window open, which needs the
+            // vault unlocked (9.3c, L-5): a new client never causes an unlock or Windows Hello.
+            if self.engine.status() != VaultStatus::Unlocked {
                 window.ended("not unlocked");
                 return false;
             }
@@ -648,6 +645,15 @@ impl Host for AppHost {
             window.ended("timed out");
             UnlockOutcome::NOT_UNLOCKED
         })
+    }
+
+    fn pairing_window_changed(&self, status: &PairingStatus) {
+        let _ = self.app.emit(
+            "lp-event",
+            crate::UiEvent::BrokerPairingWindow {
+                status: status.clone(),
+            },
+        );
     }
 
     fn verify_user<'a>(&'a self, check: &'a UserCheck, reason: &'a str) -> BoxFuture<'a, bool> {

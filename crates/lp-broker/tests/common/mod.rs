@@ -238,9 +238,17 @@ pub fn options(kind: ClientKind) -> Options {
     Options::new("Chrome extension", kind)
 }
 
+/// Opens the app's pairing window (as the user does in Settings) for any kind of client.
+pub fn open_window(s: &Setup) {
+    s.broker
+        .open_pairing(None)
+        .expect("the pairing window opens on an unlocked vault");
+}
+
 /// Pairs with the library client, asserting that the code it was shown is the one the user is
-/// asked to confirm in the app.
+/// asked to confirm in the app. Opens the pairing window first.
 pub async fn pair(s: &Setup, kind: ClientKind) -> (Client<DuplexStream>, Paired) {
+    open_window(s);
     let mut shown = None;
     let (client, paired) = Client::pair(connect_stream(s), &options(kind), |code| {
         shown = Some(code.to_string())
@@ -305,4 +313,101 @@ pub async fn eventually(what: &str, check: impl Fn() -> bool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("timed out waiting for: {what}");
+}
+
+/// A bare connection for tests that drive protocol v2 by hand (hello, handshake, frames).
+pub struct Raw {
+    pub stream: DuplexStream,
+}
+
+impl Raw {
+    pub fn connect(s: &Setup) -> Self {
+        Self {
+            stream: connect_stream(s),
+        }
+    }
+
+    pub async fn send_raw(&mut self, bytes: &[u8]) {
+        lp_broker::framing::write_message(&mut self.stream, bytes)
+            .await
+            .unwrap();
+    }
+
+    pub async fn send_json<T: serde::Serialize>(&mut self, value: &T) {
+        self.send_raw(&serde_json::to_vec(value).unwrap()).await;
+    }
+
+    /// The next frame, `None` once the broker closed the connection.
+    pub async fn recv_bytes(&mut self) -> Option<Vec<u8>> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lp_broker::framing::read_message(&mut self.stream),
+        )
+        .await
+        .expect("timed out waiting for the broker")
+        .ok()
+        .flatten()
+    }
+
+    /// The next frame as a plaintext server message.
+    pub async fn recv_plain(&mut self) -> lp_broker::protocol::ServerMessage {
+        let bytes = self.recv_bytes().await.expect("connection closed");
+        assert_eq!(bytes.first(), Some(&b'{'), "a plaintext frame");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A version 2 hello.
+    pub async fn hello(&mut self, kind: ClientKind, name: &str, client_id: Option<&str>) {
+        let mut hello = serde_json::json!({"type": "hello", "v": 2, "name": name, "kind": kind});
+        if let Some(id) = client_id {
+            hello["clientId"] = id.into();
+        }
+        self.send_json(&hello).await;
+    }
+
+    /// Logs in by hand with `credentials` and returns the channel halves, after reading `ready`.
+    pub async fn login(
+        &mut self,
+        credentials: &Credentials,
+    ) -> (lp_broker::channel::Sealer, lp_broker::channel::Opener) {
+        use lp_broker::channel;
+        self.hello(ClientKind::Extension, "Raw", Some(&credentials.client_id))
+            .await;
+        let mut hs = channel::psk_handshake(
+            true,
+            ClientKind::Extension,
+            &credentials.client_id,
+            &credentials.secret,
+        )
+        .unwrap();
+        let first = channel::handshake_frame(&mut hs).unwrap();
+        self.send_raw(&first).await;
+        let reply = self.recv_bytes().await.expect("the handshake answer");
+        channel::read_handshake_frame(&mut hs, &reply).unwrap();
+        let (sealer, mut opener) = channel::split(hs).unwrap();
+        let ready = opener
+            .open(&self.recv_bytes().await.unwrap())
+            .unwrap()
+            .unwrap();
+        let ready: Value = serde_json::from_slice(&ready).unwrap();
+        assert_eq!(ready["type"], "ready");
+        (sealer, opener)
+    }
+
+    /// Sends one request through the channel.
+    pub async fn send_sealed(&mut self, sealer: &lp_broker::channel::Sealer, value: &Value) {
+        for frame in sealer.seal(&serde_json::to_vec(value).unwrap()).unwrap() {
+            self.send_raw(&frame).await;
+        }
+    }
+
+    /// The next whole message through the channel, `None` once the broker closed.
+    pub async fn recv_sealed(&mut self, opener: &mut lp_broker::channel::Opener) -> Option<Value> {
+        loop {
+            let frame = self.recv_bytes().await?;
+            if let Some(message) = opener.open(&frame).unwrap() {
+                return Some(serde_json::from_slice(&message).unwrap());
+            }
+        }
+    }
 }

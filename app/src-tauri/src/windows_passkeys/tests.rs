@@ -298,6 +298,15 @@ impl ClientBook for Fake {
         self.log("clients:forget");
         Ok(std::mem::take(&mut *self.app_clients.lock().unwrap()))
     }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        self.log("clients:open-window");
+        Ok(())
+    }
+
+    fn close_pairing(&self) {
+        self.log("clients:close-window");
+    }
 }
 
 // ---- parsing ----
@@ -689,6 +698,9 @@ fn pair_forgets_the_stale_record_then_pairs_with_force() {
     let layout = layout();
     let status = flows::pair(&fake.ctx(&layout)).unwrap();
     assert!(fake.position("clients:forget") < fake.position("alias:pair"));
+    // 9.3c: the pairing window is open for the provider exactly around its `pair`.
+    assert!(fake.position("clients:open-window") < fake.position("alias:pair"));
+    assert!(fake.position("alias:pair") < fake.position("clients:close-window"));
     assert!(status.paired);
 }
 
@@ -733,6 +745,10 @@ fn a_refused_pairing_is_an_error() {
         flows::pair(&fake.ctx(&layout))
             .unwrap_err()
             .contains("denied")
+    );
+    assert!(
+        fake.ops().contains(&"clients:close-window".to_owned()),
+        "the window is closed after a refusal too"
     );
 }
 
@@ -1188,4 +1204,10 @@ impl ClientBook for NoClients {
     fn forget_providers(&self) -> io::Result<usize> {
         Ok(0)
     }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close_pairing(&self) {}
 }

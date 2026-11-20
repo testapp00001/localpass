@@ -1031,10 +1031,35 @@ async fn a_replace_question_is_withdrawn_when_the_client_leaves_or_is_removed() 
     assert_eq!(s.host.engine.get_item(&id).unwrap().password, "pw1");
 }
 
+/// 9.3c (L-5): a pairing cannot even start on a locked vault. The window does not open, a client
+/// that asks gets `pairingClosed`, and nobody is asked to unlock.
 #[tokio::test]
-async fn a_pairing_approved_while_the_vault_is_locked_is_refused() {
+async fn a_locked_vault_never_starts_a_pairing_or_an_unlock() {
     let s = setup(true, false);
     s.host.engine.lock();
+    assert!(
+        s.broker.open_pairing(None).is_err(),
+        "no window on a locked vault"
+    );
+    let outcome = lp_broker::client::Client::pair(
+        connect_stream(&s),
+        &options(ClientKind::Extension),
+        |_| {},
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(ClientError::PairingClosed)),
+        "{outcome:?}"
+    );
+    assert_eq!(s.host.unlocks.load(Ordering::SeqCst), 0);
+    assert!(s.host.prompts.lock().unwrap().is_empty());
+    assert!(s.host.clients.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_pairing_dialog_open_while_the_vault_locks_is_withdrawn() {
+    let s = setup(true, false);
+    open_window(&s);
     let pairing = tokio::spawn({
         let stream = connect_stream(&s);
         async move {
@@ -1048,26 +1073,7 @@ async fn a_pairing_approved_while_the_vault_is_locked_is_refused() {
     let check = s.host.prompts.lock().unwrap()[0].check.clone();
     assert_eq!(check.action, Action::Pair);
     assert_eq!(check.client_id, None);
-    assert_eq!(check.session.status, VaultStatus::Locked);
-    // The host's dialog answers yes but nobody unlocked: refused, nothing stored.
-    s.host.approval_gate.as_ref().unwrap().notify_one();
-    assert!(matches!(pairing.await.unwrap(), Err(ClientError::Denied)));
-    assert!(s.host.clients.list().is_empty());
-}
-
-#[tokio::test]
-async fn a_pairing_dialog_open_while_the_vault_locks_is_withdrawn() {
-    let s = setup(true, false);
-    let pairing = tokio::spawn({
-        let stream = connect_stream(&s);
-        async move {
-            lp_broker::client::Client::pair(stream, &options(ClientKind::Extension), |_| {}).await
-        }
-    });
-    eventually("the pairing question", || {
-        s.host.prompts.lock().unwrap().len() == 1
-    })
-    .await;
+    assert_eq!(check.session.status, VaultStatus::Unlocked);
     s.host.engine.lock();
     eventually("the pairing question to be withdrawn", || {
         s.host.cancelled.approvals.load(Ordering::SeqCst) == 1
@@ -1075,30 +1081,30 @@ async fn a_pairing_dialog_open_while_the_vault_locks_is_withdrawn() {
     .await;
     assert!(matches!(pairing.await.unwrap(), Err(ClientError::Denied)));
     assert!(s.host.clients.list().is_empty());
+    assert!(
+        !s.broker.pairing_status().open,
+        "the lock closed the window"
+    );
     // A stale yes afterwards changes nothing.
     s.host.approval_gate.as_ref().unwrap().notify_one();
     assert!(s.host.clients.list().is_empty());
 }
 
 #[tokio::test]
-async fn a_pairing_asked_on_a_locked_vault_counts_after_the_one_unlock() {
-    let s = setup(true, false);
+async fn a_window_closed_by_a_lock_stays_closed_after_the_unlock() {
+    let s = setup(false, false);
+    open_window(&s);
     s.host.engine.lock();
-    let pairing = tokio::spawn({
-        let stream = connect_stream(&s);
-        async move {
-            lp_broker::client::Client::pair(stream, &options(ClientKind::Extension), |_| {}).await
-        }
-    });
-    eventually("the pairing question", || {
-        s.host.prompts.lock().unwrap().len() == 1
-    })
-    .await;
-    // The app unlocks first, then the user approves.
     s.host.engine.unlock(MASTER).unwrap();
-    s.host.approval_gate.as_ref().unwrap().notify_one();
-    assert!(pairing.await.unwrap().is_ok());
-    assert_eq!(s.host.clients.list().len(), 1);
+    assert!(!s.broker.pairing_status().open);
+    let outcome = lp_broker::client::Client::pair(
+        connect_stream(&s),
+        &options(ClientKind::Extension),
+        |_| {},
+    )
+    .await;
+    assert!(matches!(outcome, Err(ClientError::PairingClosed)));
+    assert!(s.host.prompts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

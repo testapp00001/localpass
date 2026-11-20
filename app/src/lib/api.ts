@@ -240,6 +240,18 @@ export interface PasswordOptions {
 /** Who is connected to the broker: a browser extension, or the Windows passkey provider. */
 export type ClientKind = "extension" | "provider";
 
+/** The pairing window for browsers and the Windows provider (9.3c): a new client may only ask
+ * to connect while it is open. */
+export interface PairingWindow {
+  open: boolean;
+  /** The only kind it accepts; null accepts both. */
+  kind: ClientKind | null;
+  /** When it closes unless a pairing has started (ms since the epoch). */
+  expiresMs: number | null;
+  /** The pairing in progress: who asks and the code both sides show. */
+  pending: { name: string; kind: ClientKind; code: string } | null;
+}
+
 export interface BrowserClient {
   id: string;
   name: string;
@@ -311,6 +323,7 @@ export type UiEvent =
   | { type: "forkDetected" }
   | { type: "extensionPairing"; requestId: number; name: string; code: string; kind: ClientKind }
   | { type: "extensionPairingCancelled"; requestId: number }
+  | { type: "brokerPairingWindow"; status: PairingWindow }
   | { type: "confirmOverwrite"; requestId: number; kind: "login" | "passkey"; title: string; username: string; site: string; savedFor: string | null; sameHost: boolean }
   | { type: "confirmOverwriteCancelled"; requestId: number }
   | { type: "verifyUser"; requestId: number; reason: string; what: string }
@@ -606,6 +619,10 @@ export const api = {
   /** False when the request had already ended, so the answer reached no one. */
   brokerRespond: (requestId: number, approve: boolean) => invoke<boolean>("broker_respond", { requestId, approve }),
   brokerUnlockWaiting: () => invoke<UnlockWaiting>("broker_unlock_waiting"),
+  /** Opens the pairing window for two minutes (kind null: any client). Needs an unlocked vault. */
+  brokerPairingOpen: (kind: ClientKind | null) => invoke<PairingWindow>("broker_pairing_open", { kind }),
+  brokerPairingClose: () => invoke<void>("broker_pairing_close"),
+  brokerPairingStatus: () => invoke<PairingWindow>("broker_pairing_status"),
   /** "Try again" for a browser connection that could not start; false when it is not waiting for that. */
   brokerRetry: () => invoke<boolean>("broker_retry"),
   /** Linux: the master password for a browser's "is it you?" check. */

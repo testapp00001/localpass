@@ -3,7 +3,8 @@
 //! touched. Used to watch which window is in front while Windows Hello is up.
 //!
 //!   prompt_probe pair   <profile> <creds-file> [extension|provider]
-//!       asks to pair, prints `CODE <digits>` and, once approved in the app, saves the credentials
+//!       asks to pair (open the pairing window in the app first, protocol 2), prints
+//!       `CODE <digits>` and, once approved in the app, saves the credentials
 //!   prompt_probe create <profile> <creds-file> <seconds>
 //!       asks for a passkey (Windows Hello is shown), prints `SENT`, and gives up after
 //!       <seconds> by dropping the connection, which must close the Hello dialog

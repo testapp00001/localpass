@@ -1,7 +1,7 @@
 //! The broker end to end over in-memory streams, with a real engine and a scripted host.
 //!
-//! Tests of the wire format itself (garbage, wrong proofs, hello order) talk raw frames; the
-//! rest use the library client in `lp_broker::client`.
+//! Tests of the wire format itself (garbage, wrong secrets, hello order) drive protocol v2 by hand
+//! with `common::Raw`; the rest use the library client in `lp_broker::client`.
 
 mod common;
 
@@ -10,60 +10,15 @@ use std::sync::atomic::Ordering;
 use common::*;
 use lp_broker::ClientKind;
 use lp_broker::ClientStore;
+use lp_broker::channel;
 use lp_broker::client::{Client, ClientError};
 use lp_broker::framing::{read_message, write_message};
-use lp_broker::protocol::{CLIENT_PROOF_LABEL, ClientMessage, ServerMessage, proof};
+use lp_broker::protocol::ServerMessage;
 use lp_core::crypto::sha256;
 use lp_core::passkey::{b64u, parse_authenticator_data};
 use lp_engine::{ItemQuery, VaultStatus};
 use serde_json::json;
 use tokio::io::{AsyncWriteExt, DuplexStream};
-
-/// A bare connection for tests that send hand-made frames.
-struct Raw {
-    stream: DuplexStream,
-}
-
-impl Raw {
-    fn connect(s: &Setup) -> Self {
-        Self {
-            stream: connect_stream(s),
-        }
-    }
-
-    async fn send_raw(&mut self, bytes: &[u8]) {
-        write_message(&mut self.stream, bytes).await.unwrap();
-    }
-
-    async fn send<T: serde::Serialize>(&mut self, value: &T) {
-        self.send_raw(&serde_json::to_vec(value).unwrap()).await;
-    }
-
-    async fn recv_bytes(&mut self) -> Option<Vec<u8>> {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            read_message(&mut self.stream),
-        )
-        .await
-        .expect("timed out waiting for the broker")
-        .ok()
-        .flatten()
-    }
-
-    async fn recv_server(&mut self) -> ServerMessage {
-        serde_json::from_slice(&self.recv_bytes().await.expect("connection closed")).unwrap()
-    }
-
-    async fn hello(&mut self, kind: ClientKind, client_id: Option<&str>) {
-        self.send(&ClientMessage::Hello {
-            v: 1,
-            name: "Chrome extension".into(),
-            kind,
-            client_id: client_id.map(str::to_string),
-        })
-        .await;
-    }
-}
 
 #[tokio::test]
 async fn pairing_then_reconnecting_with_the_secret() {
@@ -85,17 +40,30 @@ async fn pairing_then_reconnecting_with_the_secret() {
 async fn denied_pairing_stores_nothing() {
     let s = setup(false, false);
     s.host.approve.store(false, Ordering::SeqCst);
+    open_window(&s);
     let mut c = Raw::connect(&s);
-    c.hello(ClientKind::Extension, None).await;
-    assert!(matches!(c.recv_server().await, ServerMessage::Unpaired));
-    c.send(&ClientMessage::Pair).await;
-    assert!(matches!(
-        c.recv_server().await,
-        ServerMessage::Pairing { .. }
-    ));
-    assert!(matches!(c.recv_server().await, ServerMessage::Denied));
+    c.hello(ClientKind::Extension, "Chrome extension", None)
+        .await;
+    let mut hs = channel::pair_handshake(true, ClientKind::Extension, "Chrome extension").unwrap();
+    c.send_raw(&channel::handshake_frame(&mut hs).unwrap())
+        .await;
+    channel::read_handshake_frame(&mut hs, &c.recv_bytes().await.unwrap()).unwrap();
+    let code = channel::comparison_code(hs.get_handshake_hash());
+    let (_sealer, mut opener) = channel::split(hs).unwrap();
+    let shown = c.recv_sealed(&mut opener).await.unwrap();
+    assert_eq!(shown["type"], "pairing");
+    assert_eq!(
+        shown["code"],
+        code.as_str(),
+        "both sides derive the same code"
+    );
+    assert_eq!(c.recv_sealed(&mut opener).await.unwrap()["type"], "denied");
     assert!(c.recv_bytes().await.is_none(), "connection is closed");
     assert!(s.host.clients.list().is_empty());
+    assert!(
+        !s.broker.pairing_status().open,
+        "a refusal closes the window"
+    );
 }
 
 #[tokio::test]
@@ -104,66 +72,59 @@ async fn wrong_secret_and_unknown_ids_cannot_log_in() {
     let (_first, paired) = pair(&s, ClientKind::Extension).await;
     let id = paired.credentials.client_id.clone();
 
-    let mut c = Raw::connect(&s);
-    c.hello(ClientKind::Extension, Some(&id)).await;
-    let ServerMessage::Challenge { nonce } = c.recv_server().await else {
-        panic!("challenge")
+    // The Noise handshake with a PSK from another secret fails at its first message.
+    let attempt = |client_id: String, secret: Vec<u8>| {
+        let s = &s;
+        async move {
+            let mut c = Raw::connect(s);
+            c.hello(ClientKind::Extension, "Chrome extension", Some(&client_id))
+                .await;
+            let mut hs =
+                channel::psk_handshake(true, ClientKind::Extension, &client_id, &secret).unwrap();
+            c.send_raw(&channel::handshake_frame(&mut hs).unwrap())
+                .await;
+            let reply = c.recv_plain().await;
+            assert!(c.recv_bytes().await.is_none(), "then the connection closes");
+            reply
+        }
     };
-    let nonce = b64u::decode(&nonce).unwrap();
-    c.send(&ClientMessage::Auth {
-        client_nonce: b64u::encode(&[1u8; 32]),
-        proof: b64u::encode(&proof(
-            CLIENT_PROOF_LABEL,
-            b"not the secret",
-            &nonce,
-            &[1u8; 32],
-            &id,
-        )),
-    })
-    .await;
-    assert!(matches!(c.recv_server().await, ServerMessage::Error { code, .. } if code == "auth"));
-    assert!(c.recv_bytes().await.is_none());
+    let reply = attempt(id.clone(), b"not the secret".to_vec()).await;
+    assert!(matches!(reply, ServerMessage::AuthFailed), "{reply:?}");
 
-    // A client the app doesn't know is treated as unpaired (and can pair again).
-    let mut c = Raw::connect(&s);
-    c.hello(ClientKind::Extension, Some("removed-client")).await;
-    assert!(matches!(c.recv_server().await, ServerMessage::Unpaired));
+    // A client the app doesn't know gets the same answer, and is never offered pairing.
+    let reply = attempt("removed-client".into(), vec![1; 32]).await;
+    assert!(matches!(reply, ServerMessage::AuthFailed), "{reply:?}");
 
     // Removing a client in the app locks it out.
     s.host.clients.remove(&id).unwrap();
-    let mut c = Raw::connect(&s);
-    c.hello(ClientKind::Extension, Some(&id)).await;
-    assert!(matches!(c.recv_server().await, ServerMessage::Unpaired));
+    let reply = attempt(id.clone(), paired.credentials.secret.to_vec()).await;
+    assert!(matches!(reply, ServerMessage::AuthFailed), "{reply:?}");
+    assert_eq!(
+        s.host.prompts.lock().unwrap().len(),
+        1,
+        "only the first pairing"
+    );
 }
 
 #[tokio::test]
 async fn only_one_pairing_request_waits_at_a_time() {
     let s = setup(true, false);
-    let mut first = Raw::connect(&s);
-    first.hello(ClientKind::Extension, None).await;
-    assert!(matches!(first.recv_server().await, ServerMessage::Unpaired));
-    first.send(&ClientMessage::Pair).await;
-    assert!(matches!(
-        first.recv_server().await,
-        ServerMessage::Pairing { .. }
-    ));
+    open_window(&s);
+    let first = tokio::spawn({
+        let stream = connect_stream(&s);
+        async move { Client::pair(stream, &options(ClientKind::Extension), |_| {}).await }
+    });
+    eventually("the pairing prompt", || {
+        s.host.prompts.lock().unwrap().len() == 1
+    })
+    .await;
 
-    let mut second = Raw::connect(&s);
-    second.hello(ClientKind::Extension, None).await;
-    assert!(matches!(
-        second.recv_server().await,
-        ServerMessage::Unpaired
-    ));
-    second.send(&ClientMessage::Pair).await;
-    assert!(
-        matches!(second.recv_server().await, ServerMessage::Error { code, .. } if code == "busy")
-    );
+    let second = Client::pair(connect_stream(&s), &options(ClientKind::Extension), |_| {}).await;
+    assert!(matches!(second, Err(ClientError::Busy)), "{second:?}");
 
     s.host.approval_gate.as_ref().unwrap().notify_one();
-    assert!(matches!(
-        first.recv_server().await,
-        ServerMessage::Paired { .. }
-    ));
+    assert!(first.await.unwrap().is_ok());
+    assert_eq!(s.host.prompts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -278,6 +239,7 @@ async fn a_declined_unlock_is_reported_as_locked() {
 
 /// Pairs a client that calls itself `name` and returns its connection and credentials.
 async fn pair_named(s: &Setup, name: &str) -> (Client<DuplexStream>, lp_broker::client::Paired) {
+    open_window(s);
     let options = lp_broker::client::Options::new(name, ClientKind::Extension);
     Client::pair(connect_stream(s), &options, |_| {})
         .await
@@ -812,13 +774,20 @@ async fn bad_input_never_breaks_the_broker() {
         c.send_raw(garbage).await;
         assert!(c.recv_bytes().await.is_none(), "connection closed");
     }
-    // A protocol version we don't speak.
+    // A protocol version we don't speak: update required, nothing else.
     let mut c = Raw::connect(&s);
-    c.send(&json!({"type": "hello", "v": 99, "name": "x"}))
+    c.send_json(&json!({"type": "hello", "v": 99, "name": "x"}))
         .await;
-    assert!(
-        matches!(c.recv_server().await, ServerMessage::Error { code, .. } if code == "version")
-    );
+    assert!(matches!(
+        c.recv_plain().await,
+        ServerMessage::UpdateRequired { min: 2 }
+    ));
+    assert!(c.recv_bytes().await.is_none());
+    // A hello followed by something that is not a handshake message.
+    let mut c = Raw::connect(&s);
+    c.hello(ClientKind::Extension, "x", Some("someone")).await;
+    c.send_raw(b"{\"type\":\"auth\"}").await;
+    assert!(matches!(c.recv_plain().await, ServerMessage::AuthFailed));
     // An oversized frame.
     let mut c = Raw::connect(&s);
     c.stream.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
@@ -835,10 +804,17 @@ async fn bad_input_never_breaks_the_broker() {
         "unsupported"
     );
     assert!(ok(c.request(&json!({"op": "status"})).await)["status"] == "unlocked");
+    // Plaintext after the handshake is not accepted: the connection closes.
     let mut raw = Raw {
         stream: c.into_stream(),
     };
-    raw.send_raw(b"{\"nonsense\":true}").await;
+    raw.send_raw(b"{\"id\":9,\"op\":\"status\"}").await;
+    assert!(raw.recv_bytes().await.is_none());
+    // An encrypted message that is not a request (no id) hangs up too.
+    let (_, paired) = pair(&s, ClientKind::Extension).await;
+    let mut raw = Raw::connect(&s);
+    let (sealer, _opener) = raw.login(&paired.credentials).await;
+    raw.send_sealed(&sealer, &json!({"nonsense": true})).await;
     assert!(raw.recv_bytes().await.is_none());
 
     // The broker is still healthy afterwards.
@@ -951,6 +927,7 @@ async fn a_dropped_connection_withdraws_a_pending_user_check_and_makes_no_passke
 #[tokio::test]
 async fn a_dropped_connection_withdraws_a_pairing_request_and_frees_the_slot() {
     let s = setup(true, false);
+    open_window(&s);
     let first = tokio::spawn({
         let stream = connect_stream(&s);
         async move { Client::pair(stream, &options(ClientKind::Provider), |_| {}).await }
@@ -967,6 +944,8 @@ async fn a_dropped_connection_withdraws_a_pairing_request_and_frees_the_slot() {
     })
     .await;
     assert!(s.host.clients.list().is_empty());
+    // The abandoned attempt used up the window: the user opens it again for the next one.
+    assert!(!s.broker.pairing_status().open);
 
     // The next client is not told "busy", and can be approved.
     s.host.approval_gate.as_ref().unwrap().notify_one();
@@ -1035,7 +1014,7 @@ async fn the_real_named_pipe_works_and_cannot_be_squatted() {
         "the pipe name must not be shareable"
     );
 
-    // The environment-selected pipe, with hand-made frames.
+    // The environment-selected pipe, with hand-made frames: an old client is told to update.
     let mut pipe = lp_broker::pipe::connect()
         .await
         .expect("connect to the pipe");
@@ -1045,11 +1024,17 @@ async fn the_real_named_pipe_works_and_cannot_be_squatted() {
         .unwrap();
     let reply: ServerMessage =
         serde_json::from_slice(&read_message(&mut pipe).await.unwrap().unwrap()).unwrap();
-    assert!(matches!(reply, ServerMessage::Unpaired));
+    assert!(matches!(reply, ServerMessage::UpdateRequired { min: 2 }));
     drop(pipe);
 
     // The library client with an explicit profile: pair, then log in again with the secret.
     let options = options(ClientKind::Provider);
+    let closed = lp_broker::client::pair_pipe(Some(&profile), &options, |_| {}).await;
+    assert!(
+        matches!(closed, Err(ClientError::PairingClosed)),
+        "{closed:?}"
+    );
+    open_window(&s);
     let (mut client, paired) =
         lp_broker::client::pair_pipe(Some(&profile), &options, |code| assert_eq!(code.len(), 6))
             .await

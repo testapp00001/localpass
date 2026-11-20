@@ -1055,6 +1055,41 @@ pub fn broker_respond(app: AppHandle, request_id: u64, approve: bool) -> bool {
         .is_some_and(|broker| broker.host.respond(request_id, approve))
 }
 
+/// Opens the pairing window (9.3c, L-5): for two minutes, or until one pairing ended, the window
+/// is closed or the vault locks, a browser extension (`kind` "extension"), the Windows provider
+/// ("provider") or either (`None`) may ask to connect. Without it a new client gets
+/// `pairingClosed` and nothing is shown. Changes arrive as `brokerPairingWindow` events.
+#[tauri::command]
+pub async fn broker_pairing_open(
+    app: AppHandle,
+    kind: Option<lp_broker::ClientKind>,
+) -> CmdResult<lp_broker::PairingStatus> {
+    use tauri::Manager;
+    let broker = app
+        .try_state::<crate::broker::BrokerState>()
+        .ok_or("the browser connection is not running")?;
+    broker.broker.open_pairing(kind).map_err(|e| e.message)
+}
+
+/// Closes the pairing window; a pairing waiting for approval is refused.
+#[tauri::command]
+pub fn broker_pairing_close(app: AppHandle) {
+    use tauri::Manager;
+    if let Some(broker) = app.try_state::<crate::broker::BrokerState>() {
+        broker.broker.close_pairing();
+    }
+}
+
+/// The pairing window as it stands (open, for which kind, until when, and a pending pairing's
+/// client name and code).
+#[tauri::command]
+pub fn broker_pairing_status(app: AppHandle) -> lp_broker::PairingStatus {
+    use tauri::Manager;
+    app.try_state::<crate::broker::BrokerState>()
+        .map(|broker| broker.broker.pairing_status())
+        .unwrap_or_default()
+}
+
 /// Which browser is waiting for an unlock (the unlock screen asks when it appears; changes
 /// arrive as `unlockWaiting` events).
 #[tauri::command]
