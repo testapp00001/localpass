@@ -362,6 +362,15 @@ fn seal_data_op<T: Serialize>(
     seq: u64,
     op: &DataOp<T>,
 ) -> Result<SignedOp> {
+    if let DataOp::VaultRecovered { recovery, .. } = op {
+        // Recovery makes format 2 vaults only; a legacy vault never gets this record.
+        if version != OpVersion::V2 {
+            return Err(CoreError::Invalid(
+                "a recovery record goes only into a version 2 op".into(),
+            ));
+        }
+        recovery.check()?;
+    }
     let plain = zeroize::Zeroizing::new(cbor::to_vec(op)?);
     if plain.len() > MAX_DATA_OP_LEN {
         return Err(CoreError::Invalid(format!(

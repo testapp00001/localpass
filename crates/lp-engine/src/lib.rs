@@ -12,10 +12,12 @@ pub mod devices;
 pub mod duplicates;
 pub mod error;
 pub mod format;
+mod generation;
 pub mod import_export;
 pub mod items;
 pub mod keys;
 pub mod provider;
+pub mod recovery;
 pub mod secret;
 mod session;
 pub mod snapshot;
@@ -24,7 +26,7 @@ pub mod webauthn_json;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -57,6 +59,11 @@ pub use error::{EngineError, Result};
 pub use format::{CURRENT_VAULT_FORMAT, FormatState, LEGACY_VAULT_FORMAT, LOGICAL_VAULT_FORMAT};
 pub use import_export::ImportReport;
 pub use items::{FolderView, ItemInput, ItemQuery, ItemSummary, ItemView, PasskeyView, TotpCode};
+pub use recovery::{
+    RecoveredFrom, RecoveryArchive, RecoveryCounts, RecoveryDevice, RecoveryEffects,
+    RecoveryPreview, RecoveryReport, RecoveryReview, RecoverySource, RecoveryStatus,
+    ThisDeviceInfo,
+};
 #[cfg(all(target_os = "linux", feature = "keyring"))]
 pub use secret::SecretServiceKeys;
 pub use secret::{
@@ -124,6 +131,12 @@ pub enum EngineEvent {
         device: Option<String>,
         error: Option<String>,
     },
+    /// A recovery replaced this device's vault with a new one (vault ids in hex).
+    /// `Status(Unlocked)` and `VaultChanged` follow. Clients drop anything tied to the old vault.
+    VaultReplaced {
+        old_vault: String,
+        new_vault: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -153,6 +166,7 @@ pub struct PeerStatus {
 struct VaultCtx {
     vault_id: VaultId,
     me: DeviceId,
+    /// Holds its own store handle: this generation's file, never another one.
     replica: Arc<Replica>,
     /// Network keys; missing if the device secret changed (repaired on unlock).
     net: Mutex<Option<(Key32, NoiseKeypair)>>,
@@ -160,12 +174,61 @@ struct VaultCtx {
     format: FormatState,
     /// The op version of the vault's log: every op it stores, accepts or writes has it.
     op_version: OpVersion,
+    /// The vault generation on disk (see `generation.rs`); 0 is `vault.db`.
+    generation: u64,
+    /// [`PHASE_LIVE`], [`PHASE_FROZEN`] (a recovery is replacing it) or [`PHASE_RETIRED`] (it
+    /// was replaced: a ctx kept from before can no longer write).
+    phase: AtomicU8,
+}
+
+const PHASE_LIVE: u8 = 0;
+const PHASE_FROZEN: u8 = 1;
+const PHASE_RETIRED: u8 = 2;
+
+impl VaultCtx {
+    fn new(
+        vault_id: VaultId,
+        me: DeviceId,
+        replica: Arc<Replica>,
+        net: Option<(Key32, NoiseKeypair)>,
+        format: FormatState,
+        op_version: OpVersion,
+        generation: u64,
+    ) -> Self {
+        Self {
+            vault_id,
+            me,
+            replica,
+            net: Mutex::new(net),
+            format,
+            op_version,
+            generation,
+            phase: AtomicU8::new(PHASE_LIVE),
+        }
+    }
+
+    /// Fails while a recovery replaces this vault, and for good once it was replaced.
+    fn check_live(&self) -> Result<()> {
+        match self.phase.load(Ordering::SeqCst) {
+            PHASE_LIVE => Ok(()),
+            PHASE_FROZEN => Err(EngineError::RecoveryInProgress),
+            _ => Err(EngineError::VaultReplaced),
+        }
+    }
+
+    /// `Ok` when ops may be appended and sync may run for this vault.
+    fn check_writable(&self) -> Result<()> {
+        self.check_live()?;
+        self.format.check_writable()
+    }
 }
 
 pub(crate) struct Inner {
     config: EngineConfig,
     secrets: Arc<dyn DeviceSecretStore>,
-    store: Arc<Mutex<Store>>,
+    /// The active generation's store. A recovery replaces the handle (never the store inside
+    /// it), so a replica or ctx kept from before only ever reaches its own generation's file.
+    store: RwLock<Arc<Mutex<Store>>>,
     events: broadcast::Sender<EngineEvent>,
     vault: RwLock<Option<Arc<VaultCtx>>>,
     session: Mutex<Option<Unlocked>>,
@@ -175,6 +238,12 @@ pub(crate) struct Inner {
     sync_wanted: AtomicBool,
     approvals: Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
     next_request: AtomicU64,
+    /// The one pending recovery preview (its secrets are wiped on drop).
+    preview: Mutex<Option<recovery::Preview>>,
+    /// Serializes read-modify-write of the `generations` state file.
+    generations: Mutex<()>,
+    #[cfg(test)]
+    hooks: Mutex<recovery::Hooks>,
 }
 
 #[derive(Clone)]
@@ -185,13 +254,16 @@ pub struct Engine {
 impl Engine {
     pub fn open(config: EngineConfig, secrets: Arc<dyn DeviceSecretStore>) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
-        let store = Store::open(&config.data_dir.join("vault.db"))?;
+        // Finishes or rolls back an interrupted recovery first, so a partial generation is
+        // never selected; then opens the active generation.
+        let state = generation::resume(&config.data_dir)?;
+        let store = Store::open(&generation::db_path(&config.data_dir, state.active))?;
         let (events, _) = broadcast::channel(256);
         let engine = Engine {
             inner: Arc::new(Inner {
                 config,
                 secrets,
-                store: Arc::new(Mutex::new(store)),
+                store: RwLock::new(Arc::new(Mutex::new(store))),
                 events,
                 vault: RwLock::new(None),
                 session: Mutex::new(None),
@@ -199,15 +271,20 @@ impl Engine {
                 sync_wanted: AtomicBool::new(false),
                 approvals: Mutex::new(BTreeMap::new()),
                 next_request: AtomicU64::new(1),
+                preview: Mutex::new(None),
+                generations: Mutex::new(()),
+                #[cfg(test)]
+                hooks: Mutex::new(recovery::Hooks::default()),
             }),
         };
-        engine.load_vault()?;
+        engine.load_vault(state.active)?;
         Ok(engine)
     }
 
-    fn load_vault(&self) -> Result<()> {
+    fn load_vault(&self, generation: u64) -> Result<()> {
+        let handle = self.store_handle();
         let (vault_id, genesis, me, net_blob, found) = {
-            let store = self.store();
+            let store = handle.lock().expect("store");
             let Some(vault) = store.meta_get(meta::VAULT_ID)? else {
                 return Ok(());
             };
@@ -231,19 +308,14 @@ impl Engine {
             // A format this build does not know is never unlocked, written or synced; read its
             // roster with its genesis op's own version so the device list still shows. Its ops
             // are not interpreted otherwise.
-            None => self
-                .store()
+            None => handle
+                .lock()
+                .expect("store")
                 .get_op(&genesis, 1)?
                 .map_or(OpVersion::V1, |g| g.version()),
         };
         // A marker that does not match the stored genesis op's version fails here (no genesis).
-        let replica = Arc::new(Replica::open(
-            self.inner.store.clone(),
-            vault_id,
-            genesis,
-            me,
-            op_version,
-        )?);
+        let replica = Arc::new(Replica::open(handle, vault_id, genesis, me, op_version)?);
         let net = match net_blob {
             Some(blob) => match self
                 .inner
@@ -259,14 +331,15 @@ impl Engine {
             },
             None => None,
         };
-        *self.inner.vault.write().expect("vault") = Some(Arc::new(VaultCtx {
+        *self.inner.vault.write().expect("vault") = Some(Arc::new(VaultCtx::new(
             vault_id,
             me,
             replica,
-            net: Mutex::new(net),
-            format: format_state,
+            net,
+            format_state,
             op_version,
-        }));
+            generation,
+        )));
         if !format_state.is_current() {
             warn!(
                 ?format_state,
@@ -276,8 +349,26 @@ impl Engine {
         Ok(())
     }
 
-    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.inner.store.lock().expect("store")
+    /// The active generation's store handle. Code that holds a ctx uses `ctx.replica.store()`
+    /// instead, so it stays on that ctx's generation.
+    fn store_handle(&self) -> Arc<Mutex<Store>> {
+        self.inner.store.read().expect("store").clone()
+    }
+
+    fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let handle = self.store_handle();
+        let mut store = handle.lock().expect("store");
+        f(&mut store)
+    }
+
+    /// Whether `ctx` is still the vault this engine serves (a recovery replaces it).
+    fn is_active(&self, ctx: &Arc<VaultCtx>) -> bool {
+        self.inner
+            .vault
+            .read()
+            .expect("vault")
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, ctx))
     }
 
     /// A panic can leave partially changed decrypted state behind. Never reuse
@@ -341,8 +432,10 @@ impl Engine {
     /// then reports [`EngineError::NoVault`]). Callers that ask the user before a change call it
     /// first, so nobody is asked for a change that would be refused.
     pub fn ensure_writable(&self) -> Result<()> {
-        self.format_state()
-            .map_or(Ok(()), FormatState::check_writable)
+        match self.ctx() {
+            Ok(ctx) => ctx.check_writable(),
+            Err(_) => Ok(()),
+        }
     }
 
     /// The format `create_vault` and `join` make: this engine's current one, which must be one
@@ -365,7 +458,8 @@ impl Engine {
     }
 
     /// Whether a device can be removed with [`Engine::revoke`]: only in a legacy vault. In format
-    /// 2 a device is removed by replacing the vault (recovery, not available yet).
+    /// 2 a device is removed by replacing the vault through recovery
+    /// ([`Engine::recovery_preview`], [`Engine::recovery_commit`]).
     pub fn device_removal_supported(&self) -> bool {
         self.op_version() == Some(OpVersion::V1)
     }
@@ -376,8 +470,7 @@ impl Engine {
     }
 
     pub fn device_name(&self) -> Option<String> {
-        self.store()
-            .meta_get(meta::DEVICE_NAME)
+        self.with_store(|s| s.meta_get(meta::DEVICE_NAME))
             .ok()
             .flatten()
             .and_then(|b| String::from_utf8(b).ok())
@@ -458,8 +551,9 @@ impl Engine {
         let net_blob = keys::seal_net(&ds, &vault_id, &me, &keys.nk, &keys.noise)?;
         let params_cbor = cbor::to_vec(&params)?;
         let proof_cbor = join_proof.map(cbor::to_vec).transpose()?;
+        let handle = self.store_handle();
         {
-            let mut store = self.store();
+            let mut store = handle.lock().expect("store");
             store.append_batch(initial_ops, now_ms())?;
             let mut entries: Vec<(&str, &[u8])> = vec![
                 (meta::GENESIS, genesis.as_bytes()),
@@ -482,22 +576,17 @@ impl Engine {
             entries.push((meta::VAULT_ID, vault_id.as_bytes()));
             store.meta_set_many(&entries)?;
         }
-        let replica = Arc::new(Replica::open(
-            self.inner.store.clone(),
-            vault_id,
-            genesis,
-            me,
-            op_version,
-        )?);
-        let ctx = Arc::new(VaultCtx {
+        let replica = Arc::new(Replica::open(handle, vault_id, genesis, me, op_version)?);
+        let ctx = Arc::new(VaultCtx::new(
             vault_id,
             me,
-            replica: replica.clone(),
-            net: Mutex::new(Some((keys.nk.clone(), keys.noise.clone()))),
+            replica.clone(),
+            Some((keys.nk.clone(), keys.noise.clone())),
             // `create_vault` and `join` pass this engine's current format, so this is `Current`.
-            format: format::classify(format, self.inner.config.current_vault_format),
+            format::classify(format, self.inner.config.current_vault_format),
             op_version,
-        });
+            generation::load(&self.inner.config.data_dir)?.active,
+        ));
         *self.inner.vault.write().expect("vault") = Some(ctx);
         let clock = match op_version {
             OpVersion::V1 => OpClock::Legacy(HlcClock::new(Hlc::default())),
@@ -516,21 +605,7 @@ impl Engine {
         if self.status() == VaultStatus::Unlocked {
             return Ok(());
         }
-        let (salt, params, blob) = {
-            let store = self.store();
-            let salt = store
-                .meta_get(meta::KDF_SALT)?
-                .ok_or_else(|| EngineError::Invalid("missing salt".into()))?;
-            let params: KdfParams = cbor::from_slice(
-                &store
-                    .meta_get(meta::KDF_PARAMS)?
-                    .ok_or_else(|| EngineError::Invalid("missing KDF params".into()))?,
-            )?;
-            let blob = store
-                .meta_get(meta::KEYS_VAULT)?
-                .ok_or_else(|| EngineError::Invalid("missing keys".into()))?;
-            (salt, params, blob)
-        };
+        let (salt, params, blob) = unlock_meta(&ctx)?;
         let kek = derive_kek(password, &salt, params)?;
         let keys = keys::open_vault_keys(&kek, b"vault", &ctx.vault_id, &ctx.me, &blob)?;
         self.finish_unlock(&ctx, keys)
@@ -541,21 +616,7 @@ impl Engine {
     pub fn verify_password(&self, password: &str) -> Result<bool> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        let (salt, params, blob) = {
-            let store = self.store();
-            let salt = store
-                .meta_get(meta::KDF_SALT)?
-                .ok_or_else(|| EngineError::Invalid("missing salt".into()))?;
-            let params: KdfParams = cbor::from_slice(
-                &store
-                    .meta_get(meta::KDF_PARAMS)?
-                    .ok_or_else(|| EngineError::Invalid("missing KDF params".into()))?,
-            )?;
-            let blob = store
-                .meta_get(meta::KEYS_VAULT)?
-                .ok_or_else(|| EngineError::Invalid("missing keys".into()))?;
-            (salt, params, blob)
-        };
+        let (salt, params, blob) = unlock_meta(&ctx)?;
         let kek = derive_kek(password, &salt, params)?;
         match keys::open_vault_keys(&kek, b"vault", &ctx.vault_id, &ctx.me, &blob) {
             Ok(_) => Ok(true),
@@ -564,56 +625,39 @@ impl Engine {
         }
     }
 
-    fn finish_unlock(&self, ctx: &VaultCtx, keys: VaultKeys) -> Result<()> {
+    fn finish_unlock(&self, ctx: &Arc<VaultCtx>, keys: VaultKeys) -> Result<()> {
+        // A replaced vault gets no session.
+        if ctx.phase.load(Ordering::SeqCst) == PHASE_RETIRED {
+            return Err(EngineError::VaultReplaced);
+        }
         {
             let mut net = ctx.net.lock().expect("net");
             if net.is_none() {
                 let ds = self.inner.secrets.load_or_create()?;
                 let blob = keys::seal_net(&ds, &ctx.vault_id, &ctx.me, &keys.nk, &keys.noise)?;
-                self.store().meta_set(meta::KEYS_NET, &blob)?;
+                ctx.replica.store().meta_set(meta::KEYS_NET, &blob)?;
                 *net = Some((keys.nk.clone(), keys.noise.clone()));
                 info!("network keys repaired");
             }
         }
-        let clock = self.load_clock(ctx.op_version)?;
+        let clock = load_clock(ctx)?;
         let session = Unlocked::load(keys.vk, keys.sk, &ctx.replica, clock)?;
-        *self.session() = Some(session);
+        {
+            let mut guard = self.session();
+            if !self.is_active(ctx) {
+                return Err(EngineError::VaultReplaced);
+            }
+            *guard = Some(session);
+        }
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         self.emit(EngineEvent::VaultChanged);
         Ok(())
     }
 
-    /// The persisted clock for the vault's format; the session then moves it past every
-    /// applied op before any local write.
-    fn load_clock(&self, version: OpVersion) -> Result<OpClock> {
-        Ok(match version {
-            OpVersion::V1 => {
-                let last_hlc: Hlc = self
-                    .store()
-                    .meta_get(meta::HLC_LAST)?
-                    .and_then(|b| cbor::from_slice(&b).ok())
-                    .unwrap_or_default();
-                OpClock::Legacy(HlcClock::new(last_hlc))
-            }
-            OpVersion::V2 => {
-                let stored = self.store().meta_get(meta::CLOCK_LAMPORT)?;
-                let last = match stored.as_deref().map(<[u8; 8]>::try_from) {
-                    None => 0,
-                    Some(Ok(b)) => u64::from_be_bytes(b),
-                    Some(Err(_)) => {
-                        // Every value that went into an op is also in the log, which the session
-                        // folds in next, so starting from the log alone reuses none of them.
-                        warn!("stored logical clock is unreadable; starting from the log");
-                        0
-                    }
-                };
-                OpClock::Logical(LamportClock::new(last))
-            }
-        })
-    }
-
-    /// Wipes decrypted data from memory. Sync keeps running.
+    /// Wipes decrypted data from memory. Sync keeps running. A pending recovery preview is
+    /// discarded.
     pub fn lock(&self) {
+        self.discard_preview();
         let was = self.session().take();
         if was.is_some() {
             drop(was);
@@ -624,18 +668,11 @@ impl Engine {
     pub fn change_master_password(&self, old: &str, new: &str) -> Result<()> {
         check_password(new)?;
         let ctx = self.ctx()?;
-        // Rewraps the local keys (meta only, no op): allowed while a migration is pending.
+        // Rewraps the local keys (meta only, no op): allowed while a migration is pending, not
+        // while a recovery (which reuses the current password) replaces the vault.
         ctx.format.check_readable()?;
-        let (salt, params, blob) = {
-            let store = self.store();
-            (
-                store.meta_get(meta::KDF_SALT)?.unwrap_or_default(),
-                cbor::from_slice::<KdfParams>(
-                    &store.meta_get(meta::KDF_PARAMS)?.unwrap_or_default(),
-                )?,
-                store.meta_get(meta::KEYS_VAULT)?.unwrap_or_default(),
-            )
-        };
+        ctx.check_live()?;
+        let (salt, params, blob) = unlock_meta(&ctx)?;
         let keys = keys::open_vault_keys(
             &derive_kek(old, &salt, params)?,
             b"vault",
@@ -652,7 +689,7 @@ impl Engine {
             &keys,
         )?;
         let params_cbor = cbor::to_vec(&new_params)?;
-        self.store().meta_set_many(&[
+        ctx.replica.store().meta_set_many(&[
             (meta::KDF_SALT, &new_salt),
             (meta::KDF_PARAMS, &params_cbor),
             (meta::KEYS_VAULT, &new_blob),
@@ -666,7 +703,8 @@ impl Engine {
     pub fn quick_unlock_enable(&self, quick_key: &Key32) -> Result<()> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        let blob = self.with_session(|s, ctx| {
+        ctx.check_live()?;
+        self.with_session(|s, ctx| {
             let (nk, noise) = ctx
                 .net
                 .lock()
@@ -679,20 +717,18 @@ impl Engine {
                 nk,
                 noise,
             };
-            keys::seal_vault_keys(quick_key, b"quick", &ctx.vault_id, &keys)
-        })?;
-        drop(ctx);
-        self.store().meta_set(meta::KEYS_QUICK, &blob)?;
-        Ok(())
+            let blob = keys::seal_vault_keys(quick_key, b"quick", &ctx.vault_id, &keys)?;
+            ctx.replica.store().meta_set(meta::KEYS_QUICK, &blob)?;
+            Ok(())
+        })
     }
 
     pub fn quick_unlock_disable(&self) -> Result<()> {
-        Ok(self.store().meta_delete(meta::KEYS_QUICK)?)
+        Ok(self.with_store(|s| s.meta_delete(meta::KEYS_QUICK))?)
     }
 
     pub fn quick_unlock_enabled(&self) -> bool {
-        self.store()
-            .meta_get(meta::KEYS_QUICK)
+        self.with_store(|s| s.meta_get(meta::KEYS_QUICK))
             .ok()
             .flatten()
             .is_some()
@@ -701,7 +737,8 @@ impl Engine {
     pub fn unlock_quick(&self, quick_key: &Key32) -> Result<()> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        let blob = self
+        let blob = ctx
+            .replica
             .store()
             .meta_get(meta::KEYS_QUICK)?
             .ok_or_else(|| EngineError::Invalid("quick unlock is off".into()))?;
@@ -709,12 +746,20 @@ impl Engine {
         self.finish_unlock(&ctx, keys)
     }
 
-    /// Removes this device from its vault locally: deletes all data and keys.
+    /// Removes this device from its vault locally: deletes all data and keys of the active
+    /// generation. Recovery archives (earlier generations) stay where they are; they are
+    /// removed only with [`Engine::delete_recovery_archive`].
     pub fn leave_vault(&self) -> Result<()> {
+        // Not in the middle of a recovery: it would activate a new generation after this.
+        if let Ok(ctx) = self.ctx()
+            && ctx.phase.load(Ordering::SeqCst) == PHASE_FROZEN
+        {
+            return Err(EngineError::RecoveryInProgress);
+        }
         self.stop_sync();
         self.lock();
         *self.inner.vault.write().expect("vault") = None;
-        self.store().wipe()?;
+        self.with_store(|s| s.wipe())?;
         self.inner.secrets.delete()?;
         self.emit(EngineEvent::Status(VaultStatus::NoVault));
         Ok(())
@@ -724,18 +769,31 @@ impl Engine {
 
     fn with_session<T>(&self, f: impl FnOnce(&mut Unlocked, &VaultCtx) -> Result<T>) -> Result<T> {
         let ctx = self.ctx()?;
+        self.with_ctx_session(&ctx, f)
+    }
+
+    /// [`Engine::with_session`] for a ctx taken earlier: fails without touching anything when
+    /// a recovery replaced that vault meanwhile (the session belongs to the active one).
+    fn with_ctx_session<T>(
+        &self,
+        ctx: &Arc<VaultCtx>,
+        f: impl FnOnce(&mut Unlocked, &VaultCtx) -> Result<T>,
+    ) -> Result<T> {
         let mut guard = self.session();
+        if !self.is_active(ctx) {
+            return Err(EngineError::VaultReplaced);
+        }
         let s = guard.as_mut().ok_or(EngineError::Locked)?;
         // Ops may have arrived through sync since we last looked.
         if s.seen_version != ctx.replica.version() {
             s.catch_up(&ctx.replica)?;
         }
-        f(s, &ctx)
+        f(s, ctx)
     }
 
     fn write_data(s: &mut Unlocked, ctx: &VaultCtx, op: DataOp<OpTime>) -> Result<()> {
         // Every public write checks first; this is the backstop before any op is signed.
-        ctx.format.check_writable()?;
+        ctx.check_writable()?;
         // Format 2: the Lamport value is stored before the op that uses it, so after a crash
         // the clock never hands it out again (the op, if it was written, also carries it).
         if let Some(OpTime::Logical(t)) = op.time() {
@@ -756,8 +814,10 @@ impl Engine {
         let hlc = self.session().as_ref().and_then(|s| s.clock.last_hlc());
         if let Some(h) = hlc
             && let Ok(bytes) = cbor::to_vec(&h)
+            && let Ok(ctx) = self.ctx()
+            && ctx.check_live().is_ok()
         {
-            let _ = self.store().meta_set(meta::HLC_LAST, &bytes);
+            let _ = ctx.replica.store().meta_set(meta::HLC_LAST, &bytes);
         }
         if let Some(sync) = self.sync_service() {
             sync.notify_local_change();
@@ -789,6 +849,10 @@ impl Engine {
     pub fn catch_up(&self) -> Result<bool> {
         let ctx = self.ctx()?;
         let mut guard = self.session();
+        // Replaced meanwhile: the session is the new vault's, the ctx the old one's.
+        if !self.is_active(&ctx) {
+            return Ok(false);
+        }
         match guard.as_mut() {
             Some(s) => s.catch_up(&ctx.replica),
             None => Ok(false),
@@ -1135,7 +1199,7 @@ impl Engine {
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
         let ctx = self.ctx()?;
         let view = ctx.replica.view();
-        let rows = self.store().peers()?;
+        let rows = ctx.replica.store().peers()?;
         let online: Vec<DeviceId> = self
             .sync_service()
             .map(|s| {
@@ -1202,7 +1266,7 @@ impl Engine {
         if name.is_empty() {
             return Err(EngineError::Invalid("device name is required".into()));
         }
-        self.store().meta_set(meta::DEVICE_NAME, name.as_bytes())?;
+        self.with_store(|s| s.meta_set(meta::DEVICE_NAME, name.as_bytes()))?;
         self.write_device_meta(name)
     }
 
@@ -1216,13 +1280,14 @@ impl Engine {
         if self.ctx()?.op_version != OpVersion::V1 {
             return Err(EngineError::Unsupported(
                 "removing a single device is not available in this vault format: a device is \
-                 removed by replacing the vault, and vault recovery is not available yet"
+                 removed by replacing the vault through recovery, after which the devices to \
+                 keep join the new vault again"
                     .into(),
             ));
         }
         let target = DeviceId::from_hex(device)?;
         self.with_session(|s, ctx| {
-            ctx.format.check_writable()?;
+            ctx.check_writable()?;
             if target == ctx.me {
                 return Err(EngineError::Invalid(
                     "to remove this device, use 'leave vault'".into(),
@@ -1325,7 +1390,7 @@ impl Engine {
             .unwrap_or_default();
         self.ensure_writable()?;
         let accept = self.with_session(|s, ctx| {
-            ctx.format.check_writable()?;
+            ctx.check_writable()?;
             let op = RosterOp::DeviceAdded {
                 keys: req.keys.clone(),
                 added_ms: now_ms(),
@@ -1605,6 +1670,16 @@ impl Engine {
         }
     }
 
+    /// Stops sync and waits, at most `limit`, until every sync session that was already running
+    /// has ended. True when none is left (or sync was not running).
+    async fn shut_down_service_and_wait(&self, limit: Duration) -> bool {
+        let svc = self.inner.sync.lock().expect("sync").take();
+        match svc {
+            Some(s) => s.shutdown_and_wait(limit).await,
+            None => true,
+        }
+    }
+
     /// Syncs with every reachable peer now and waits.
     pub async fn sync_now(&self) -> Result<Vec<SyncAttempt>> {
         self.ensure_sync_allowed()?;
@@ -1654,9 +1729,7 @@ impl Engine {
             .ok_or_else(|| EngineError::Invalid("expected ip or ip:port".into()))?;
         match self.sync_service() {
             Some(s) => s.add_manual_peer(addr, allow_public)?,
-            None => self
-                .store()
-                .add_manual_peer(&addr.to_string(), allow_public)?,
+            None => self.with_store(|s| s.add_manual_peer(&addr.to_string(), allow_public))?,
         }
         Ok(())
     }
@@ -1710,6 +1783,52 @@ fn peer_status(p: PeerSnapshot, names: &BTreeMap<DeviceId, String>) -> PeerStatu
     }
 }
 
+/// The salt, KDF parameters and sealed key bundle `unlock` needs, from `ctx`'s own generation.
+fn unlock_meta(ctx: &VaultCtx) -> Result<(Vec<u8>, KdfParams, Vec<u8>)> {
+    let store = ctx.replica.store();
+    let salt = store
+        .meta_get(meta::KDF_SALT)?
+        .ok_or_else(|| EngineError::Invalid("missing salt".into()))?;
+    let params: KdfParams = cbor::from_slice(
+        &store
+            .meta_get(meta::KDF_PARAMS)?
+            .ok_or_else(|| EngineError::Invalid("missing KDF params".into()))?,
+    )?;
+    let blob = store
+        .meta_get(meta::KEYS_VAULT)?
+        .ok_or_else(|| EngineError::Invalid("missing keys".into()))?;
+    Ok((salt, params, blob))
+}
+
+/// The persisted clock for the vault's format; the session then moves it past every applied op
+/// before any local write.
+fn load_clock(ctx: &VaultCtx) -> Result<OpClock> {
+    let store = ctx.replica.store();
+    Ok(match ctx.op_version {
+        OpVersion::V1 => {
+            let last_hlc: Hlc = store
+                .meta_get(meta::HLC_LAST)?
+                .and_then(|b| cbor::from_slice(&b).ok())
+                .unwrap_or_default();
+            OpClock::Legacy(HlcClock::new(last_hlc))
+        }
+        OpVersion::V2 => {
+            let stored = store.meta_get(meta::CLOCK_LAMPORT)?;
+            let last = match stored.as_deref().map(<[u8; 8]>::try_from) {
+                None => 0,
+                Some(Ok(b)) => u64::from_be_bytes(b),
+                Some(Err(_)) => {
+                    // Every value that went into an op is also in the log, which the session
+                    // folds in next, so starting from the log alone reuses none of them.
+                    warn!("stored logical clock is unreadable; starting from the log");
+                    0
+                }
+            };
+            OpClock::Logical(LamportClock::new(last))
+        }
+    })
+}
+
 fn check_password(password: &str) -> Result<()> {
     if password.chars().count() < MIN_PASSWORD_LEN {
         return Err(EngineError::Invalid(format!(
@@ -1721,6 +1840,8 @@ fn check_password(password: &str) -> Result<()> {
 
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod snapshot_tests;
 

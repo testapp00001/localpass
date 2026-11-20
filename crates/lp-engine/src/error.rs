@@ -34,6 +34,22 @@ pub enum EngineError {
     /// The vault's logical clock is used up (format 2): no further change can be ordered.
     #[error("this vault's change counter is used up; no more changes can be saved")]
     ClockExhausted,
+    /// A recovery preview that is unknown, expired, already used, or no longer matches the
+    /// vault (it changed after the preview). Nothing was changed; start again with a new preview.
+    #[error(
+        "the recovery preview is no longer valid; nothing was changed, start the recovery again"
+    )]
+    StalePreview,
+    /// A recovery is replacing this vault: changes, sync and pairing wait until it ends.
+    #[error("a vault recovery is in progress; changes and sync are paused until it ends")]
+    RecoveryInProgress,
+    /// The request was made for a vault that a recovery has replaced since.
+    #[error("this vault was replaced by a recovery; nothing was changed, try again")]
+    VaultReplaced,
+    /// A recovery stopped sync but a sync session was still running at the deadline. Nothing
+    /// was changed; start the recovery again in a moment.
+    #[error("sync is still finishing; nothing was changed, try again in a moment")]
+    SyncStillRunning,
     #[error("sync is not running")]
     SyncNotRunning,
     #[error("no device inviting on this network; enter its address or scan its QR code")]

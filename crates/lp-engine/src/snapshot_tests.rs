@@ -17,10 +17,10 @@ use crate::import_export::OLD_BACKUP_NOTE;
 use crate::items::{CardFields, CustomFieldData};
 use crate::snapshot::PROVENANCE_ARCHIVE;
 
-const PW: &str = "phone master pw";
+pub(crate) const PW: &str = "phone master pw";
 const BACKUP_PW: &str = "backup password";
 
-fn config(dir: &Path, current: u32) -> EngineConfig {
+pub(crate) fn config(dir: &Path, current: u32) -> EngineConfig {
     let mut c = EngineConfig::new(dir, "test").with_current_vault_format(current);
     c.sync = SyncConfig {
         port: 0,
@@ -35,7 +35,7 @@ fn config(dir: &Path, current: u32) -> EngineConfig {
     c
 }
 
-fn open(dir: &Path, current: u32) -> Engine {
+pub(crate) fn open(dir: &Path, current: u32) -> Engine {
     Engine::open(
         config(dir, current),
         Arc::new(FileSecretStore::new(dir.join("device.key"))),
@@ -44,23 +44,23 @@ fn open(dir: &Path, current: u32) -> Engine {
 }
 
 /// A new, unlocked format 2 vault.
-fn fresh(dir: &Path) -> Engine {
+pub(crate) fn fresh(dir: &Path) -> Engine {
     let e = open(dir, CURRENT_VAULT_FORMAT);
     e.create_vault("fresh master pw", "Fresh").unwrap();
     e
 }
 
-fn addr(e: &Engine) -> String {
+pub(crate) fn addr(e: &Engine) -> String {
     format!("127.0.0.1:{}", e.sync_status().port.expect("sync running"))
 }
 
-async fn sync(from: &Engine, to: &Engine) {
+pub(crate) async fn sync(from: &Engine, to: &Engine) {
     from.sync_with(addr(to).parse().unwrap(), false)
         .await
         .unwrap();
 }
 
-fn login(title: &str, password: &str) -> ItemInput {
+pub(crate) fn login(title: &str, password: &str) -> ItemInput {
     ItemInput {
         title: title.into(),
         username: "alice".into(),
@@ -70,7 +70,7 @@ fn login(title: &str, password: &str) -> ItemInput {
     }
 }
 
-fn passkey_request() -> PasskeyCreateRequest {
+pub(crate) fn passkey_request() -> PasskeyCreateRequest {
     PasskeyCreateRequest {
         origin: "https://example.com".into(),
         rp_id: "example.com".into(),
@@ -86,12 +86,12 @@ fn passkey_request() -> PasskeyCreateRequest {
 
 /// Position of the value a base names within the same field: `Some(Some(i))`, or `Some(None)`
 /// when it names nothing in this field.
-type Base = Option<Option<usize>>;
-type NormItem = Vec<(String, Vec<(FieldValue, bool, Base)>)>;
+pub(crate) type Base = Option<Option<usize>>;
+pub(crate) type NormItem = Vec<(String, Vec<(FieldValue, bool, Base)>)>;
 
 /// A snapshot without anything a replay renews (stamps, authors, op refs, source, provenance):
 /// ids, every value in order with its current flag and base position, folders and purges.
-fn normal(s: &VaultSnapshot) -> (Vec<(ItemId, NormItem)>, Vec<String>) {
+pub(crate) fn normal(s: &VaultSnapshot) -> (Vec<(ItemId, NormItem)>, Vec<String>) {
     let items = s
         .items
         .iter()
@@ -128,7 +128,7 @@ fn normal(s: &VaultSnapshot) -> (Vec<(ItemId, NormItem)>, Vec<String>) {
 }
 
 /// Each item's conflicts as the UI sees them: field, current value and alternatives.
-fn conflicts(e: &Engine) -> Vec<(String, String, String, Vec<String>)> {
+pub(crate) fn conflicts(e: &Engine) -> Vec<(String, String, String, Vec<String>)> {
     let mut out = Vec::new();
     e.with_session(|s, _| {
         for item in s.state.items.values() {
@@ -151,14 +151,14 @@ fn conflicts(e: &Engine) -> Vec<(String, String, String, Vec<String>)> {
     out
 }
 
-fn op_count(e: &Engine) -> u64 {
+pub(crate) fn op_count(e: &Engine) -> u64 {
     e.ctx().unwrap().replica.store().op_count().unwrap()
 }
 
 /// A paired phone and laptop (format 2) whose phone holds history, a concurrent-edit
 /// conflict, trash, a purge, folders (one deleted), custom fields, a note, a card and a passkey.
 /// Returns (phone, laptop, shared item id, passkey created).
-async fn rich_pair(pd: &Path, ld: &Path) -> (Engine, Engine, String, PasskeyCreated) {
+pub(crate) async fn rich_pair(pd: &Path, ld: &Path) -> (Engine, Engine, String, PasskeyCreated) {
     let phone = open(pd, CURRENT_VAULT_FORMAT);
     phone.create_vault(PW, "Phone").unwrap();
     phone.start_sync().await.unwrap();

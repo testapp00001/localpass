@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::clock::OpTime;
 use crate::hlc::{Hlc, MAX_FUTURE_DRIFT_MS};
 use crate::ids::{DeviceId, FolderId, ItemId, OpRef};
-use crate::model::{DataOp, FieldValue, keys};
+use crate::model::{DataOp, FieldValue, RecoveryRecord, keys};
 
 /// Total order for LWW: the op time's order key (HLC in format 1, Lamport counter in format 2;
 /// never format 2's wall time), then author and seq as tie-breakers.
@@ -166,6 +166,13 @@ pub struct DeviceMetaEntry {
     pub platform: String,
 }
 
+/// A [`DataOp::VaultRecovered`] record and the op that carried it.
+#[derive(Clone, Debug)]
+pub struct RecoveryEntry {
+    pub stamp: Stamp,
+    pub record: RecoveryRecord,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VaultState {
     pub items: BTreeMap<ItemId, ItemState>,
@@ -175,6 +182,11 @@ pub struct VaultState {
     /// Format 2 ops whose Lamport value is 0 or above [`crate::clock::MAX_LAMPORT`]: never
     /// applied, on every device alike, and listed here for review.
     pub out_of_range: BTreeSet<OpRef>,
+    /// Recovery records ([`DataOp::VaultRecovered`], format 2 only), by the op that carried
+    /// them. Kept apart from `devices` and from the roster: a record changes no membership.
+    /// Snapshots do not carry them (a snapshot is content and provenance, see
+    /// `crate::snapshot`).
+    pub recoveries: BTreeMap<OpRef, RecoveryEntry>,
 }
 
 impl VaultState {
@@ -252,6 +264,18 @@ impl VaultState {
                     );
                 }
             }
+            DataOp::VaultRecovered { recovery, .. } => {
+                // Format 2 only; a legacy op never carries one (the writer refuses it).
+                if matches!(stamp.time, OpTime::Logical(_)) {
+                    self.recoveries.insert(
+                        stamp.op_ref(),
+                        RecoveryEntry {
+                            stamp,
+                            record: recovery.clone(),
+                        },
+                    );
+                }
+            }
             DataOp::Unknown => {}
         }
     }
@@ -260,9 +284,11 @@ impl VaultState {
         let items = self.items.values().map(|i| &i.updated);
         let folders = self.folders.values().map(|f| &f.stamp);
         let devices = self.devices.values().map(|d| &d.stamp);
+        let recoveries = self.recoveries.values().map(|r| &r.stamp);
         items
             .chain(folders)
             .chain(devices)
+            .chain(recoveries)
             .chain(self.purged.values())
     }
 
@@ -301,6 +327,7 @@ impl VaultState {
         self.folders.clear();
         self.devices.clear();
         self.out_of_range.clear();
+        self.recoveries.clear();
     }
 }
 

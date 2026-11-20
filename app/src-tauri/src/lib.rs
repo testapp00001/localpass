@@ -151,6 +151,8 @@ fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
         EngineEvent::PairingFinished { device, error } => {
             UiEvent::PairingFinished { device, error }
         }
+        // `Status` and `VaultChanged` follow it; the UI's reaction is a later task (9.2.3c).
+        EngineEvent::VaultReplaced { .. } => return None,
         EngineEvent::Sync(s) => match s {
             SyncEvent::SyncCompleted {
                 peer,

@@ -79,10 +79,14 @@ fn code(e: &EngineError) -> &'static str {
         EngineError::Invalid(_) | EngineError::Core(_) => "invalid",
         // No new wire code before the coordinated protocol upgrade: Kotlin already handles
         // "unsupported" (the request fails, nothing is retried).
+        // Likewise while a recovery replaces the vault, or for one it replaced (9.2.3a).
         EngineError::Unsupported(_)
         | EngineError::MigrationRequired
-        | EngineError::UnsupportedVaultFormat { .. } => "unsupported",
+        | EngineError::UnsupportedVaultFormat { .. }
+        | EngineError::RecoveryInProgress
+        | EngineError::VaultReplaced => "unsupported",
         EngineError::PasskeyExists => "passkeyExists",
+        EngineError::StalePreview => "invalid",
         _ => "error",
     }
 }
@@ -218,5 +222,8 @@ mod tests {
             }),
             "unsupported"
         );
+        assert_eq!(code(&EngineError::RecoveryInProgress), "unsupported");
+        assert_eq!(code(&EngineError::VaultReplaced), "unsupported");
+        assert_eq!(code(&EngineError::StalePreview), "invalid");
     }
 }

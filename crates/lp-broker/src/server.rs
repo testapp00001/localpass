@@ -159,10 +159,15 @@ impl From<EngineError> for BrokerError {
             // A vault waiting for its format upgrade (or from a newer build) takes no changes;
             // clients already treat "unsupported" as "LocalPass cannot do this" (a passkey request
             // falls back to the browser). A wire code of its own is part of broker v2 (9.3).
+            // The same for a vault that a recovery is replacing or has replaced (9.2.3a): the
+            // request is not served and nothing was changed.
             EngineError::Unsupported(_)
             | EngineError::MigrationRequired
-            | EngineError::UnsupportedVaultFormat { .. } => "unsupported",
+            | EngineError::UnsupportedVaultFormat { .. }
+            | EngineError::RecoveryInProgress
+            | EngineError::VaultReplaced => "unsupported",
             EngineError::PasskeyExists => "passkeyExists",
+            EngineError::StalePreview => "invalid",
             _ => "internal",
         };
         Self::new(code, e.to_string())
@@ -1049,6 +1054,8 @@ mod tests {
                 found: 3,
                 supported: 2,
             },
+            EngineError::RecoveryInProgress,
+            EngineError::VaultReplaced,
         ] {
             let message = e.to_string();
             let mapped = BrokerError::from(e);

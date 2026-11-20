@@ -4,7 +4,8 @@
 //! [`lp_core::snapshot::VaultSnapshot`] (also for a migration-required legacy vault: that is
 //! where a migration starts). [`Engine::restore_snapshot`] replays one into this format 2 vault
 //! as new data ops signed by this device, all in one store transaction. Version 2 backups use
-//! both (`import_export.rs`); vault recovery will too.
+//! both (`import_export.rs`); vault recovery (`recovery.rs`) captures with [`capture`] and builds
+//! its new generation with [`sign_replay`] and [`sealed_archive`], the same steps a restore takes.
 //!
 //! The source's devices and roster are provenance only: they are kept, sealed under the vault
 //! key, in this device's local `meta` ([`PROVENANCE_ARCHIVE`]), never as roster or device ops,
@@ -12,20 +13,23 @@
 
 use lp_core::cbor;
 use lp_core::clock::{LogicalTime, MAX_LAMPORT, OpTime};
+use lp_core::crypto::SigningKey;
 use lp_core::crypto::{self, Key32};
 use lp_core::hlc::now_ms;
 use lp_core::ids::{DeviceId, VaultId};
 use lp_core::model::DataOp;
-use lp_core::op::{OpClass, OpVersion, create_data_op_v2};
+use lp_core::op::{OpClass, OpVersion, SignedOp, create_data_op_v2};
 use lp_core::roster::RosterRecord;
 use lp_core::snapshot::{
-    Provenance, ReplayReport, ReplayTarget, SnapshotReview, SnapshotSource, VaultSnapshot,
-    plan_replay, wipe_ops,
+    Provenance, ReplayPlan, ReplayReport, ReplayTarget, SnapshotReview, SnapshotSource,
+    VaultSnapshot, plan_replay, wipe_ops,
 };
+use lp_sync::Replica;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{LEGACY_VAULT_FORMAT, LOGICAL_VAULT_FORMAT};
 use crate::keys::meta;
+use crate::session::Unlocked;
 use crate::{Engine, EngineError, Result};
 
 /// `meta` key of this device's archive of restored sources' provenance (sealed with the vault
@@ -68,43 +72,98 @@ fn open_archive(
     Ok(cbor::from_slice(&plain)?)
 }
 
+/// The provenance archive (`blob`, if any) with a record of `snapshot` added, sealed again for
+/// `vault` and `me` under `vk`. The newest [`MAX_PROVENANCE_RECORDS`] are kept.
+pub(crate) fn sealed_archive(
+    vk: &Key32,
+    vault: &VaultId,
+    me: &DeviceId,
+    blob: Option<&[u8]>,
+    snapshot: &VaultSnapshot,
+) -> Result<Vec<u8>> {
+    let mut archive = open_archive(vk, vault, me, blob)?;
+    archive.push(ProvenanceRecord {
+        restored_ms: now_ms(),
+        source: snapshot.source.clone(),
+        provenance: snapshot.provenance.clone(),
+        review: snapshot.review.clone(),
+    });
+    let excess = archive.len().saturating_sub(MAX_PROVENANCE_RECORDS);
+    archive.drain(..excess);
+    Ok(crypto::seal(
+        vk,
+        &provenance_aad(vault, me),
+        &cbor::to_vec(&archive)?,
+    )?)
+}
+
+/// Builds `plan`'s ops for the signer of `sk` as sequence numbers `first_seq..` with Lamport
+/// values `first_lamport..` into `built` (so the caller can apply and then wipe them), and signs
+/// them. `fail_at`: tests make signing the op at that index fail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_replay(
+    plan: &ReplayPlan,
+    vault_id: VaultId,
+    vk: &Key32,
+    sk: &SigningKey,
+    first_seq: u64,
+    first_lamport: u64,
+    fail_at: Option<usize>,
+    built: &mut Vec<DataOp<LogicalTime>>,
+) -> lp_core::Result<Vec<SignedOp>> {
+    *built = plan.build(sk.device_id(), first_seq, first_lamport)?;
+    built
+        .iter()
+        .enumerate()
+        .map(|(i, op)| {
+            if fail_at == Some(i) {
+                return Err(lp_core::CoreError::Invalid("injected failure".into()));
+            }
+            create_data_op_v2(vault_id, vk, sk, first_seq + i as u64, op)
+        })
+        .collect()
+}
+
+/// `s`'s whole state as a snapshot of the vault behind `replica` (whose log `s` was built
+/// from). Writes nothing.
+pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> {
+    let version = replica.op_version();
+    let format = match version {
+        OpVersion::V1 => LEGACY_VAULT_FORMAT,
+        OpVersion::V2 => LOGICAL_VAULT_FORMAT,
+    };
+    let roster: Vec<RosterRecord> = replica
+        .store()
+        .ops_by_class(OpClass::Roster)?
+        .into_iter()
+        .filter(|op| op.version() == version)
+        .map(|op| RosterRecord {
+            author: op.author(),
+            seq: op.seq(),
+            op: op
+                .decode_roster()
+                .unwrap_or(lp_core::model::RosterOp::Unknown),
+        })
+        .collect();
+    let provenance = Provenance::capture(&s.state.devices, &roster, &replica.view());
+    // `applied` is exactly what the state was built from.
+    let source = SnapshotSource::new(replica.vault_id(), format, &s.applied, now_ms())?;
+    Ok(VaultSnapshot::capture(
+        &s.state,
+        source,
+        provenance,
+        &s.flagged,
+        s.undecryptable as u64,
+    ))
+}
+
 impl Engine {
     /// The unlocked vault's whole state as a lossless snapshot. Works for a current vault and
     /// for a migration-required (legacy) one; an unsupported vault is never unlocked.
     pub fn snapshot(&self) -> Result<VaultSnapshot> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        let format = match ctx.op_version {
-            OpVersion::V1 => LEGACY_VAULT_FORMAT,
-            OpVersion::V2 => LOGICAL_VAULT_FORMAT,
-        };
-        drop(ctx);
-        self.with_session(|s, ctx| {
-            let roster: Vec<RosterRecord> = ctx
-                .replica
-                .store()
-                .ops_by_class(OpClass::Roster)?
-                .into_iter()
-                .filter(|op| op.version() == ctx.op_version)
-                .map(|op| RosterRecord {
-                    author: op.author(),
-                    seq: op.seq(),
-                    op: op
-                        .decode_roster()
-                        .unwrap_or(lp_core::model::RosterOp::Unknown),
-                })
-                .collect();
-            let provenance = Provenance::capture(&s.state.devices, &roster, &ctx.replica.view());
-            // `applied` is exactly what the state was built from.
-            let source = SnapshotSource::new(ctx.vault_id, format, &s.applied, now_ms())?;
-            Ok(VaultSnapshot::capture(
-                &s.state,
-                source,
-                provenance,
-                &s.flagged,
-                s.undecryptable as u64,
-            ))
-        })
+        self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica))
     }
 
     /// Replays `snapshot` into this vault: item and folder ids, every field's values in their
@@ -149,24 +208,12 @@ impl Engine {
                 .filter(|l| *l <= MAX_LAMPORT)
                 .ok_or(EngineError::ClockExhausted)?;
 
-            let mut archive = open_archive(
+            let blob = sealed_archive(
                 &s.vk,
                 &ctx.vault_id,
                 &ctx.me,
                 ctx.replica.store().meta_get(PROVENANCE_ARCHIVE)?.as_deref(),
-            )?;
-            archive.push(ProvenanceRecord {
-                restored_ms: now_ms(),
-                source: snapshot.source.clone(),
-                provenance: snapshot.provenance.clone(),
-                review: snapshot.review.clone(),
-            });
-            let excess = archive.len().saturating_sub(MAX_PROVENANCE_RECORDS);
-            archive.drain(..excess);
-            let blob = crypto::seal(
-                &s.vk,
-                &provenance_aad(&ctx.vault_id, &ctx.me),
-                &cbor::to_vec(&archive)?,
+                snapshot,
             )?;
 
             let mut built: Vec<DataOp<LogicalTime>> = Vec::new();
@@ -177,17 +224,16 @@ impl Engine {
                     (PROVENANCE_ARCHIVE, &blob),
                 ],
                 |first_seq| {
-                    built = plan.build(ctx.me, first_seq, first)?;
-                    built
-                        .iter()
-                        .enumerate()
-                        .map(|(i, op)| {
-                            if fail_at == Some(i) {
-                                return Err(lp_core::CoreError::Invalid("injected failure".into()));
-                            }
-                            create_data_op_v2(ctx.vault_id, vk, sk, first_seq + i as u64, op)
-                        })
-                        .collect()
+                    sign_replay(
+                        &plan,
+                        ctx.vault_id,
+                        vk,
+                        sk,
+                        first_seq,
+                        first,
+                        fail_at,
+                        &mut built,
+                    )
                 },
             );
             let written = match written {

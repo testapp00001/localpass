@@ -12,6 +12,7 @@ use crate::Result;
 use crate::crypto::{SigningKey, verify};
 use crate::hlc::Hlc;
 use crate::ids::{DeviceId, FolderId, ItemId, NoisePublicKey, OpRef, Sig64, VaultId};
+use crate::snapshot::{ArchivedDevice, SnapVersion};
 
 /// Largest allowed serialized data op (before encryption).
 pub const MAX_DATA_OP_LEN: usize = 48 * 1024;
@@ -98,8 +99,91 @@ pub enum DataOp<T = Hlc> {
         name: String,
         platform: String,
     },
+    /// Written once, as the last op of a recovery, by the device that replaced a vault with a
+    /// new one (format 2 only: never written into a version 1 op, ignored in a legacy vault).
+    /// Records what the new vault was built from, so a surviving device of the old vault can
+    /// later tell which of its changes are not in it. Data only: it changes no item, device or
+    /// roster record and authorizes nothing.
+    #[serde(rename = "recovered")]
+    VaultRecovered { hlc: T, recovery: RecoveryRecord },
     #[serde(other)]
     Unknown,
+}
+
+/// Most devices a [`RecoveryRecord`] lists (in its baseline and in its device list), so the op
+/// stays within [`MAX_DATA_OP_LEN`]. A source with more is not recovered.
+pub const MAX_RECOVERY_DEVICES: usize = 256;
+
+/// Bytes kept of a source device's name and platform in a [`RecoveryRecord`] (display only).
+pub const MAX_RECOVERY_NAME_BYTES: usize = 64;
+
+/// What a recovery replaced: the source vault, the exact state that was carried over and the
+/// source's devices. Every device id is an [`ArchivedDevice`] (opaque bytes, never a member).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRecord {
+    /// The source vault's id, as opaque bytes.
+    #[serde(with = "serde_bytes")]
+    pub source_vault: Vec<u8>,
+    /// The source vault's format (1 legacy, 2 logical).
+    pub source_format: u32,
+    /// The recovering device's own id in the source vault.
+    pub source_device: ArchivedDevice,
+    /// The source's version vector that the new vault was built from (the snapshot's).
+    pub baseline: Vec<SnapVersion>,
+    /// The snapshot's revision (32 bytes, see `lp_core::snapshot::SnapshotSource`).
+    #[serde(with = "serde_bytes")]
+    pub revision: Vec<u8>,
+    pub taken_ms: u64,
+    /// The source's devices from its provenance (names cut to [`MAX_RECOVERY_NAME_BYTES`]).
+    pub source_devices: Vec<RecoveredDevice>,
+    /// The recovering device's last sequence number of the replay in the new vault: its ops up
+    /// to here carry the source's content, later ones are new changes.
+    pub replay_through: u64,
+}
+
+/// A device of the source vault, as recorded by a recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredDevice {
+    pub device: ArchivedDevice,
+    pub name: String,
+    pub platform: String,
+}
+
+impl RecoveryRecord {
+    /// Bounds: at most [`MAX_RECOVERY_DEVICES`] in the baseline and in the device list, device
+    /// ids of the right length, a 32-byte revision and short names.
+    pub fn check(&self) -> Result<()> {
+        let bad = |what: &str| crate::CoreError::Invalid(format!("recovery record: {what}"));
+        if self.baseline.len() > MAX_RECOVERY_DEVICES
+            || self.source_devices.len() > MAX_RECOVERY_DEVICES
+        {
+            return Err(bad("too many devices"));
+        }
+        if self.revision.len() != 32 {
+            return Err(bad("bad revision"));
+        }
+        self.source_device.check()?;
+        for v in &self.baseline {
+            v.device.check()?;
+        }
+        for d in &self.source_devices {
+            d.device.check()?;
+            if d.name.len() > MAX_RECOVERY_NAME_BYTES || d.platform.len() > MAX_RECOVERY_NAME_BYTES
+            {
+                return Err(bad("a device name is too long"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+pub fn clip_name(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 impl<T: Copy> DataOp<T> {
@@ -109,7 +193,8 @@ impl<T: Copy> DataOp<T> {
             DataOp::ItemSet { hlc, .. }
             | DataOp::ItemPurge { hlc, .. }
             | DataOp::FolderSet { hlc, .. }
-            | DataOp::DeviceMetaSet { hlc, .. } => Some(*hlc),
+            | DataOp::DeviceMetaSet { hlc, .. }
+            | DataOp::VaultRecovered { hlc, .. } => Some(*hlc),
             DataOp::Unknown => None,
         }
     }
@@ -138,6 +223,10 @@ impl<T: Copy> DataOp<T> {
                 hlc: f(hlc),
                 name,
                 platform,
+            },
+            DataOp::VaultRecovered { hlc, recovery } => DataOp::VaultRecovered {
+                hlc: f(hlc),
+                recovery,
             },
             DataOp::Unknown => DataOp::Unknown,
         }
@@ -342,6 +431,135 @@ mod tests {
             cbor::from_slice::<RosterOp>(&bytes).unwrap(),
             RosterOp::Unknown
         );
+    }
+
+    fn record(devices: usize) -> RecoveryRecord {
+        let dev = |i: usize| ArchivedDevice::of(&DeviceId([i as u8; 32]));
+        RecoveryRecord {
+            source_vault: vec![7; 16],
+            source_format: 1,
+            source_device: dev(1),
+            baseline: (0..devices)
+                .map(|i| SnapVersion {
+                    device: dev(i),
+                    seq: i as u64 + 1,
+                })
+                .collect(),
+            revision: vec![9; 32],
+            taken_ms: 1_000,
+            source_devices: (0..devices)
+                .map(|i| RecoveredDevice {
+                    device: dev(i),
+                    name: clip_name(&"Long device name ".repeat(8), MAX_RECOVERY_NAME_BYTES),
+                    platform: "windows".into(),
+                })
+                .collect(),
+            replay_through: 42,
+        }
+    }
+
+    #[test]
+    fn a_recovery_record_round_trips_only_in_version_2_ops() {
+        use crate::clock::LogicalTime;
+        use crate::crypto::Key32;
+        use crate::op::{create_data_op, create_data_op_v2};
+        let (vault, vk, sk) = (
+            VaultId::random().unwrap(),
+            Key32::random().unwrap(),
+            SigningKey::generate().unwrap(),
+        );
+        let op = DataOp::VaultRecovered {
+            hlc: LogicalTime {
+                lamport: 5,
+                wall_ms: 6,
+            },
+            recovery: record(3),
+        };
+        let signed = create_data_op_v2(vault, &vk, &sk, 1, &op).unwrap();
+        let back = signed.decode_data(&vk).unwrap();
+        match back {
+            DataOp::VaultRecovered { recovery, .. } => assert_eq!(recovery, record(3)),
+            other => panic!("{other:?}"),
+        }
+        // Never in a legacy op.
+        let legacy = DataOp::VaultRecovered {
+            hlc: Hlc::default(),
+            recovery: record(3),
+        };
+        assert!(create_data_op(vault, &vk, &sk, 1, &legacy).is_err());
+        // An older build reads it as an unknown op (stored and relayed, ignored).
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "t")]
+        enum Older {
+            #[serde(rename = "item")]
+            ItemSet {},
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(
+            cbor::from_slice::<Older>(&cbor::to_vec(&op).unwrap()).unwrap(),
+            Older::Unknown
+        );
+    }
+
+    #[test]
+    fn a_recovery_record_has_a_device_bound_and_fits_one_op() {
+        use crate::clock::LogicalTime;
+        record(MAX_RECOVERY_DEVICES).check().unwrap();
+        assert!(record(MAX_RECOVERY_DEVICES + 1).check().is_err());
+        let op = DataOp::VaultRecovered {
+            hlc: LogicalTime {
+                lamport: u64::MAX,
+                wall_ms: u64::MAX,
+            },
+            recovery: RecoveryRecord {
+                replay_through: u64::MAX,
+                taken_ms: u64::MAX,
+                ..record(MAX_RECOVERY_DEVICES)
+            },
+        };
+        let len = cbor::to_vec(&op).unwrap().len();
+        assert!(len <= MAX_DATA_OP_LEN, "{len}");
+        let mut bad = record(2);
+        bad.revision.pop();
+        assert!(bad.check().is_err());
+        assert_eq!(clip_name("ééé", 3), "é");
+    }
+
+    #[test]
+    fn a_recovery_record_never_becomes_a_device_or_member() {
+        use crate::clock::LogicalTime;
+        use crate::materialize::VaultState;
+        let mut state = VaultState::default();
+        let me = DeviceId([1; 32]);
+        state.apply(
+            me,
+            3,
+            &DataOp::VaultRecovered {
+                hlc: LogicalTime {
+                    lamport: 9,
+                    wall_ms: 1,
+                },
+                recovery: record(4),
+            },
+        );
+        assert!(state.devices.is_empty());
+        assert!(state.items.is_empty());
+        assert_eq!(state.recoveries.len(), 1);
+        assert_eq!(state.max_lamport(), 9);
+        // A legacy op is never read as one.
+        let mut legacy = VaultState::default();
+        legacy.apply(
+            me,
+            3,
+            &DataOp::VaultRecovered {
+                hlc: Hlc::default(),
+                recovery: record(4),
+            },
+        );
+        assert!(legacy.recoveries.is_empty());
+        state.wipe();
+        assert!(state.recoveries.is_empty());
     }
 
     #[test]

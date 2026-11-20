@@ -239,9 +239,27 @@ struct Inner {
     pairing: tokio::sync::Mutex<()>,
     discovery: Option<Discovery>,
     shutdown: watch::Sender<bool>,
+    /// Sessions now running (dials, inbound connections, `sync_with`) and whether new ones are
+    /// still let in; see [`SyncService::shutdown_and_wait`].
+    sessions: watch::Sender<Sessions>,
     /// The runtime the service runs on. UI threads call into the service without being
     /// inside any runtime, so `tokio::spawn` there would panic.
     rt: tokio::runtime::Handle,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Sessions {
+    open: usize,
+    closed: bool,
+}
+
+/// One running session (a dial, an inbound connection or `sync_with`); counted while it lives.
+struct SessionGuard(Arc<Inner>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.sessions.send_modify(|s| s.open -= 1);
+    }
 }
 
 pub struct SyncService {
@@ -297,6 +315,7 @@ impl SyncService {
             pairing: tokio::sync::Mutex::new(()),
             discovery,
             shutdown,
+            sessions: watch::Sender::new(Sessions::default()),
             rt: tokio::runtime::Handle::current(),
         });
 
@@ -339,10 +358,13 @@ impl SyncService {
     /// Call after writing local ops: peers are synced shortly (debounced).
     pub fn notify_local_change(&self) {
         self.inner.counter.fetch_add(1, Ordering::SeqCst);
-        let inner = self.inner.clone();
+        // Weak: a pending nudge must not keep a stopped service (and its store) alive.
+        let inner = Arc::downgrade(&self.inner);
         self.inner.rt.spawn(async move {
             tokio::time::sleep(LOCAL_CHANGE_DEBOUNCE).await;
-            inner.wake.notify_one();
+            if let Some(inner) = inner.upgrade() {
+                inner.wake.notify_one();
+            }
         });
     }
 
@@ -392,6 +414,9 @@ impl SyncService {
                 "{addr} is not a local-network address"
             )));
         }
+        let Some(_session) = self.inner.enter_session() else {
+            return Err(SyncError::Protocol("sync is stopping".into()));
+        };
         let counter = self.inner.counter.load(Ordering::SeqCst);
         let res = self.inner.connect_and_sync(&[addr], allow_public).await;
         let (addr, res) = match res {
@@ -476,6 +501,41 @@ impl SyncService {
                 last_error: e.last_error.clone(),
             })
             .collect()
+    }
+
+    /// Like [`Self::shutdown`], and also lets no new session start and waits, at most `limit`,
+    /// until every session that was already running has ended (they are separate tasks that
+    /// `shutdown` does not abort, and they can still store ops). True when none is left.
+    /// The service's own loops are awaited too, so once this returns true no task of the
+    /// service holds its replica any more.
+    pub async fn shutdown_and_wait(&self, limit: Duration) -> bool {
+        self.inner.sessions.send_modify(|s| s.closed = true);
+        let loops: Vec<_> = self.tasks.lock().expect("tasks").drain(..).collect();
+        for t in &loops {
+            t.abort();
+        }
+        self.shutdown();
+        let mut rx = self.inner.sessions.subscribe();
+        let all_ended = async {
+            for t in loops {
+                let _ = t.await;
+            }
+            rx.wait_for(|s| s.open == 0).await.is_ok()
+        };
+        let done = matches!(timeout(limit, all_ended).await, Ok(true));
+        if !done {
+            let open = self.inner.sessions.borrow().open;
+            warn!(
+                open,
+                "sync sessions were still running after the shutdown deadline"
+            );
+        }
+        done
+    }
+
+    /// Sessions running now (dials, inbound connections, `sync_with`).
+    pub fn sessions_running(&self) -> usize {
+        self.inner.sessions.borrow().open
     }
 
     pub fn shutdown(&self) {
@@ -566,8 +626,13 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                         let _ = stream.try_write(PREAMBLE_BUSY);
                         continue;
                     };
+                    let Some(session) = inner.enter_session() else {
+                        let _ = stream.try_write(PREAMBLE_BUSY);
+                        break;
+                    };
                     let inner = inner.clone();
                     tokio::spawn(async move {
+                        let _session = session;
                         let _permit = permit;
                         let _slot = slot;
                         inner.handle_inbound(stream, remote).await;
@@ -622,6 +687,21 @@ impl Inner {
         } else {
             netutil::local_addrs(self.port)
         }
+    }
+
+    /// Counts a session for [`SyncService::shutdown_and_wait`]; `None` once that has closed
+    /// the gate (nothing new starts).
+    fn enter_session(self: &Arc<Self>) -> Option<SessionGuard> {
+        let mut admitted = false;
+        self.sessions.send_if_modified(|s| {
+            if s.closed {
+                return false;
+            }
+            s.open += 1;
+            admitted = true;
+            true
+        });
+        admitted.then(|| SessionGuard(self.clone()))
     }
 
     /// Set synchronously by `shutdown()`; nothing new starts afterwards.
@@ -855,6 +935,7 @@ impl Inner {
         if self.is_shutdown() {
             return None;
         }
+        let _session = self.enter_session()?;
         let (addrs, allow_public, source) = {
             let st = self.state.lock().expect("state");
             let e = st.peers.get(&key)?;
@@ -1411,6 +1492,67 @@ mod tests {
         );
         nothing_recorded(&svc);
         svc.shutdown();
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        timeout(Duration::from_secs(5), async {
+            while !what() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in time");
+    }
+
+    /// `shutdown_and_wait` waits for sessions that were already running (an inbound connection
+    /// and a dial, both separate tasks that `shutdown` does not abort), reports one that is
+    /// still running at the deadline, and lets no new one start.
+    #[tokio::test]
+    async fn shutting_down_waits_for_running_sessions() {
+        let (svc, ..) = service_of_a().await;
+        let svc = Arc::new(svc);
+        // Inbound: a connection that has sent nothing yet.
+        let quiet = TcpStream::connect(("127.0.0.1", svc.port())).await.unwrap();
+        until(|| svc.sessions_running() == 1).await;
+        // Outbound: a listener that takes the preamble and answers only when told to.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut pre = [0u8; 4];
+            s.read_exact(&mut pre).await.unwrap();
+            let _ = wait.await;
+            // Closing the connection ends the dial with an error.
+        });
+        let dial = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.sync_with(addr, false).await })
+        };
+        until(|| svc.sessions_running() == 2).await;
+
+        // Both still running at the deadline: reported, not waited for longer.
+        assert!(!svc.shutdown_and_wait(Duration::from_millis(200)).await);
+        assert_eq!(svc.sessions_running(), 2);
+        // Nothing new starts once the gate is closed.
+        let late = svc.sync_with(addr, false).await.unwrap_err();
+        assert!(
+            matches!(&late, SyncError::Protocol(m) if m.contains("stopping")),
+            "{late:?}"
+        );
+
+        // The sessions end while it waits: it returns once both have.
+        let waiter = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.shutdown_and_wait(Duration::from_secs(10)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "it waits while sessions run");
+        drop(quiet);
+        let _ = go.send(());
+        assert!(waiter.await.unwrap());
+        assert_eq!(svc.sessions_running(), 0);
+        assert!(dial.await.unwrap().is_err());
     }
 
     struct CountingHandler(Mutex<u32>);

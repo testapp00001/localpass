@@ -345,7 +345,9 @@ async fn a_vault_from_a_newer_build_is_not_unlocked_changed_or_synced() {
     {
         let e = open(dir.path(), LEGACY_VAULT_FORMAT);
         e.create_vault(PW, "Phone").unwrap();
-        e.store()
+        e.store_handle()
+            .lock()
+            .unwrap()
             .meta_set(META_VAULT_FORMAT, &encode(LEGACY_VAULT_FORMAT + 2))
             .unwrap();
     }
@@ -378,7 +380,11 @@ async fn a_vault_from_a_newer_build_is_not_unlocked_changed_or_synced() {
     drop(e);
     {
         let e = open(dir.path(), CURRENT_VAULT_FORMAT);
-        e.store().meta_set(META_VAULT_FORMAT, b"??").unwrap();
+        e.store_handle()
+            .lock()
+            .unwrap()
+            .meta_set(META_VAULT_FORMAT, b"??")
+            .unwrap();
     }
     let e = open(dir.path(), CURRENT_VAULT_FORMAT);
     assert_eq!(
@@ -399,7 +405,14 @@ async fn no_vault_is_created_or_joined_in_a_format_this_build_cannot_write() {
         Err(EngineError::Unsupported(_))
     ));
     assert_eq!(e.status(), VaultStatus::NoVault);
-    assert!(e.store().meta_get(meta::VAULT_ID).unwrap().is_none());
+    assert!(
+        e.store_handle()
+            .lock()
+            .unwrap()
+            .meta_get(meta::VAULT_ID)
+            .unwrap()
+            .is_none()
+    );
     // Refused before any discovery or pairing traffic.
     assert!(matches!(
         e.join("12345678", &["127.0.0.1:1".into()], PW, "Phone")
@@ -421,14 +434,15 @@ async fn running_sync_stops_when_the_vault_is_not_current() {
     {
         let mut slot = e.inner.vault.write().unwrap();
         let old = slot.take().unwrap();
-        *slot = Some(Arc::new(VaultCtx {
-            vault_id: old.vault_id,
-            me: old.me,
-            replica: old.replica.clone(),
-            net: Mutex::new(old.net.lock().unwrap().clone()),
-            format: format::classify(LEGACY_VAULT_FORMAT, CURRENT_VAULT_FORMAT),
-            op_version: old.op_version,
-        }));
+        *slot = Some(Arc::new(VaultCtx::new(
+            old.vault_id,
+            old.me,
+            old.replica.clone(),
+            old.net.lock().unwrap().clone(),
+            format::classify(LEGACY_VAULT_FORMAT, CURRENT_VAULT_FORMAT),
+            old.op_version,
+            old.generation,
+        )));
     }
     migration_required(e.sync_now().await);
     assert!(!e.sync_running());
@@ -461,7 +475,11 @@ fn the_default_build_creates_format_2_vaults_and_contains_legacy_ones() {
     .unwrap();
     assert!(e.ensure_writable().is_ok());
     assert_eq!(
-        e.store().meta_get(META_VAULT_FORMAT).unwrap(),
+        e.store_handle()
+            .lock()
+            .unwrap()
+            .meta_get(META_VAULT_FORMAT)
+            .unwrap(),
         Some(encode(LOGICAL_VAULT_FORMAT).to_vec())
     );
     {
@@ -491,7 +509,14 @@ fn the_default_build_creates_format_2_vaults_and_contains_legacy_ones() {
         let l = open(legacy_dir.path(), LEGACY_VAULT_FORMAT);
         l.create_vault(PW, "Old").unwrap();
         assert_eq!(l.op_version(), Some(OpVersion::V1));
-        assert!(l.store().meta_get(META_VAULT_FORMAT).unwrap().is_none());
+        assert!(
+            l.store_handle()
+                .lock()
+                .unwrap()
+                .meta_get(META_VAULT_FORMAT)
+                .unwrap()
+                .is_none()
+        );
         assert!(l.device_removal_supported());
     }
     let l = open(legacy_dir.path(), CURRENT_VAULT_FORMAT);
@@ -518,7 +543,9 @@ fn a_marker_that_does_not_match_the_log_does_not_open() {
     {
         let e = open(dir.path(), LEGACY_VAULT_FORMAT);
         e.create_vault(PW, "Phone").unwrap();
-        e.store()
+        e.store_handle()
+            .lock()
+            .unwrap()
             .meta_set(META_VAULT_FORMAT, &encode(LOGICAL_VAULT_FORMAT))
             .unwrap();
     }
@@ -541,7 +568,9 @@ fn created_lamport(e: &Engine, id: &str) -> u64 {
 }
 
 fn stored_lamport(e: &Engine) -> Option<u64> {
-    e.store()
+    e.store_handle()
+        .lock()
+        .unwrap()
         .meta_get(meta::CLOCK_LAMPORT)
         .unwrap()
         .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
@@ -577,7 +606,9 @@ fn v2_logical_clock_persists_across_restarts() {
     e.lock();
 
     // A crash after storing the clock but before appending the op: the value is skipped.
-    e.store()
+    e.store_handle()
+        .lock()
+        .unwrap()
         .meta_set(meta::CLOCK_LAMPORT, &500u64.to_be_bytes())
         .unwrap();
     e.unlock(PW).unwrap();
@@ -586,12 +617,20 @@ fn v2_logical_clock_persists_across_restarts() {
     e.lock();
 
     // A lost or damaged stored value never moves the clock below the log.
-    e.store().meta_delete(meta::CLOCK_LAMPORT).unwrap();
+    e.store_handle()
+        .lock()
+        .unwrap()
+        .meta_delete(meta::CLOCK_LAMPORT)
+        .unwrap();
     e.unlock(PW).unwrap();
     let f = e.save_item(&titled("F")).unwrap();
     assert_eq!(created_lamport(&e, &f), 502);
     e.lock();
-    e.store().meta_set(meta::CLOCK_LAMPORT, b"bad").unwrap();
+    e.store_handle()
+        .lock()
+        .unwrap()
+        .meta_set(meta::CLOCK_LAMPORT, b"bad")
+        .unwrap();
     e.unlock(PW).unwrap();
     let g = e.save_item(&titled("G")).unwrap();
     assert_eq!(created_lamport(&e, &g), 503);
@@ -606,7 +645,9 @@ fn v2_exhausted_clock_refuses_writes() {
     e.create_vault(PW, "Phone").unwrap();
     let id = e.save_item(&titled("Before")).unwrap();
     e.lock();
-    e.store()
+    e.store_handle()
+        .lock()
+        .unwrap()
         .meta_set(meta::CLOCK_LAMPORT, &MAX_LAMPORT.to_be_bytes())
         .unwrap();
     e.unlock(PW).unwrap();
@@ -651,7 +692,15 @@ async fn devices_of_different_formats_do_not_pair() {
             .unwrap_err();
         assert!(err.to_string().contains("different format"), "{err}");
         assert_eq!(laptop.status(), VaultStatus::NoVault);
-        assert!(laptop.store().meta_get(meta::VAULT_ID).unwrap().is_none());
+        assert!(
+            laptop
+                .store_handle()
+                .lock()
+                .unwrap()
+                .meta_get(meta::VAULT_ID)
+                .unwrap()
+                .is_none()
+        );
         phone.stop_sync();
     }
 }

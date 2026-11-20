@@ -76,7 +76,8 @@ const VV_DOMAIN: &[u8] = b"lp/snapshot/vv/v1\0";
 pub struct ArchivedDevice(#[serde(with = "serde_bytes")] Vec<u8>);
 
 impl ArchivedDevice {
-    fn of(id: &DeviceId) -> Self {
+    /// Archives a device id (one way: nothing turns it back into a [`DeviceId`]).
+    pub fn of(id: &DeviceId) -> Self {
         Self(id.as_bytes().to_vec())
     }
 
@@ -89,7 +90,7 @@ impl ArchivedDevice {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.0.len() == DeviceId::LEN {
             Ok(())
         } else {
