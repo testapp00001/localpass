@@ -378,6 +378,8 @@ impl Engine {
         password: &str,
         title: Option<&str>,
     ) -> Result<SaveLoginOutcome> {
+        // Refused before planning, so even an unchanged login answers the same way.
+        self.ensure_writable()?;
         match self.plan_save_login(origin, username, password)? {
             SavePlan::Unchanged { id } => Ok(SaveLoginOutcome {
                 id,
@@ -400,6 +402,7 @@ impl Engine {
         password: &str,
         title: Option<&str>,
     ) -> Result<SaveLoginOutcome> {
+        self.ensure_writable()?;
         if password.is_empty() {
             return Err(EngineError::Invalid("there is no password to save".into()));
         }
@@ -426,6 +429,7 @@ impl Engine {
     /// Changes the password of a live login, keeping everything else (the old one goes to the
     /// history). This is the step after the user agreed to a [`SavePlan::Update`].
     pub fn update_login_password(&self, id: &str, password: &str) -> Result<SaveLoginOutcome> {
+        self.ensure_writable()?;
         if password.is_empty() {
             return Err(EngineError::Invalid("there is no password to save".into()));
         }
@@ -511,6 +515,8 @@ impl Engine {
     /// Checks that `passkey_create` would accept the request, without changing anything. Callers
     /// use it to fail before they ask the user to confirm.
     pub fn passkey_can_create(&self, req: &PasskeyCreateRequest) -> Result<()> {
+        // A vault that takes no changes takes no passkey: callers fail before asking the user.
+        self.ensure_writable()?;
         let origin = Origin::parse(&req.origin)?;
         origin::validate_rp_id(&req.rp_id, &origin)?;
         if !req.algorithms.is_empty() && !req.algorithms.contains(&passkey::ALG_ES256) {
@@ -646,7 +652,7 @@ impl Engine {
                     fields.push(text(fkeys::USERNAME, &req.user_name));
                 }
             }
-            let hlc = s.clock.tick(now_ms());
+            let hlc = s.tick()?;
             Self::write_data(
                 s,
                 ctx,

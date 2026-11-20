@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Fingerprint, KeyRound, Lock } from "lucide-react";
 import { api, errorText, type AppInfo, type UnlockWaiting } from "../lib/api";
-import { Button, Card, ErrorText, PasswordInput } from "../components/ui";
+import { Button, Card, ErrorText, FormatNotice, PasswordInput } from "../components/ui";
 
 export function Unlock({ info, onUnlocked }: { info: AppInfo; onUnlocked: () => void }) {
   const [password, setPassword] = useState("");
@@ -78,6 +78,7 @@ export function Unlock({ info, onUnlocked }: { info: AppInfo; onUnlocked: () => 
           </div>
           <h1 className="text-xl font-semibold">Unlock LocalPass</h1>
           {info.deviceName && <p className="text-sm text-slate-500 dark:text-slate-400">{info.deviceName}</p>}
+          <FormatNotice migrationRequired={info.migrationRequired} unsupportedFormat={info.unsupportedFormat} />
         </div>
         {waiting.name && (
           <p role="status" className="mb-4 rounded-lg bg-indigo-50 px-3 py-2 text-center text-sm text-indigo-900 dark:bg-indigo-950 dark:text-indigo-100">

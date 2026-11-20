@@ -127,7 +127,7 @@ pub(crate) fn find(state: &VaultState, include_subdomains: bool) -> Vec<Duplicat
         .filter(|m| m.len() >= 2)
         .map(|m| {
             let mut copies: Vec<&Candidate> = m.iter().map(|&i| &candidates[i]).collect();
-            copies.sort_by_key(|c| (std::cmp::Reverse(c.item.updated.hlc), c.item.id));
+            copies.sort_by_key(|c| (std::cmp::Reverse(c.item.updated), c.item.id));
             let mut count: BTreeMap<&str, usize> = BTreeMap::new();
             for c in &copies {
                 for site in &c.sites {

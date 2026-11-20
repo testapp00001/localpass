@@ -59,27 +59,23 @@ fn create_request(origin: &str, rp_id: &str, user: &str, handle: &[u8]) -> Passk
     }
 }
 
-/// A passkey's private key as the encrypted backup carries it (the interface cannot copy it and the
-/// plain export leaves passkeys out).
+/// A passkey's private key as the encrypted backup carries it: its snapshot (the interface cannot
+/// copy it and the plain export leaves passkeys out).
 fn private_key_in_backup(e: &Engine, credential_id: &[u8]) -> String {
-    let blob = e.export_backup("a backup password").unwrap();
-    let plain = lp_engine::backup::open(&blob, "a backup password").unwrap();
-    let exported: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    let snapshot = e.snapshot().unwrap();
     let wanted = b64u::encode(credential_id);
-    let field = |item: &serde_json::Value, name: &str| {
-        item["fields"]
-            .as_array()
-            .unwrap()
+    let current = |item: &lp_core::snapshot::SnapItem, key: &str| {
+        item.fields
             .iter()
-            .find(|f| f["name"] == name)
-            .and_then(|f| f["value"].as_str().map(str::to_string))
+            .find(|f| f.key == key)
+            .and_then(|f| f.entries.last())
+            .and_then(|e| e.value.as_text().map(str::to_string))
     };
-    exported["items"]
-        .as_array()
-        .unwrap()
+    snapshot
+        .items
         .iter()
-        .find(|i| field(i, "passkey.credential_id").as_deref() == Some(wanted.as_str()))
-        .and_then(|i| field(i, "passkey.private_key"))
+        .find(|i| current(i, "passkey.credential_id").as_deref() == Some(wanted.as_str()))
+        .and_then(|i| current(i, "passkey.private_key"))
         .expect("the passkey is in the backup")
 }
 

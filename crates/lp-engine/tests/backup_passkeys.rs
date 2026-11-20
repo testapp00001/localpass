@@ -128,11 +128,12 @@ fn an_encrypted_backup_restores_passkeys_that_still_sign() {
     signs_in_as(&b, "example.com", &public);
 }
 
-/// The sealed backup's own JSON, to look inside it.
+/// The JSON a version 1 backup (0.3.0 and earlier) carried: the Bitwarden-compatible export of the
+/// live items, passkeys as custom fields. Backups are snapshots since Phase 9.2, but such files
+/// and plain JSON with these fields still import.
 fn backup_json(e: &Engine) -> serde_json::Value {
-    let blob = e.export_backup("backup password").unwrap();
-    let plain = lp_engine::backup::open(&blob, "backup password").unwrap();
-    serde_json::from_slice(&plain).unwrap()
+    let items = e.export_items(true).unwrap();
+    serde_json::from_str(&lp_import::bitwarden::to_json(&items)).unwrap()
 }
 
 #[test]
@@ -177,8 +178,10 @@ fn private_key_of(json: &serde_json::Value, rp_id: &str) -> String {
         .expect("the passkey is in the backup")
 }
 
+/// Since Phase 9.2 a backup keeps the trash (a version 1 backup left trashed items out): the trashed
+/// passkey comes back in the trash, not as a usable credential.
 #[test]
-fn a_trashed_passkey_stays_out_of_the_backup() {
+fn a_trashed_passkey_comes_back_in_the_trash() {
     let (_dir, a, created) = vault_with_passkeys();
     let public = PasskeyPublic::from_cose(&created.public_key).unwrap();
     let second = create(&a, "other.example", "bob", b"handle-2");
@@ -187,6 +190,7 @@ fn a_trashed_passkey_stays_out_of_the_backup() {
         .unwrap();
     assert_eq!(trash[0].credential_id, second.credential_id);
     a.trash_item(&trash[0].item_id).unwrap();
+    let trash_id = trash[0].item_id.clone();
 
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
@@ -194,12 +198,20 @@ fn a_trashed_passkey_stays_out_of_the_backup() {
     let report = b
         .import_file(&blob, Some("backup password"), None, true)
         .unwrap();
-    assert_eq!(report.imported, 2, "{report:?}");
+    assert_eq!(report.imported, 3, "{report:?}");
     assert_eq!(
         b.passkey_list_all().unwrap().len(),
         1,
-        "the trashed passkey is not exported"
+        "the trashed passkey is not offered"
     );
+    let trash = b
+        .list_items(&ItemQuery {
+            trash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, trash_id);
     signs_in_as(&b, "example.com", &public);
 }
 

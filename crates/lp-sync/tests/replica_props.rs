@@ -12,7 +12,7 @@ use lp_core::crypto::{Key32, NoiseKeypair, SigningKey};
 use lp_core::hlc::Hlc;
 use lp_core::ids::{DeviceId, ItemId, VaultId};
 use lp_core::model::{DataOp, DeviceKeys, RosterOp};
-use lp_core::op::{OpClass, SignedOp, create_data_op, create_roster_op};
+use lp_core::op::{OpClass, OpVersion, SignedOp, create_data_op, create_roster_op};
 use lp_store::{Store, VersionVector};
 use lp_sync::protocol::MAX_PROOF_OPS;
 use lp_sync::{Replica, SyncError};
@@ -150,7 +150,14 @@ impl World {
         store
             .append_batch(std::slice::from_ref(&self.all[GENESIS]), 0)
             .unwrap();
-        Replica::open(Arc::new(Mutex::new(store)), self.vault, self.p.id(), me).unwrap()
+        Replica::open(
+            Arc::new(Mutex::new(store)),
+            self.vault,
+            self.p.id(),
+            me,
+            OpVersion::V1,
+        )
+        .unwrap()
     }
 
     /// A replica holding `all[..upto]` (genesis included).
@@ -663,8 +670,14 @@ fn membership_proofs_are_enough_for_a_new_peer() {
         // `me` only matters for `membership_proof`: build the replica as that device.
         let mut store = Store::open_in_memory().unwrap();
         store.append_batch(&w.all[..N], 0).unwrap();
-        let mine =
-            Replica::open(Arc::new(Mutex::new(store)), w.vault, w.p.id(), device.id()).unwrap();
+        let mine = Replica::open(
+            Arc::new(Mutex::new(store)),
+            w.vault,
+            w.p.id(),
+            device.id(),
+            OpVersion::V1,
+        )
+        .unwrap();
         let proof = mine.membership_proof().unwrap();
         assert!(!proof.is_empty() && proof.len() <= MAX_PROOF_OPS);
 

@@ -66,31 +66,35 @@ pub mod kinds {
     pub const PASSKEY: &str = "passkey";
 }
 
+/// A data op. `T` is the op's time: [`Hlc`] in format 1 (legacy, the default), and
+/// [`crate::clock::LogicalTime`] in format 2. The CBOR key stays `hlc` in both formats; the
+/// op's header version says which type the body holds, so one is never read as the other.
+/// The engine builds ops with [`crate::clock::OpTime`], which serializes as either.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
-pub enum DataOp {
+pub enum DataOp<T = Hlc> {
     /// Upserts some fields of an item (field-level last-writer-wins).
     #[serde(rename = "item")]
     ItemSet {
         item: ItemId,
-        hlc: Hlc,
+        hlc: T,
         fields: Vec<FieldSet>,
     },
     /// Permanently deletes an item; later edits to it are ignored.
     #[serde(rename = "purge")]
-    ItemPurge { item: ItemId, hlc: Hlc },
+    ItemPurge { item: ItemId, hlc: T },
     /// Creates, renames (`Some`) or deletes (`None`) a folder.
     #[serde(rename = "folder")]
     FolderSet {
         folder: FolderId,
-        hlc: Hlc,
+        hlc: T,
         name: Option<String>,
     },
     /// Display metadata about a device (encrypted, unlike the roster).
     #[serde(rename = "devmeta")]
     DeviceMetaSet {
         device: DeviceId,
-        hlc: Hlc,
+        hlc: T,
         name: String,
         platform: String,
     },
@@ -98,14 +102,44 @@ pub enum DataOp {
     Unknown,
 }
 
-impl DataOp {
-    pub fn hlc(&self) -> Option<Hlc> {
+impl<T: Copy> DataOp<T> {
+    /// The op's time; `None` for an unknown variant.
+    pub fn time(&self) -> Option<T> {
         match self {
             DataOp::ItemSet { hlc, .. }
             | DataOp::ItemPurge { hlc, .. }
             | DataOp::FolderSet { hlc, .. }
             | DataOp::DeviceMetaSet { hlc, .. } => Some(*hlc),
             DataOp::Unknown => None,
+        }
+    }
+
+    /// The same op with its time converted (for example into [`crate::clock::OpTime`]).
+    pub fn map_time<U>(self, f: impl FnOnce(T) -> U) -> DataOp<U> {
+        match self {
+            DataOp::ItemSet { item, hlc, fields } => DataOp::ItemSet {
+                item,
+                hlc: f(hlc),
+                fields,
+            },
+            DataOp::ItemPurge { item, hlc } => DataOp::ItemPurge { item, hlc: f(hlc) },
+            DataOp::FolderSet { folder, hlc, name } => DataOp::FolderSet {
+                folder,
+                hlc: f(hlc),
+                name,
+            },
+            DataOp::DeviceMetaSet {
+                device,
+                hlc,
+                name,
+                platform,
+            } => DataOp::DeviceMetaSet {
+                device,
+                hlc: f(hlc),
+                name,
+                platform,
+            },
+            DataOp::Unknown => DataOp::Unknown,
         }
     }
 }
@@ -238,7 +272,9 @@ pub enum RosterOp {
     /// Authored by an existing member when it invites a new device.
     #[serde(rename = "add")]
     DeviceAdded { keys: DeviceKeys, added_ms: u64 },
-    /// Revokes a device. Roster ops it authored after `cutoff_seq` are void.
+    /// Revokes a device. Roster ops it authored after `cutoff_seq` are void. Format 1 only: in
+    /// a format 2 vault it changes no membership (stored and relayed, inert); removal happens by
+    /// replacing the vault.
     #[serde(rename = "revoke")]
     DeviceRevoked {
         device: DeviceId,

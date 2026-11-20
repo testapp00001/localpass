@@ -1,19 +1,34 @@
 //! Encrypted backup file (`.lpbackup`).
 //!
-//! `"LPBACKUP" | version (1) | header length (u16 BE) | CBOR header {kdf, salt} |
+//! `"LPBACKUP" | version (u8) | header length (u16 BE) | CBOR header {kdf, salt} |
 //! XChaCha20-Poly1305(Argon2id(password, salt), aad = everything before)`
-//! The plaintext is a Bitwarden-compatible JSON export, so a backup restores
-//! through the normal import path.
+//!
+//! - Version 2 (written since Phase 9.2): the plaintext is an encoded
+//!   [`lp_core::snapshot::VaultSnapshot`], restored losslessly (ids, every field's history,
+//!   conflict alternatives, trash and tombstones, passkeys byte for byte).
+//! - Version 1 (read only): the plaintext is a Bitwarden-compatible JSON export of the live
+//!   items. It never held histories, conflicting values, item ids or the trash, so those cannot
+//!   be reconstructed from such a file.
+//!
+//! The version byte is part of the AAD, so a file cannot be relabelled. The header (and so the
+//! key-derivation cost, [`KdfParams::validate`]) and, for version 2, the size are checked
+//! before any key is derived.
 
 use lp_core::cbor;
 use lp_core::crypto::{self, KdfParams, derive_kek, random_bytes};
+use lp_core::snapshot::MAX_SNAPSHOT_BYTES;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{EngineError, Result};
 
 const MAGIC: &[u8; 8] = b"LPBACKUP";
-const VERSION: u8 = 1;
+/// Bitwarden-compatible JSON (read only).
+pub const VERSION_JSON: u8 = 1;
+/// A vault snapshot.
+pub const VERSION_SNAPSHOT: u8 = 2;
+#[cfg(test)]
+const VERSION: u8 = VERSION_JSON;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -26,32 +41,59 @@ pub fn is_backup(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// A version 1 (JSON) backup. Only tests and compatibility fixtures write this format now;
+/// [`seal_snapshot`] is what LocalPass writes.
 pub fn seal(json: &str, password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
+    seal_version(VERSION_JSON, json.as_bytes(), password, kdf)
+}
+
+/// A version 2 backup of an encoded snapshot.
+pub fn seal_snapshot(snapshot: &[u8], password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
+    if snapshot.len() > MAX_SNAPSHOT_BYTES {
+        return Err(EngineError::Invalid(
+            "the vault is too large for a backup".into(),
+        ));
+    }
+    seal_version(VERSION_SNAPSHOT, snapshot, password, kdf)
+}
+
+fn seal_version(version: u8, plain: &[u8], password: &str, kdf: KdfParams) -> Result<Vec<u8>> {
     let salt: [u8; 16] = random_bytes()?;
     let header = cbor::to_vec(&Header {
         kdf,
         salt: salt.to_vec(),
     })?;
-    let mut out = Vec::with_capacity(json.len() + 128);
+    let mut out = Vec::with_capacity(plain.len() + 128);
     out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    out.push(version);
     out.extend_from_slice(&(header.len() as u16).to_be_bytes());
     out.extend_from_slice(&header);
     let key = derive_kek(password, &salt, kdf)?;
-    let sealed = crypto::seal(&key, &out, json.as_bytes())?;
+    let sealed = crypto::seal(&key, &out, plain)?;
     out.extend_from_slice(&sealed);
     Ok(out)
 }
 
+/// The plaintext of a backup of any supported version.
 pub fn open(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
+    open_versioned(bytes, password).map(|(_, plain)| plain)
+}
+
+/// The backup's version ([`VERSION_JSON`] or [`VERSION_SNAPSHOT`]) and its plaintext.
+pub fn open_versioned(bytes: &[u8], password: &str) -> Result<(u8, Zeroizing<Vec<u8>>)> {
     let bad = || EngineError::Invalid("not a valid LocalPass backup".into());
     if !is_backup(bytes) || bytes.len() < MAGIC.len() + 3 {
         return Err(bad());
     }
-    if bytes[MAGIC.len()] != VERSION {
-        return Err(EngineError::Invalid(
-            "backup was made by a newer LocalPass".into(),
-        ));
+    let version = bytes[MAGIC.len()];
+    match version {
+        VERSION_JSON | VERSION_SNAPSHOT => {}
+        0 => return Err(bad()),
+        _ => {
+            return Err(EngineError::Invalid(
+                "backup was made by a newer LocalPass".into(),
+            ));
+        }
     }
     let len_at = MAGIC.len() + 1;
     let header_len = u16::from_be_bytes([bytes[len_at], bytes[len_at + 1]]) as usize;
@@ -59,10 +101,18 @@ pub fn open(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
     if bytes.len() < body_at {
         return Err(bad());
     }
+    if version == VERSION_SNAPSHOT
+        && bytes.len() - body_at > crypto::NONCE_LEN + crypto::TAG_LEN + MAX_SNAPSHOT_BYTES
+    {
+        return Err(EngineError::Invalid(
+            "this backup is larger than LocalPass accepts".into(),
+        ));
+    }
     let header: Header = cbor::from_slice(&bytes[len_at + 2..body_at])?;
     let key = derive_kek(password, &header.salt, header.kdf)?;
-    crypto::open(&key, &bytes[..body_at], &bytes[body_at..])
-        .map_err(|_| EngineError::Invalid("wrong backup password or damaged file".into()))
+    let plain = crypto::open(&key, &bytes[..body_at], &bytes[body_at..])
+        .map_err(|_| EngineError::Invalid("wrong backup password or damaged file".into()))?;
+    Ok((version, plain))
 }
 
 #[cfg(test)]
@@ -150,6 +200,80 @@ mod tests {
             t: 1,
             p: 0,
         });
+    }
+
+    #[test]
+    fn version_2_round_trip_wrong_password_and_tampering() {
+        let kdf = KdfParams::insecure_for_tests();
+        let blob = seal_snapshot(b"snapshot bytes", "backup pw", kdf).unwrap();
+        assert!(is_backup(&blob));
+        assert_eq!(blob[MAGIC.len()], VERSION_SNAPSHOT);
+        let (version, plain) = open_versioned(&blob, "backup pw").unwrap();
+        assert_eq!(
+            (version, &plain[..]),
+            (VERSION_SNAPSHOT, &b"snapshot bytes"[..])
+        );
+        assert!(open(&blob, "nope").is_err());
+        for at in [0, 8, 10, blob.len() / 2, blob.len() - 1] {
+            let mut tampered = blob.clone();
+            tampered[at] ^= 1;
+            assert!(open(&tampered, "backup pw").is_err(), "byte {at}");
+        }
+        // Relabelling a version 2 file as version 1 (or the reverse) breaks the AAD.
+        let mut relabelled = blob.clone();
+        relabelled[MAGIC.len()] = VERSION_JSON;
+        assert!(open(&relabelled, "backup pw").is_err());
+        let v1 = seal("{}", "backup pw", kdf).unwrap();
+        assert_eq!(open_versioned(&v1, "backup pw").unwrap().0, VERSION_JSON);
+        let mut relabelled = v1.clone();
+        relabelled[MAGIC.len()] = VERSION_SNAPSHOT;
+        assert!(open(&relabelled, "backup pw").is_err());
+    }
+
+    #[test]
+    fn unknown_versions_are_named() {
+        let blob = seal_snapshot(b"x", "backup pw", KdfParams::insecure_for_tests()).unwrap();
+        for v in [3u8, 9, 255] {
+            let mut newer = blob.clone();
+            newer[MAGIC.len()] = v;
+            let err = open(&newer, "backup pw").unwrap_err().to_string();
+            assert!(err.contains("newer LocalPass"), "{v}: {err}");
+        }
+        let mut zero = blob.clone();
+        zero[MAGIC.len()] = 0;
+        let err = open(&zero, "backup pw").unwrap_err().to_string();
+        assert!(err.contains("not a valid"), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_version_2_backup_is_refused_before_key_derivation() {
+        // Costs that would take far longer than the deadline if a key were derived.
+        let header = cbor::to_vec(&Header {
+            kdf: KdfParams {
+                m_kib: KdfParams::MAX_M_KIB,
+                t: KdfParams::MAX_T,
+                p: 1,
+            },
+            salt: vec![7; 16],
+        })
+        .unwrap();
+        let mut file = MAGIC.to_vec();
+        file.push(VERSION_SNAPSHOT);
+        file.extend_from_slice(&(header.len() as u16).to_be_bytes());
+        file.extend_from_slice(&header);
+        file.resize(file.len() + MAX_SNAPSHOT_BYTES + 41, 0);
+        let started = std::time::Instant::now();
+        let err = open(&file, "pw").unwrap_err().to_string();
+        assert!(err.contains("larger"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            seal_snapshot(
+                &vec![0; MAX_SNAPSHOT_BYTES + 1],
+                "pw",
+                KdfParams::insecure_for_tests()
+            )
+            .is_err()
+        );
     }
 
     #[test]

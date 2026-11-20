@@ -194,7 +194,25 @@ impl Store {
     /// author (relative to the store plus earlier ops in the batch); otherwise
     /// nothing is written and [`StoreError::Gap`] is returned.
     pub fn append_batch(&mut self, ops: &[SignedOp], now_ms: u64) -> Result<Vec<AppendOutcome>> {
+        self.append_batch_with_meta(ops, now_ms, &[])
+    }
+
+    /// [`Store::append_batch`] plus metadata keys, all in one transaction: either every op and
+    /// every key is written or none is.
+    pub fn append_batch_with_meta(
+        &mut self,
+        ops: &[SignedOp],
+        now_ms: u64,
+        meta: &[(&str, &[u8])],
+    ) -> Result<Vec<AppendOutcome>> {
         let tx = self.conn.transaction()?;
+        for (k, v) in meta {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )?;
+        }
         let mut outcomes = Vec::with_capacity(ops.len());
         {
             let mut max_stmt = tx.prepare_cached("SELECT MAX(seq) FROM ops WHERE author = ?1")?;

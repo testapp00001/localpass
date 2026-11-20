@@ -27,7 +27,9 @@ use crate::discovery::{
 };
 use crate::netutil::{self, is_local_ip, parse_dialable};
 use crate::pairing::{self, InviteFailure, InviteHandler, InviterParams, MAX_FAILED_ATTEMPTS};
-use crate::protocol::{AddrHint, MAX_HINTS, PREAMBLE_PAIR, PREAMBLE_SYNC};
+use crate::protocol::{
+    self, AddrHint, Inbound, MAX_HINTS, PREAMBLE_BUSY, PREAMBLE_SYNC, answer_preamble,
+};
 use crate::replica::Replica;
 use crate::session::{self, SessionOutcome, SessionParams};
 use crate::{Result, SyncError};
@@ -552,12 +554,16 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                     if inner.is_shutdown() {
                         break;
                     }
+                    // A refused connection is told so (best effort), so the dialer does not
+                    // take the closed socket for a version mismatch.
                     let Some(slot) = inner.inbound_by_ip.take(remote.ip()) else {
                         debug!(%remote, "too many inbound sessions from this address; dropping");
+                        let _ = stream.try_write(PREAMBLE_BUSY);
                         continue;
                     };
                     let Ok(permit) = inner.inbound.clone().try_acquire_owned() else {
                         debug!(%remote, "too many inbound sessions; dropping");
+                        let _ = stream.try_write(PREAMBLE_BUSY);
                         continue;
                     };
                     let inner = inner.clone();
@@ -884,8 +890,10 @@ impl Inner {
             match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
                 Ok(Ok(mut stream)) => {
                     let _ = stream.set_nodelay(true);
-                    if let Err(e) = stream.write_all(PREAMBLE_SYNC).await {
-                        last = Some((*addr, SyncError::Io(e)));
+                    // Nothing but the preamble goes out until the listener confirms it speaks
+                    // this protocol version.
+                    if let Err(e) = protocol::dial_preamble(&mut stream, PREAMBLE_SYNC).await {
+                        last = Some((*addr, e));
                         continue;
                     }
                     let params = self.session_params();
@@ -907,9 +915,6 @@ impl Inner {
     }
 
     async fn handle_inbound(self: &Arc<Self>, mut stream: TcpStream, remote: SocketAddr) {
-        if self.is_shutdown() {
-            return;
-        }
         let _ = stream.set_nodelay(true);
         let mut pre = [0u8; 4];
         if !matches!(
@@ -918,16 +923,37 @@ impl Inner {
         ) {
             return;
         }
-        if &pre == PREAMBLE_SYNC {
-            let counter = self.counter.load(Ordering::SeqCst);
-            let params = self.session_params();
-            let res = session::run_responder(stream, &params).await;
-            drop(params);
-            self.finish_session(None, remote, counter, &res, PeerSource::Inbound);
-        } else if &pre == PREAMBLE_PAIR {
-            self.handle_pairing(stream).await;
-        } else {
-            debug!(%remote, "unknown preamble");
+        if self.is_shutdown() {
+            let _ = stream.write_all(PREAMBLE_BUSY).await;
+            return;
+        }
+        // Answered before anything else: the same preamble, or the refusal marker.
+        let kind = match answer_preamble(&mut stream, &pre).await {
+            Ok(kind) => kind,
+            Err(e) => {
+                debug!(%remote, error = %e, "could not answer the preamble");
+                return;
+            }
+        };
+        match kind {
+            Inbound::Sync => {
+                let counter = self.counter.load(Ordering::SeqCst);
+                let params = self.session_params();
+                let res = session::run_responder(stream, &params).await;
+                drop(params);
+                self.finish_session(None, remote, counter, &res, PeerSource::Inbound);
+            }
+            Inbound::Pair => self.handle_pairing(stream).await,
+            Inbound::Legacy => {
+                info!(
+                    %remote,
+                    preamble = %String::from_utf8_lossy(&pre),
+                    "refused a peer that runs an older LocalPass (protocol 1); update it"
+                );
+            }
+            Inbound::Unknown => {
+                info!(%remote, "refused a connection with an unknown LocalPass protocol version");
+            }
         }
     }
 
@@ -1083,6 +1109,7 @@ impl Inner {
             me: self.replica.me(),
             noise_secret: self.keys.noise.secret(),
             handler: handler.as_ref(),
+            version: self.replica.op_version(),
         };
         match pairing::run_inviter(stream, &params).await {
             Ok(device) => {
@@ -1161,5 +1188,292 @@ mod tests {
         drop(live);
         assert!(counts.open.lock().unwrap().is_empty());
         const _: () = assert!(MAX_INBOUND_PER_IP * 2 <= MAX_INBOUND);
+    }
+
+    use crate::channel::SecureChannel;
+    use crate::pairing::{BoxFuture, JoinAccept, JoinRequest};
+    use crate::protocol::{Auth, PROTO_VERSION, State, SyncMsg, dial_preamble, sync_prologue};
+    use lp_core::crypto::SigningKey;
+    use lp_core::ids::VaultId;
+    use lp_core::model::{DeviceKeys, RosterOp};
+    use lp_core::op::{OpVersion, SignedOp, create_versioned_roster_op};
+    use lp_store::Store;
+    use tokio::net::TcpListener;
+
+    struct Dev {
+        sk: SigningKey,
+        noise: NoiseKeypair,
+    }
+
+    impl Dev {
+        fn new() -> Self {
+            Self {
+                sk: SigningKey::generate().unwrap(),
+                noise: NoiseKeypair::generate().unwrap(),
+            }
+        }
+    }
+
+    /// A format 2 vault of A (genesis) and B, served by A's sync service on loopback, mDNS off.
+    /// Returns the service, the network key, B's genuine proof and the vault id.
+    async fn service_of_a() -> (SyncService, Key32, Vec<SignedOp>, VaultId, Dev) {
+        let v = VaultId::random().unwrap();
+        let (a, b) = (Dev::new(), Dev::new());
+        let keys = |d: &Dev| DeviceKeys::new(&d.sk, &v, d.noise.public());
+        let genesis = create_versioned_roster_op(
+            OpVersion::V2,
+            v,
+            &a.sk,
+            1,
+            &RosterOp::Genesis {
+                vault_id: v,
+                keys: keys(&a),
+                created_ms: 0,
+            },
+        )
+        .unwrap();
+        let add_b = create_versioned_roster_op(
+            OpVersion::V2,
+            v,
+            &a.sk,
+            2,
+            &RosterOp::DeviceAdded {
+                keys: keys(&b),
+                added_ms: 0,
+            },
+        )
+        .unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .append_batch(&[genesis.clone(), add_b.clone()], 0)
+            .unwrap();
+        let replica = Replica::open(
+            Arc::new(Mutex::new(store)),
+            v,
+            a.sk.device_id(),
+            a.sk.device_id(),
+            OpVersion::V2,
+        )
+        .unwrap();
+        let nk = Key32::random().unwrap();
+        let config = SyncConfig {
+            port: 0,
+            bind: Ipv4Addr::LOCALHOST,
+            mdns: false,
+            ..Default::default()
+        };
+        let svc = SyncService::start(
+            Arc::new(replica),
+            NetKeys {
+                noise: a.noise,
+                nk: nk.clone(),
+            },
+            config,
+        )
+        .await
+        .unwrap();
+        (svc, nk, vec![genesis, add_b], v, b)
+    }
+
+    fn pushy_state() -> SyncMsg {
+        SyncMsg::State(State {
+            now_ms: now_ms(),
+            vv: vec![],
+            listen: vec!["127.0.0.1:5555".into()],
+            hints: vec![AddrHint {
+                device: SigningKey::generate().unwrap().device_id(),
+                addrs: vec!["127.0.0.1:6666".into()],
+                seen_ms: now_ms(),
+            }],
+        })
+    }
+
+    fn stolen_auth(proof: &[SignedOp]) -> SyncMsg {
+        SyncMsg::Auth(Auth {
+            proto: PROTO_VERSION,
+            format: OpVersion::V2.to_u8(),
+            proof: proof.to_vec(),
+        })
+    }
+
+    /// At most the `not_member` error. Over real TCP the error can be lost: the refusing side
+    /// closes while the pushed `State` is still unread, and the reset may discard it. Never
+    /// anything else (no `Auth`, `State` or ops).
+    fn only_a_refusal(got: &[SyncMsg]) {
+        assert!(got.len() <= 1, "{got:?}");
+        for m in got {
+            assert!(
+                matches!(m, SyncMsg::Error { code, .. } if code == "not_member"),
+                "{got:?}"
+            );
+        }
+    }
+
+    fn nothing_recorded(svc: &SyncService) {
+        assert!(svc.replica().store().peers().unwrap().is_empty());
+        assert!(svc.peers().is_empty(), "{:?}", svc.peers());
+    }
+
+    /// Inbound: a dialer that holds the network key but is no member (it replays B's proof)
+    /// and pushes addresses anyway gets only an error, and nothing reaches the address book.
+    #[tokio::test]
+    async fn addresses_from_an_unverified_dialer_never_reach_the_address_book() {
+        let (svc, nk, proof, v, _b) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let c = Dev::new();
+        let mut s = TcpStream::connect(("127.0.0.1", svc.port())).await.unwrap();
+        dial_preamble(&mut s, PREAMBLE_SYNC).await.unwrap();
+        let mut ch =
+            SecureChannel::initiate(s, c.noise.secret(), &nk, &sync_prologue(&v, OpVersion::V2))
+                .await
+                .unwrap();
+        ch.send(&stolen_auth(&proof)).await.unwrap();
+        let _ = ch.send(&pushy_state()).await;
+        let mut got = Vec::new();
+        while let Ok(m) = ch.recv_within::<SyncMsg>(Duration::from_secs(2)).await {
+            got.push(m);
+        }
+        only_a_refusal(&got);
+        loop {
+            match timeout(Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(SyncEvent::SyncFailed { .. })) => break,
+                Ok(Ok(_)) => continue,
+                other => panic!("no failure event: {other:?}"),
+            }
+        }
+        nothing_recorded(&svc);
+        svc.shutdown();
+    }
+
+    /// Outbound: a listener that is no member answers with a replayed proof and pushes state;
+    /// the dial fails as `NotMember` and nothing reaches the address book.
+    #[tokio::test]
+    async fn addresses_from_an_unverified_listener_never_reach_the_address_book() {
+        let (svc, nk, proof, v, _b) = service_of_a().await;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let fake = tokio::spawn(async move {
+            let c = Dev::new();
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut pre = [0u8; 4];
+            s.read_exact(&mut pre).await.unwrap();
+            assert_eq!(&pre, PREAMBLE_SYNC);
+            s.write_all(&pre).await.unwrap();
+            let mut ch =
+                SecureChannel::respond(s, c.noise.secret(), &nk, &sync_prologue(&v, OpVersion::V2))
+                    .await
+                    .unwrap();
+            let first: SyncMsg = ch.recv().await.unwrap();
+            assert!(matches!(first, SyncMsg::Auth(_)), "{first:?}");
+            ch.send(&stolen_auth(&proof)).await.unwrap();
+            let _ = ch.send(&pushy_state()).await;
+            let mut got = Vec::new();
+            while let Ok(m) = ch.recv_within::<SyncMsg>(Duration::from_secs(2)).await {
+                got.push(m);
+            }
+            got
+        });
+        let err = svc.sync_with(addr, false).await.unwrap_err();
+        assert!(matches!(err, SyncError::NotMember), "{err:?}");
+        let got = fake.await.unwrap();
+        only_a_refusal(&got);
+        nothing_recorded(&svc);
+        svc.shutdown();
+    }
+
+    /// The real listener refuses an older build's preambles (and garbage) with the marker and
+    /// nothing else; a v2 dialer against a listener of an older build reports the version.
+    #[tokio::test]
+    async fn the_listener_refuses_old_preambles_and_the_dialer_reports_old_listeners() {
+        let (svc, ..) = service_of_a().await;
+        for pre in [b"LPS1", b"LPP1", b"XXXX"] {
+            let mut s = TcpStream::connect(("127.0.0.1", svc.port())).await.unwrap();
+            s.write_all(pre).await.unwrap();
+            let mut got = Vec::new();
+            timeout(Duration::from_secs(5), s.read_to_end(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, protocol::PREAMBLE_REFUSED, "{pre:?}");
+        }
+        // An older build reads 4 bytes and closes on a preamble it does not know.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut pre = [0u8; 4];
+            let _ = s.read_exact(&mut pre).await;
+        });
+        let err = svc.sync_with(addr, false).await.unwrap_err();
+        assert!(
+            matches!(&err, SyncError::Version(m) if m.contains("different LocalPass version")),
+            "{err:?}"
+        );
+        nothing_recorded(&svc);
+        svc.shutdown();
+    }
+
+    struct CountingHandler(Mutex<u32>);
+
+    impl InviteHandler for CountingHandler {
+        fn approve(
+            &self,
+            _request: JoinRequest,
+        ) -> BoxFuture<std::result::Result<Option<JoinAccept>, String>> {
+            *self.0.lock().unwrap() += 1;
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Three wrong codes close the invite; the right code afterwards gets nowhere and no
+    /// request ever reaches the user.
+    #[tokio::test]
+    async fn three_wrong_codes_close_the_invite() {
+        let (svc, ..) = service_of_a().await;
+        let handler = Arc::new(CountingHandler(Mutex::new(0)));
+        svc.start_invite("12345678".into(), handler.clone())
+            .unwrap();
+        let mut events = svc.subscribe();
+        let addr: SocketAddr = ([127, 0, 0, 1], svc.port()).into();
+        let joiner = Dev::new();
+        for left in (0..MAX_FAILED_ATTEMPTS).rev() {
+            let err = pairing::join_via(
+                &[addr],
+                "87654321",
+                &joiner.sk,
+                &joiner.noise,
+                "Laptop",
+                "windows",
+                OpVersion::V2,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SyncError::WrongCode), "{err:?}");
+            loop {
+                match timeout(Duration::from_secs(5), events.recv()).await {
+                    Ok(Ok(SyncEvent::InviteWrongCode { attempts_left })) => {
+                        assert_eq!(attempts_left, left);
+                        break;
+                    }
+                    Ok(Ok(SyncEvent::InviteFinished { device: None, .. })) if left == 0 => break,
+                    Ok(Ok(_)) => continue,
+                    other => panic!("no invite event: {other:?}"),
+                }
+            }
+        }
+        assert!(!svc.invite_active());
+        let res = pairing::join_via(
+            &[addr],
+            "12345678",
+            &joiner.sk,
+            &joiner.noise,
+            "Laptop",
+            "windows",
+            OpVersion::V2,
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(*handler.0.lock().unwrap(), 0);
+        svc.shutdown();
     }
 }

@@ -25,6 +25,8 @@ pub mod meta {
     pub const KEYS_NET: &str = "keys.net";
     pub const KEYS_QUICK: &str = "keys.quick";
     pub const HLC_LAST: &str = "hlc.last";
+    /// Format 2: this device's Lamport clock (big-endian `u64`), written before each local op.
+    pub const CLOCK_LAMPORT: &str = "clock.lamport";
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

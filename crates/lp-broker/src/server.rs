@@ -156,7 +156,12 @@ impl From<EngineError> for BrokerError {
             EngineError::Invalid(_) | EngineError::Core(lp_core::CoreError::Invalid(_)) => {
                 "invalid"
             }
-            EngineError::Unsupported(_) => "unsupported",
+            // A vault waiting for its format upgrade (or from a newer build) takes no changes;
+            // clients already treat "unsupported" as "LocalPass cannot do this" (a passkey request
+            // falls back to the browser). A wire code of its own is part of broker v2 (9.3).
+            EngineError::Unsupported(_)
+            | EngineError::MigrationRequired
+            | EngineError::UnsupportedVaultFormat { .. } => "unsupported",
             EngineError::PasskeyExists => "passkeyExists",
             _ => "internal",
         };
@@ -881,7 +886,8 @@ impl<H: Host> Broker<H> {
             } => {
                 // A new login is saved silently. One that would change a saved login's password
                 // (also from another address of the same site) is only applied after the user
-                // agrees in the app.
+                // agrees in the app. A vault that takes no changes refuses before anyone is asked.
+                self.engine(|e| e.ensure_writable()).await?;
                 let (plan_origin, plan_user, plan_password) =
                     (origin.clone(), username.clone(), password.clone());
                 let plan = self
@@ -1033,6 +1039,23 @@ impl<H: Host> Broker<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 9.1: a vault waiting for its format upgrade answers with an existing code (no wire change).
+    #[test]
+    fn format_refusals_map_to_the_existing_unsupported_code() {
+        for e in [
+            EngineError::MigrationRequired,
+            EngineError::UnsupportedVaultFormat {
+                found: 3,
+                supported: 2,
+            },
+        ] {
+            let message = e.to_string();
+            let mapped = BrokerError::from(e);
+            assert_eq!(mapped.code, "unsupported");
+            assert_eq!(mapped.message, message);
+        }
+    }
 
     #[test]
     fn prompt_text_from_websites_is_made_safe() {

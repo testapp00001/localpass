@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use lp_core::passgen::PasswordOptions;
 use lp_engine::{
-    DeviceInfo, DuplicateGroup, Engine, FolderView, ImportReport, InviteInfo, ItemInput, ItemQuery,
-    ItemSummary, ItemView, SyncStatus, TotpCode, VaultStatus,
+    DeviceInfo, DuplicateGroup, Engine, FolderView, FormatState, ImportReport, InviteInfo,
+    ItemInput, ItemQuery, ItemSummary, ItemView, SyncStatus, TotpCode, VaultStatus,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -39,6 +39,10 @@ pub struct QuickUnlockInfo {
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     status: VaultStatus,
+    /// The vault is in an older format: read-only and no sync until it is upgraded.
+    migration_required: bool,
+    /// The vault was made by a newer LocalPass: this version does not open it.
+    unsupported_format: bool,
     device_name: Option<String>,
     device_id: Option<String>,
     suggested_device_name: String,
@@ -136,8 +140,11 @@ pub async fn app_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<A
     let engine = state.engine.clone();
     let handle = app.clone();
     let quick_unlock = blocking(move || Ok(quick_unlock_info(&handle, &engine))).await?;
+    let format = state.engine.format_state();
     Ok(AppInfo {
         status: state.engine.status(),
+        migration_required: matches!(format, Some(FormatState::MigrationRequired { .. })),
+        unsupported_format: matches!(format, Some(FormatState::Unsupported { .. })),
         device_name: state.engine.device_name(),
         device_id: state.engine.device_id(),
         suggested_device_name: suggested_name(),

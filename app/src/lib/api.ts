@@ -16,6 +16,10 @@ export interface Settings {
 
 export interface AppInfo {
   status: VaultStatus;
+  /** The vault is in an older format: read-only and no sync until it is upgraded. */
+  migrationRequired: boolean;
+  /** The vault was made by a newer LocalPass, which this version does not open. */
+  unsupportedFormat: boolean;
   deviceName: string | null;
   deviceId: string | null;
   suggestedDeviceName: string;
@@ -177,6 +181,8 @@ export interface DeviceInfo {
   lastError: string | null;
   online: boolean;
   addrs: string[];
+  /** False in a format 2 vault: a device is removed by replacing the vault (not available yet). */
+  removable: boolean;
 }
 
 export interface InviteInfo {

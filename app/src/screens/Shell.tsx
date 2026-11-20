@@ -3,7 +3,7 @@ import { Folder, FolderPlus, KeyRound, Laptop, Lock, Pencil, Settings as Setting
 import { api, errorText, type AppInfo, type FolderView, type SyncStatus } from "../lib/api";
 import { timeAgo } from "../lib/format";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { Button, IconButton, Modal, TextInput } from "../components/ui";
+import { Button, FormatNotice, IconButton, Modal, TextInput } from "../components/ui";
 import { useToast } from "../components/Toaster";
 import { Vault, type Section } from "./Vault";
 import { Devices } from "./Devices";
@@ -191,8 +191,13 @@ export function Shell({ info, lastSyncMs, onInfoChange }: { info: AppInfo; lastS
         </IconButton>
       </header>
 
-      <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
-        <div className="h-full overflow-y-auto">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {(info.migrationRequired || info.unsupportedFormat) && (
+          <div className="shrink-0 px-3 pt-3">
+            <FormatNotice migrationRequired={info.migrationRequired} unsupportedFormat={info.unsupportedFormat} />
+          </div>
+        )}
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {page.page === "vault" && <Vault section={page.section} folders={folders} title={sectionTitle(page.section, folders)} />}
           {page.page === "devices" && <Devices />}
           {page.page === "settings" && <Settings info={info} onInfoChange={onInfoChange} onOpenDuplicates={() => setPage({ page: "duplicates" })} />}

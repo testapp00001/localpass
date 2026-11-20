@@ -7,6 +7,7 @@ use lp_core::ids::FolderId;
 use lp_core::materialize::ItemState;
 use lp_core::model::{DataOp, FieldSet, FieldValue, keys, kinds};
 use lp_core::passkey::{PasskeyKey, b64u};
+use lp_core::snapshot::{ReplayReport, VaultSnapshot};
 use lp_import::{ImportCard, ImportField, ImportItem};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -146,13 +147,23 @@ impl Engine {
         keyfile: Option<&[u8]>,
         skip_duplicates: bool,
     ) -> Result<ImportReport> {
+        // Before any parsing or key derivation.
+        self.ensure_writable()?;
+        let mut notes = Vec::new();
         let (format, mut parsed) = if backup::is_backup(bytes) {
             let pw =
                 password.ok_or_else(|| EngineError::Invalid("enter the backup password".into()))?;
-            let json = backup::open(bytes, pw)?;
+            let (version, plain) = backup::open_versioned(bytes, pw)?;
+            if version == backup::VERSION_SNAPSHOT {
+                let snapshot = VaultSnapshot::decode(&plain)?;
+                drop(plain);
+                let replay = self.restore_snapshot(&snapshot)?;
+                return Ok(restore_report(&replay, &snapshot));
+            }
+            notes.push(OLD_BACKUP_NOTE.to_string());
             (
                 "LocalPass backup".to_string(),
-                lp_import::bitwarden::parse_json(&json).map_err(import_err)?,
+                lp_import::bitwarden::parse_json(&plain).map_err(import_err)?,
             )
         } else {
             let (f, p) = lp_import::parse(bytes, password, keyfile).map_err(import_err)?;
@@ -161,6 +172,7 @@ impl Engine {
         let mut report = self.import_items(&mut parsed.items, skip_duplicates)?;
         report.format = format;
         report.warnings.splice(0..0, parsed.warnings);
+        report.warnings.splice(0..0, notes);
         Ok(report)
     }
 
@@ -226,7 +238,7 @@ impl Engine {
                         Some(id) => *id,
                         None => {
                             let id = FolderId::random()?;
-                            let hlc = s.clock.tick(now_ms());
+                            let hlc = s.tick()?;
                             Self::write_data(
                                 s,
                                 ctx,
@@ -295,7 +307,7 @@ impl Engine {
                     if let Some(folder) = folder {
                         sets.push(text(keys::FOLDER, &folder.to_string()));
                     }
-                    let hlc = s.clock.tick(now_ms());
+                    let hlc = s.tick()?;
                     let op = DataOp::ItemSet {
                         item: lp_core::ids::ItemId::random()?,
                         hlc,
@@ -334,7 +346,7 @@ impl Engine {
                         base: None,
                     })
                     .collect();
-                let hlc = s.clock.tick(now_ms());
+                let hlc = s.tick()?;
                 let op = DataOp::ItemSet {
                     item: lp_core::ids::ItemId::random()?,
                     hlc,
@@ -434,20 +446,19 @@ impl Engine {
         })
     }
 
-    /// Encrypted backup that can be restored with [`Engine::import_file`]. It is the only export that
-    /// carries passkeys.
+    /// Encrypted backup (version 2: a lossless [`VaultSnapshot`]) that can be restored with
+    /// [`Engine::import_file`]. It is the only export that carries passkeys. Also available for a
+    /// migration-required vault.
     pub fn export_backup(&self, password: &str) -> Result<Vec<u8>> {
         if password.chars().count() < 8 {
             return Err(EngineError::Invalid(
                 "backup password must be at least 8 characters".into(),
             ));
         }
-        let mut items = self.export_items(true)?;
-        let mut json = lp_import::bitwarden::to_json(&items);
-        items.iter_mut().for_each(Zeroize::zeroize);
-        let out = backup::seal(&json, password, self.inner.config.kdf);
-        json.zeroize();
-        out
+        let snapshot = self.snapshot()?;
+        let plain = snapshot.encode()?;
+        drop(snapshot);
+        backup::seal_snapshot(&plain, password, self.inner.config.kdf)
     }
 }
 
@@ -489,6 +500,61 @@ fn to_input(item: &ImportItem, folder: Option<FolderId>) -> ItemInput {
                 hidden: f.hidden,
             })
             .collect(),
+    }
+}
+
+/// Shown when a version 1 backup is restored.
+pub const OLD_BACKUP_NOTE: &str = "This backup was made by an older LocalPass: it holds only the     current values of the items outside the trash, so earlier values, conflicting versions and     item ids were not in the file and cannot be reconstructed.";
+
+/// The import report for a restored version 2 backup.
+fn restore_report(r: &ReplayReport, snapshot: &VaultSnapshot) -> ImportReport {
+    let mut warnings = Vec::new();
+    let n = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    if !r.skipped_items.is_empty() || !r.skipped_folders.is_empty() {
+        warnings.push(format!(
+            "{} and {} from the backup are already in this vault and were left as they are.",
+            n(r.skipped_items.len(), "item", "items"),
+            n(r.skipped_folders.len(), "folder", "folders"),
+        ));
+    }
+    if !r.skipped_passkeys.is_empty() {
+        warnings.push(format!(
+            "{} already in this vault and not added again.",
+            n(r.skipped_passkeys.len(), "passkey is", "passkeys are"),
+        ));
+    }
+    if !r.skipped_purged_items.is_empty() {
+        warnings.push(format!(
+            "{} deleted for good in this vault and not brought back.",
+            n(r.skipped_purged_items.len(), "item was", "items were"),
+        ));
+    }
+    if !r.skipped_purges.is_empty() {
+        warnings.push(format!(
+            "{} deleted in the backup but still in this vault; kept here.",
+            n(r.skipped_purges.len(), "item was", "items were"),
+        ));
+    }
+    if r.unresolved_bases > 0 {
+        warnings.push(format!(
+            "{} refer to changes that are not in the backup; they are kept as history.",
+            n(r.unresolved_bases, "earlier value", "earlier values"),
+        ));
+    }
+    let future = snapshot.review.future_dated.len();
+    if future > 0 {
+        warnings.push(format!(
+            "{} dated far in the future by a device clock; restored unchanged, please check them.",
+            n(future, "value is", "values are"),
+        ));
+    }
+    ImportReport {
+        format: "LocalPass backup".to_string(),
+        imported: r.items,
+        duplicates: r.skipped_items.len() + r.skipped_passkeys.len(),
+        warnings,
     }
 }
 

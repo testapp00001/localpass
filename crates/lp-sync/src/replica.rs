@@ -8,7 +8,7 @@ use lp_core::cbor;
 use lp_core::hlc::now_ms;
 use lp_core::ids::{DeviceId, NoisePublicKey, OpRef, VaultId};
 use lp_core::model::RosterOp;
-use lp_core::op::{OpClass, SignedOp};
+use lp_core::op::{OpClass, OpVersion, SignedOp};
 use lp_core::roster::{DeviceStatus, RosterRecord, RosterView};
 use lp_store::{Store, VersionVector};
 
@@ -32,7 +32,13 @@ struct RosterCache {
 }
 
 impl RosterCache {
-    fn push(&mut self, op: &SignedOp, vault_id: VaultId, genesis: DeviceId) -> Result<()> {
+    fn push(
+        &mut self,
+        op: &SignedOp,
+        version: OpVersion,
+        vault_id: VaultId,
+        genesis: DeviceId,
+    ) -> Result<()> {
         let decoded = op.decode_roster().unwrap_or(RosterOp::Unknown);
         self.records.push(RosterRecord {
             author: op.author(),
@@ -40,7 +46,7 @@ impl RosterCache {
             op: decoded,
         });
         self.ops.insert(op.op_ref(), op.clone());
-        self.view = RosterView::compute(vault_id, genesis, &self.records)
+        self.view = RosterView::compute_for(version, vault_id, genesis, &self.records)
             .ok_or_else(|| SyncError::Protocol("roster lost its genesis".into()))?;
         Ok(())
     }
@@ -68,6 +74,9 @@ pub struct Replica {
     vault_id: VaultId,
     genesis: DeviceId,
     me: DeviceId,
+    /// The vault's op version. Ops of any other version are never stored, relayed, accepted in
+    /// a proof or counted in the roster.
+    op_version: OpVersion,
     store: Arc<Mutex<Store>>,
     roster: RwLock<RosterCache>,
     /// Bumped whenever ops are written, so readers know to catch up.
@@ -75,12 +84,14 @@ pub struct Replica {
 }
 
 impl Replica {
-    /// Opens the replica over a store that already contains the genesis op.
+    /// Opens the replica over a store that already contains the genesis op. `version` is the
+    /// vault's op version; a store whose genesis op has another version does not open.
     pub fn open(
         store: Arc<Mutex<Store>>,
         vault_id: VaultId,
         genesis: DeviceId,
         me: DeviceId,
+        version: OpVersion,
     ) -> Result<Self> {
         let roster_ops = store
             .lock()
@@ -88,7 +99,9 @@ impl Replica {
             .ops_by_class(OpClass::Roster)?;
         let mut records = Vec::with_capacity(roster_ops.len());
         let mut ops = BTreeMap::new();
-        for op in roster_ops {
+        // Nothing ever stores another version's op (ingest and local appends refuse it); if one
+        // is there anyway it is not part of this vault's roster.
+        for op in roster_ops.into_iter().filter(|o| o.version() == version) {
             let decoded = op.decode_roster().unwrap_or(RosterOp::Unknown);
             records.push(RosterRecord {
                 author: op.author(),
@@ -97,12 +110,13 @@ impl Replica {
             });
             ops.insert(op.op_ref(), op);
         }
-        let view = RosterView::compute(vault_id, genesis, &records)
+        let view = RosterView::compute_for(version, vault_id, genesis, &records)
             .ok_or_else(|| SyncError::Protocol("store has no valid genesis op".into()))?;
         Ok(Self {
             vault_id,
             genesis,
             me,
+            op_version: version,
             store,
             roster: RwLock::new(RosterCache { records, ops, view }),
             version: AtomicU64::new(0),
@@ -119,6 +133,11 @@ impl Replica {
 
     pub fn genesis(&self) -> DeviceId {
         self.genesis
+    }
+
+    /// The vault's op version.
+    pub fn op_version(&self) -> OpVersion {
+        self.op_version
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
@@ -196,7 +215,10 @@ impl Replica {
         let mut records = cache.records.clone();
         let mut seen = BTreeMap::new();
         for op in proof {
-            if op.header().vault_id != self.vault_id || op.class() != OpClass::Roster {
+            if op.header().vault_id != self.vault_id
+                || op.version() != self.op_version
+                || op.class() != OpClass::Roster
+            {
                 return Err(SyncError::NotMember);
             }
             op.verify_signature().map_err(|_| SyncError::NotMember)?;
@@ -225,7 +247,7 @@ impl Replica {
                 });
             }
         }
-        let view = RosterView::compute(self.vault_id, self.genesis, &records)
+        let view = RosterView::compute_for(self.op_version, self.vault_id, self.genesis, &records)
             .ok_or(SyncError::NotMember)?;
         match view.by_noise_key(remote) {
             Some((id, rec)) if rec.status == DeviceStatus::Active => Ok(id),
@@ -273,7 +295,8 @@ impl Replica {
             let mut keep = Vec::new();
             for op in std::mem::take(staged) {
                 let author = op.author();
-                if op.header().vault_id != self.vault_id {
+                // Another vault's op, or another format's: never stored, relayed or read.
+                if op.header().vault_id != self.vault_id || op.version() != self.op_version {
                     report.rejected += 1;
                     continue;
                 }
@@ -300,7 +323,7 @@ impl Replica {
                     continue;
                 }
                 if op.class() == OpClass::Roster {
-                    next.push(&op, self.vault_id, self.genesis)?;
+                    next.push(&op, self.op_version, self.vault_id, self.genesis)?;
                     report.roster_changed = true;
                 }
                 vv.insert(author, op.seq());
@@ -341,15 +364,57 @@ impl Replica {
                 "local op has wrong author or seq".into(),
             ));
         }
+        if op.version() != self.op_version || op.header().vault_id != self.vault_id {
+            return Err(SyncError::Protocol(
+                "local op has the wrong vault or format".into(),
+            ));
+        }
         let mut cache = self.roster.write().expect("roster lock");
         let mut next = cache.clone();
         if op.class() == OpClass::Roster {
-            next.push(&op, self.vault_id, self.genesis)?;
+            next.push(&op, self.op_version, self.vault_id, self.genesis)?;
         }
         store.append_batch(std::slice::from_ref(&op), now_ms())?;
         *cache = next;
         self.version.fetch_add(1, Ordering::SeqCst);
         Ok(op)
+    }
+
+    /// Appends several local **data** ops and metadata keys in one store transaction: all of
+    /// them or nothing. `build` gets the first free sequence number and must return ops by this
+    /// device for this vault and op version, numbered consecutively from it. Used for restores,
+    /// which must never leave half their ops behind. Roster ops are refused (they go through
+    /// [`Replica::append_local`], which keeps the roster cache in step).
+    pub fn append_local_data_batch(
+        &self,
+        meta: &[(&str, &[u8])],
+        build: impl FnOnce(u64) -> lp_core::Result<Vec<SignedOp>>,
+    ) -> Result<Vec<SignedOp>> {
+        let mut store = self.store();
+        let first = store.max_seq(&self.me)? + 1;
+        let ops = build(first)?;
+        for (i, op) in ops.iter().enumerate() {
+            if op.author() != self.me || op.seq() != first + i as u64 {
+                return Err(SyncError::Protocol(
+                    "local op has wrong author or seq".into(),
+                ));
+            }
+            if op.version() != self.op_version || op.header().vault_id != self.vault_id {
+                return Err(SyncError::Protocol(
+                    "local op has the wrong vault or format".into(),
+                ));
+            }
+            if op.class() != OpClass::Data {
+                return Err(SyncError::Protocol(
+                    "only data ops can be appended in a batch".into(),
+                ));
+            }
+        }
+        store.append_batch_with_meta(&ops, now_ms(), meta)?;
+        if !ops.is_empty() {
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(ops)
     }
 }
 
@@ -360,7 +425,7 @@ mod tests {
     use lp_core::hlc::Hlc;
     use lp_core::ids::ItemId;
     use lp_core::model::{DataOp, DeviceKeys};
-    use lp_core::op::{create_data_op, create_roster_op};
+    use lp_core::op::{create_data_op, create_roster_op, create_versioned_roster_op};
 
     pub(crate) struct TestDevice {
         pub sk: SigningKey,
@@ -404,7 +469,14 @@ mod tests {
         store
             .append_batch(std::slice::from_ref(genesis), 0)
             .unwrap();
-        Replica::open(Arc::new(Mutex::new(store)), v, genesis.author(), me).unwrap()
+        Replica::open(
+            Arc::new(Mutex::new(store)),
+            v,
+            genesis.author(),
+            me,
+            genesis.version(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -543,6 +615,49 @@ mod tests {
             .unwrap();
         assert_eq!(op.seq(), 2);
         assert_eq!(r.membership_proof().unwrap(), vec![genesis]);
+    }
+
+    #[test]
+    fn a_local_data_batch_is_written_whole_or_not_at_all() {
+        let (v, p, genesis) = new_vault();
+        let vk = Key32::random().unwrap();
+        let r = replica_with(v, &genesis, p.id());
+        let data = |seq| create_data_op(v, &vk, &p.sk, seq, &DataOp::Unknown);
+        let ops = r
+            .append_local_data_batch(&[("k", b"one")], |first| {
+                assert_eq!(first, 2);
+                Ok(vec![data(first)?, data(first + 1)?, data(first + 2)?])
+            })
+            .unwrap();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(r.store().max_seq(&p.id()).unwrap(), 4);
+        assert_eq!(
+            r.store().meta_get("k").unwrap().as_deref(),
+            Some(&b"one"[..])
+        );
+        let version = r.version();
+
+        // A gap, a roster op or a build error: nothing of the batch, nor its meta, is kept.
+        let gap = r.append_local_data_batch(&[("k", b"two")], |first| {
+            Ok(vec![data(first)?, data(first + 2)?])
+        });
+        assert!(gap.is_err());
+        let roster = r.append_local_data_batch(&[("k", b"two")], |first| {
+            Ok(vec![
+                data(first)?,
+                create_roster_op(v, &p.sk, first + 1, &RosterOp::Unknown)?,
+            ])
+        });
+        assert!(roster.is_err());
+        let failed =
+            r.append_local_data_batch(&[("k", b"two")], |first| Ok(vec![data(first)?, data(0)?]));
+        assert!(failed.is_err());
+        assert_eq!(r.store().max_seq(&p.id()).unwrap(), 4);
+        assert_eq!(
+            r.store().meta_get("k").unwrap().as_deref(),
+            Some(&b"one"[..])
+        );
+        assert_eq!(r.version(), version);
     }
 
     #[test]
@@ -687,7 +802,14 @@ mod tests {
             .unwrap()
             .execute("DELETE FROM ops WHERE seq = 2", [])
             .unwrap();
-        let r = Replica::open(Arc::new(Mutex::new(store)), v, p.id(), p.id()).unwrap();
+        let r = Replica::open(
+            Arc::new(Mutex::new(store)),
+            v,
+            p.id(),
+            p.id(),
+            OpVersion::V1,
+        )
+        .unwrap();
         let forged_prefix = create_roster_op(
             v,
             &p.sk,
@@ -702,5 +824,174 @@ mod tests {
             r.verify_peer(&rogue.noise.public(), &[forged_prefix]),
             Err(SyncError::NotMember)
         ));
+    }
+
+    fn new_vault_v(version: OpVersion) -> (VaultId, TestDevice, SignedOp) {
+        let v = VaultId::random().unwrap();
+        let g = TestDevice::new();
+        let genesis = create_versioned_roster_op(
+            version,
+            v,
+            &g.sk,
+            1,
+            &RosterOp::Genesis {
+                vault_id: v,
+                keys: g.keys(&v),
+                created_ms: 0,
+            },
+        )
+        .unwrap();
+        (v, g, genesis)
+    }
+
+    fn roster(version: OpVersion, v: VaultId, by: &TestDevice, seq: u64, op: RosterOp) -> SignedOp {
+        create_versioned_roster_op(version, v, &by.sk, seq, &op).unwrap()
+    }
+
+    fn added(v: &VaultId, who: &TestDevice) -> RosterOp {
+        RosterOp::DeviceAdded {
+            keys: who.keys(v),
+            added_ms: 0,
+        }
+    }
+
+    fn revoked(who: &TestDevice, cutoff_seq: u64) -> RosterOp {
+        RosterOp::DeviceRevoked {
+            device: who.id(),
+            cutoff_seq,
+            revoked_ms: 0,
+        }
+    }
+
+    /// A replica takes only its own op version: the other version's ops are rejected on
+    /// ingest, refused in a membership proof and refused as a local append, in both directions.
+    #[test]
+    fn a_replica_rejects_ops_of_the_other_version() {
+        for (mine, other) in [
+            (OpVersion::V1, OpVersion::V2),
+            (OpVersion::V2, OpVersion::V1),
+        ] {
+            let (v, p, genesis) = new_vault_v(mine);
+            let newcomer = TestDevice::new();
+            let r = replica_with(v, &genesis, p.id());
+            assert_eq!(r.op_version(), mine);
+            // The genesis author signs a valid-looking addition, but in the other version.
+            let foreign = roster(other, v, &p, 2, added(&v, &newcomer));
+            foreign.verify_signature().unwrap();
+            let report = r.ingest(vec![foreign.clone()], &mut Vec::new()).unwrap();
+            assert_eq!((report.accepted.len(), report.rejected), (0, 1));
+            assert_eq!(r.store().max_seq(&p.id()).unwrap(), 1);
+            assert!(!r.view().is_known(&newcomer.id()));
+            // Nor does it count inside a proof, alone or after a genuine genesis.
+            let other_genesis = roster(
+                other,
+                v,
+                &p,
+                1,
+                RosterOp::Genesis {
+                    vault_id: v,
+                    keys: p.keys(&v),
+                    created_ms: 0,
+                },
+            );
+            for proof in [
+                vec![foreign.clone()],
+                vec![genesis.clone(), foreign.clone()],
+                vec![other_genesis, foreign.clone()],
+            ] {
+                assert!(matches!(
+                    r.verify_peer(&newcomer.noise.public(), &proof),
+                    Err(SyncError::NotMember)
+                ));
+            }
+            assert!(r.append_local(|_| Ok(foreign.clone())).is_err());
+            // The same addition in the replica's own version is accepted.
+            let own = roster(mine, v, &p, 2, added(&v, &newcomer));
+            assert_eq!(
+                r.verify_peer(&newcomer.noise.public(), &[genesis.clone(), own.clone()])
+                    .unwrap(),
+                newcomer.id()
+            );
+            let report = r.ingest(vec![own], &mut Vec::new()).unwrap();
+            assert_eq!(report.accepted.len(), 1);
+            assert!(r.view().is_active(&newcomer.id()));
+        }
+    }
+
+    /// A store whose genesis op has another version does not open as this version.
+    #[test]
+    fn a_store_does_not_open_as_another_version() {
+        let (v, p, genesis) = new_vault_v(OpVersion::V1);
+        let mut store = Store::open_in_memory().unwrap();
+        store.append_batch(&[genesis], 0).unwrap();
+        assert!(
+            Replica::open(
+                Arc::new(Mutex::new(store)),
+                v,
+                p.id(),
+                p.id(),
+                OpVersion::V2
+            )
+            .is_err()
+        );
+    }
+
+    /// M-1, format 2: the owner adds a device and a survivor, then revokes the device; the
+    /// revoked device answers by revoking the survivor (an op it authored after its cutoff).
+    /// Whatever order the ops are relayed in, the survivor stays a member everywhere and can
+    /// still connect; the revocations are stored and relayed but inert.
+    #[test]
+    fn v2_revocations_relayed_in_any_order_never_remove_a_survivor() {
+        let (v, owner, genesis) = new_vault_v(OpVersion::V2);
+        let (lost, survivor) = (TestDevice::new(), TestDevice::new());
+        let add_lost = roster(OpVersion::V2, v, &owner, 2, added(&v, &lost));
+        let add_survivor = roster(OpVersion::V2, v, &owner, 3, added(&v, &survivor));
+        let owner_revokes = roster(OpVersion::V2, v, &owner, 4, revoked(&lost, 1));
+        let lost_revokes = roster(OpVersion::V2, v, &lost, 1, revoked(&survivor, 0));
+        let lost_revokes_owner = roster(OpVersion::V2, v, &lost, 2, revoked(&owner, 0));
+        let all = [
+            add_lost.clone(),
+            add_survivor.clone(),
+            owner_revokes,
+            lost_revokes,
+            lost_revokes_owner,
+        ];
+        for rotation in 0..all.len() {
+            for reverse in [false, true] {
+                let mut ops = all.to_vec();
+                ops.rotate_left(rotation);
+                if reverse {
+                    ops.reverse();
+                }
+                let r = replica_with(v, &genesis, owner.id());
+                // One op per round, as if relayed by different peers.
+                let mut staged = Vec::new();
+                for op in ops {
+                    r.ingest(vec![op], &mut staged).unwrap();
+                }
+                assert!(staged.is_empty());
+                assert_eq!(
+                    r.store().op_count().unwrap(),
+                    6,
+                    "every op is kept and relayed"
+                );
+                let view = r.view();
+                for d in [&owner, &lost, &survivor] {
+                    assert!(view.is_active(&d.id()));
+                }
+                assert_eq!(
+                    r.verify_peer(
+                        &survivor.noise.public(),
+                        &[genesis.clone(), add_survivor.clone()]
+                    )
+                    .unwrap(),
+                    survivor.id()
+                );
+                assert_eq!(
+                    view.data_policy(&survivor.id(), 50),
+                    lp_core::roster::DataPolicy::Apply
+                );
+            }
+        }
     }
 }

@@ -282,7 +282,9 @@ fn start_background(app: &AppHandle, engine: Engine) {
     // Sync runs whenever a vault exists, locked or not.
     let sync_engine = engine.clone();
     tauri::async_runtime::spawn(async move {
+        // A vault waiting for its format upgrade does not sync (the UI says so); don't try.
         if sync_engine.status() != VaultStatus::NoVault
+            && sync_engine.format_state().is_none_or(|f| f.is_current())
             && let Err(e) = sync_engine.start_sync().await
         {
             warn!(error = %e, "sync did not start");

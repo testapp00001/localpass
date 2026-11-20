@@ -2,6 +2,7 @@
 //! materializer and the device roster. Pure logic, no I/O.
 
 pub mod cbor;
+pub mod clock;
 pub mod crypto;
 pub mod error;
 pub mod hlc;
@@ -13,6 +14,7 @@ pub mod origin;
 pub mod passgen;
 pub mod passkey;
 pub mod roster;
+pub mod snapshot;
 pub mod status;
 pub mod totp;
 

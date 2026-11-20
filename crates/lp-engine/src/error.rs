@@ -18,6 +18,22 @@ pub enum EngineError {
     /// The site already has a passkey from this vault that it asked us not to duplicate.
     #[error("a passkey for this account already exists")]
     PasskeyExists,
+    /// The vault is in an older format than this build: it stays readable (copy, fill, export,
+    /// backup) but takes no changes and does not sync until it is upgraded.
+    #[error(
+        "this vault must be upgraded before it can be changed or synced; copying, filling, \
+         exporting and backups still work"
+    )]
+    MigrationRequired,
+    /// The vault was written by a newer LocalPass; this build does not open, change or sync it.
+    #[error(
+        "this vault was made by a newer version of LocalPass (format {found}, this version \
+         supports {supported}); install the newer version to use it"
+    )]
+    UnsupportedVaultFormat { found: u32, supported: u32 },
+    /// The vault's logical clock is used up (format 2): no further change can be ordered.
+    #[error("this vault's change counter is used up; no more changes can be saved")]
+    ClockExhausted,
     #[error("sync is not running")]
     SyncNotRunning,
     #[error("no device inviting on this network; enter its address or scan its QR code")]

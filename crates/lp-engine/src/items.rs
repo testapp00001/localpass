@@ -342,7 +342,7 @@ pub(crate) fn summary(item: &ItemState) -> ItemSummary {
         has_password: item.text(keys::PASSWORD).is_some(),
         has_totp: item.text(keys::TOTP).is_some(),
         trashed: item.is_trashed(),
-        updated_ms: item.updated.hlc.wall_ms,
+        updated_ms: item.updated.wall_ms(),
         conflicted: !item.conflicted_fields().is_empty(),
     }
 }
@@ -400,7 +400,7 @@ pub(crate) fn view(state: &VaultState, item: &ItemState) -> ItemView {
         .filter_map(|e| {
             e.value.as_text().map(|v| HistoryEntry {
                 value: v.to_string(),
-                set_ms: e.stamp.hlc.wall_ms,
+                set_ms: e.stamp.wall_ms(),
                 device: device_label(state, &e.stamp.author),
             })
         })
@@ -417,7 +417,7 @@ pub(crate) fn view(state: &VaultState, item: &ItemState) -> ItemView {
             let to_value = |e: &lp_core::materialize::FieldEntry| ConflictValue {
                 op: encode_op_ref(&e.stamp.op_ref()),
                 value: value_text(&e.value),
-                set_ms: e.stamp.hlc.wall_ms,
+                set_ms: e.stamp.wall_ms(),
                 device: device_label(state, &e.stamp.author),
             };
             Some(ConflictView {
@@ -446,8 +446,8 @@ pub(crate) fn view(state: &VaultState, item: &ItemState) -> ItemView {
         card,
         passkey,
         custom,
-        created_ms: item.created.hlc.wall_ms,
-        updated_ms: item.updated.hlc.wall_ms,
+        created_ms: item.created.wall_ms(),
+        updated_ms: item.updated.wall_ms(),
         updated_by: device_label(state, &item.updated.author),
         password_history,
         conflicts,

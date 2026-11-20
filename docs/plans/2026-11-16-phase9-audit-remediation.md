@@ -209,3 +209,7 @@ Test each supported browser available on the device. A browser that cannot provi
 - **L-4 and I-3 remain documented trust-model limits:** this plan does not claim protection against malware already running as the user or holding a paired-client secret.
 - **I-6 remains the existing documented port-matching policy.**
 - Fresh vault keys protect future vault data. Passwords and passkey private keys already copied by a compromised device require separate rotation or revocation at their websites; vault replacement cannot invalidate those copies.
+
+## Changes (2026-11-19)
+
+User decision for the 9.1 migration-required state: the new vault format does not exist until 9.2's first task, so every vault today, including ones this build creates, is legacy. The mechanism, the gates and their tests are built now, but they are active only for vaults whose stored format is older than the build's current format. The current format stays legacy until 9.2 introduces the new one, so nothing is blocked in normal use and no vault is labelled new-format; once 9.2 raises the current format, every legacy vault becomes migration-required. Tests force the state with a test-only override of the engine's current format. A vault whose stored format is newer than the build is refused for unlocking, writes and sync (downgrade protection). The broker and Android provider report both refusals with the existing `unsupported` error code; a dedicated wire code waits for the protocol upgrade in 9.3.

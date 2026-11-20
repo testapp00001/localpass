@@ -417,7 +417,11 @@ notification.
   plain JSON export (for moving to another password manager) leaves passkeys
   out: no other manager could use them, and a private key does not belong in an
   unencrypted file. Settings and `lp export --plain` tell you how many were left
-  out.
+  out. A backup made by this version keeps the whole vault: item ids, earlier
+  values and conflicting versions, the trash and deleted folders. Backups from
+  0.3.0 and earlier still restore, but they only ever held the current values
+  of the items outside the trash, so that history cannot be reconstructed from
+  them.
 - A thief who knows a device's master password can act as that device until
   you remove it (Devices → Remove). Other devices learn about the removal the
   next time they sync. Removing a device doesn't rotate the vault keys yet.

@@ -180,6 +180,11 @@ fn run_sync_once(dir: PathBuf, secret: Key32, timeout: Duration) -> String {
         if engine.status() == lp_engine::VaultStatus::NoVault {
             return "no vault yet".to_string();
         }
+        // A vault waiting for its format upgrade does not sync. A plain summary, not an error:
+        // the worker reports success and is not retried before its next periodic run.
+        if engine.format_state().is_some_and(|f| !f.is_current()) {
+            return "sync off: the vault needs an upgrade".to_string();
+        }
         match tokio::time::timeout(timeout, engine.sync_once(Duration::from_secs(4))).await {
             Ok(Ok(attempts)) => {
                 let ok = attempts.iter().filter(|a| a.result.is_ok()).count();

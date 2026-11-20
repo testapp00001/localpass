@@ -10,6 +10,9 @@ pub enum SyncError {
     NotMember,
     #[error("peer device has been revoked")]
     Revoked,
+    /// The other side speaks another sync/pairing protocol version or vault format.
+    #[error("{0}")]
+    Version(String),
     #[error("timed out")]
     Timeout,
     #[error("peer reported: {0}")]

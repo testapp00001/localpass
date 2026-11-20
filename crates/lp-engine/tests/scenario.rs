@@ -8,8 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lp_core::crypto::KdfParams;
+use lp_core::op::OpVersion;
 use lp_engine::{
-    Engine, EngineConfig, EngineError, FileSecretStore, ItemInput, ItemQuery, VaultStatus,
+    Engine, EngineConfig, EngineError, FileSecretStore, FormatState, ItemInput, ItemQuery,
+    VaultStatus,
 };
 use lp_sync::SyncError;
 use lp_sync::service::SyncConfig;
@@ -229,25 +231,17 @@ async fn phone_home_work_story() {
     );
 }
 
+/// Replaces `revoked_device_is_refused_everywhere`, which moved to the engine's legacy fixture
+/// tests (`format_tests::legacy_revoked_device_is_refused_everywhere`): in format 2 a device is
+/// removed by replacing the vault, so `revoke` refuses before anything is written and every
+/// device stays a member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revoked_device_is_refused_everywhere() {
-    let (pd, hd, wd) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
+async fn removing_a_device_is_refused_in_format_2() {
+    let (pd, wd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let phone = engine(pd.path());
     phone.create_vault("phone master pw", "Phone").unwrap();
+    assert_eq!(phone.op_version(), Some(OpVersion::V2));
     phone.start_sync().await.unwrap();
-    let home = engine(hd.path());
-    home.join(
-        &phone.invite_start().unwrap().code,
-        &[addr(&phone)],
-        "home master pw",
-        "Home",
-    )
-    .await
-    .unwrap();
     let work = engine(wd.path());
     work.join(
         &phone.invite_start().unwrap().code,
@@ -257,41 +251,113 @@ async fn revoked_device_is_refused_everywhere() {
     )
     .await
     .unwrap();
-    home.sync_with(addr(&phone).parse().unwrap(), false)
+    phone
+        .sync_with(addr(&work).parse().unwrap(), false)
         .await
         .unwrap();
 
-    // The work laptop is lost; the home laptop revokes it.
     let work_id = work.device_id().unwrap();
-    home.revoke(&work_id).unwrap();
-    let status = |e: &Engine| {
-        e.devices()
-            .unwrap()
-            .into_iter()
-            .find(|d| d.id == work_id)
-            .unwrap()
-            .status
-    };
-    assert_eq!(status(&home), "revoked");
-
-    // The revocation reaches the phone, which then refuses the work laptop too.
-    home.sync_with(addr(&phone).parse().unwrap(), false)
+    let devices = phone.devices().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().all(|d| d.status == "active" && !d.removable));
+    let before = phone.sync_status();
+    let err = phone.revoke(&work_id).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Unsupported(m) if m.contains("replacing the vault")),
+        "{err}"
+    );
+    // Refused even while locked, and for an unknown id: nothing is checked or written first.
+    phone.lock();
+    assert!(matches!(
+        phone.revoke(&work_id),
+        Err(EngineError::Unsupported(_))
+    ));
+    phone.unlock("phone master pw").unwrap();
+    assert_eq!(phone.sync_status().running, before.running);
+    // The work laptop is still a member and still syncs.
+    work.save_item(&login("After", "w", "after-pw-1")).unwrap();
+    work.sync_with(addr(&phone).parse().unwrap(), false)
         .await
         .unwrap();
-    assert_eq!(status(&phone), "revoked");
-    for target in [&phone, &home] {
-        let err = work
-            .sync_with(addr(target).parse().unwrap(), false)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                EngineError::Sync(SyncError::Remote(_) | SyncError::Revoked)
-            ),
-            "unexpected error: {err}"
-        );
+    assert!(titles(&phone).contains(&"After".to_string()));
+    assert!(
+        phone
+            .devices()
+            .unwrap()
+            .iter()
+            .all(|d| d.status == "active")
+    );
+}
+
+/// Format 2 end to end: create, pair over loopback (mDNS off), edit on both devices (also the
+/// same field concurrently and while one side is locked) and converge. Ordering follows the
+/// logical clock: an edit made after seeing the other device's edits wins on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn format_2_devices_pair_edit_and_converge() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = engine(pd.path());
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let laptop = engine(ld.path());
+    laptop
+        .join(
+            &phone.invite_start().unwrap().code,
+            &[addr(&phone)],
+            "laptop master pw",
+            "Laptop",
+        )
+        .await
+        .unwrap();
+    for e in [&phone, &laptop] {
+        assert_eq!(e.format_state(), Some(FormatState::Current));
+        assert_eq!(e.op_version(), Some(OpVersion::V2));
     }
+    let sync = |from: &Engine, to: &Engine| {
+        let (from, to_addr) = (from.clone(), addr(to));
+        async move {
+            from.sync_with(to_addr.parse().unwrap(), false)
+                .await
+                .unwrap()
+        }
+    };
+
+    let shared = phone.save_item(&login("Shared", "alice", "pw-0")).unwrap();
+    laptop
+        .save_item(&login("Laptop only", "bob", "pw-l"))
+        .unwrap();
+    sync(&laptop, &phone).await;
+    assert_eq!(titles(&phone), titles(&laptop));
+
+    // Many edits on the phone push its counter well ahead.
+    for i in 1..=5 {
+        update_password(&phone, &shared, &format!("phone-{i}"));
+    }
+    // The laptop receives them while locked (sync needs no vault key), unlocks and edits once:
+    // its edit was made after seeing the phone's, so it wins everywhere.
+    laptop.lock();
+    sync(&phone, &laptop).await;
+    laptop.unlock("laptop master pw").unwrap();
+    assert_eq!(laptop.get_item(&shared).unwrap().password, "phone-5");
+    update_password(&laptop, &shared, "laptop-final");
+    sync(&laptop, &phone).await;
+    for e in [&phone, &laptop] {
+        assert_eq!(e.get_item(&shared).unwrap().password, "laptop-final");
+    }
+
+    // Concurrent edits of the same field: both sides converge on one value and flag the other.
+    update_password(&phone, &shared, "phone-concurrent");
+    update_password(&laptop, &shared, "laptop-concurrent");
+    sync(&phone, &laptop).await;
+    sync(&laptop, &phone).await;
+    let (pv, lv) = (
+        phone.get_item(&shared).unwrap(),
+        laptop.get_item(&shared).unwrap(),
+    );
+    assert_eq!(pv.password, lv.password);
+    assert_eq!(pv.conflicts.len(), 1, "concurrent change must be flagged");
+    assert_eq!(lv.conflicts.len(), 1);
+    assert_eq!(titles(&phone), titles(&laptop));
+    assert_eq!(phone.devices().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

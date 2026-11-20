@@ -141,7 +141,7 @@ export function Devices() {
                 <span className="font-mono">{d.fingerprint}</span>
               </div>
             </div>
-            {!d.thisDevice && d.status === "active" && (
+            {d.removable && (
               <Button variant="ghost" onClick={() => revoke(d)} className="text-rose-600 dark:text-rose-400">
                 <Ban className="size-4" /> Remove
               </Button>
@@ -149,6 +149,12 @@ export function Devices() {
           </div>
         ))}
       </Card>
+
+      {others.some((d) => d.status === "active" && !d.removable) && (
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Removing a single device is not available for this vault yet. A lost device will be removed by replacing the vault, which a later version of LocalPass adds.
+        </p>
+      )}
 
       {others.length === 0 && (
         <p className="text-sm text-slate-500 dark:text-slate-400">

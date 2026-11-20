@@ -307,3 +307,18 @@ export function ErrorText({ children }: { children: ReactNode }) {
   if (!children) return null;
   return <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">{children}</p>;
 }
+
+/**
+ * Shown while the vault's format is not this version's (Phase 9.1): not dismissable, because the
+ * state lasts until the vault is upgraded (older format) or a newer LocalPass is installed.
+ */
+export function FormatNotice({ migrationRequired, unsupportedFormat }: { migrationRequired: boolean; unsupportedFormat: boolean }) {
+  if (!migrationRequired && !unsupportedFormat) return null;
+  return (
+    <p role="status" className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+      {unsupportedFormat
+        ? "This vault was made by a newer version of LocalPass. Install that version to open it."
+        : "This vault needs an upgrade. Until then it is read-only and sync is off; copying, filling, exporting and backups still work."}
+    </p>
+  );
+}
