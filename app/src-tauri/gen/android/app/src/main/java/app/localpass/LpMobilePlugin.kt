@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.util.Base64
+import androidx.activity.OnBackPressedCallback
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricPrompt
@@ -55,31 +56,76 @@ class TargetArgs {
 @TauriPlugin
 class LpMobilePlugin(private val activity: Activity) : Plugin(activity) {
     private val main = Handler(Looper.getMainLooper())
-    private var clearTask: Runnable? = null
+    private val clipboard get() = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private val clipChanged = ClipboardManager.OnPrimaryClipChangedListener { onClipChanged() }
+    private val focusChanged = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        // A clear that could not check the clipboard runs once LocalPass has the focus again. A
+        // moment later: the clipboard service may learn of the new focus after the window does.
+        val token = pendingClearToken
+        if (focused && token != null) main.postDelayed(clearTaskFor(token), 250)
+    }
 
     private companion object {
         const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+
+        // The clipboard state of the process (UI thread only), so it outlives a re-created activity.
+        /** The newest copy's token (see [ClipOwnership]); null once cleared or overwritten. */
+        var ownToken: String? = null
+
+        /** The copy whose clear (delay, lock, leaving) is waiting for the focus. */
+        var pendingClearToken: String? = null
+        var clearTask: Runnable? = null
     }
 
-    /** Copies a secret, hides it from clipboard previews, and clears it later. */
+    override fun load(webView: android.webkit.WebView) {
+        activity.runOnUiThread {
+            clipboard.addPrimaryClipChangedListener(clipChanged)
+            activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusChanged)
+            val mainActivity = activity as? MainActivity ?: return@runOnUiThread
+            val backDispatcher = mainActivity.onBackPressedDispatcher
+            backDispatcher.addCallback(mainActivity, object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    // Back can end the process. Check ownership while the activity still has focus.
+                    clearOwnClip()
+                    isEnabled = false
+                    try {
+                        backDispatcher.onBackPressed()
+                    } finally {
+                        isEnabled = true
+                    }
+                }
+            })
+        }
+    }
+
+    override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
+        // A finish that did not come through Back can still clear the clipboard if it is readable.
+        if (activity.isFinishing) clearOwnClip()
+        clipboard.removePrimaryClipChangedListener(clipChanged)
+        activity.window.decorView.viewTreeObserver.let { if (it.isAlive) it.removeOnWindowFocusChangeListener(focusChanged) }
+    }
+
+    /** Copies a secret, hides it from clipboard previews, and clears it later if it is still ours. */
     @Command
     fun copySensitive(invoke: Invoke) {
         val args = invoke.parseArgs(CopyArgs::class.java)
         // Rust calls this from a worker thread; clipboard and timers belong on the UI thread.
         activity.runOnUiThread {
             try {
-                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("LocalPass", args.text)
+                val token = ClipOwnership.newToken()
+                val clip = ClipData.newPlainText(ClipOwnership.LABEL, args.text)
                 clip.description.extras = PersistableBundle().apply {
                     val key = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE else "android.content.extra.IS_SENSITIVE"
                     putBoolean(key, true)
+                    putString(ClipOwnership.TOKEN_EXTRA, token)
                 }
-                cm.setPrimaryClip(clip)
+                clipboard.setPrimaryClip(clip)
+                ownToken = token
+                pendingClearToken = null
                 clearTask?.let { main.removeCallbacks(it) }
+                clearTask = null
                 if (args.clearAfterMs > 0) {
-                    val task = Runnable {
-                        if (Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(ClipData.newPlainText("", ""))
-                    }
+                    val task = clearTaskFor(token)
                     clearTask = task
                     main.postDelayed(task, args.clearAfterMs)
                 }
@@ -88,6 +134,69 @@ class LpMobilePlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject(e.message ?: "Could not copy")
             }
         }
+    }
+
+    /**
+     * On lock (Rust `clipboard::clear_ours_now`): clears the newest copy if the clipboard still holds
+     * it. Answers `result`: "cleared", "notOurs" (something else is there, left alone), "waiting"
+     * (cannot be read now; checked again when LocalPass has the focus) or "nothing".
+     */
+    @Command
+    fun clearIfOurs(invoke: Invoke) {
+        activity.runOnUiThread {
+            val result = when (clearOwnClip()) {
+                ClipOwnership.Action.CLEAR -> "cleared"
+                ClipOwnership.Action.FORGET -> "notOurs"
+                ClipOwnership.Action.WAIT -> "waiting"
+                ClipOwnership.Action.NOTHING -> "nothing"
+            }
+            invoke.resolve(JSObject().put("result", result))
+        }
+    }
+
+    /** What the clipboard shows now; null when Android does not let LocalPass read it, or it is empty. */
+    private fun seen(): ClipOwnership.Seen? {
+        // Android 10+: only the app with the focus may read (the description too).
+        if (Build.VERSION.SDK_INT >= 29 && !activity.hasWindowFocus()) return null
+        val description = try {
+            clipboard.primaryClipDescription
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return ClipOwnership.Seen(description.label, description.extras?.getString(ClipOwnership.TOKEN_EXTRA))
+    }
+
+    private fun clearTaskFor(token: String) =
+        ClipOwnership.deferredClear(token, { ownToken }) { clearOwnClip() }
+
+    /** UI thread. */
+    private fun clearOwnClip(): ClipOwnership.Action {
+        val action = ClipOwnership.decide(ownToken, seen())
+        when (action) {
+            ClipOwnership.Action.CLEAR -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip() else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                } catch (e: Exception) {
+                    // Left as it is; nothing else to try.
+                }
+                forgetClip()
+            }
+            ClipOwnership.Action.FORGET, ClipOwnership.Action.NOTHING -> forgetClip()
+            ClipOwnership.Action.WAIT -> pendingClearToken = ownToken
+        }
+        return action
+    }
+
+    /** Something was copied (Android tells only while LocalPass may read): ours may be gone. */
+    private fun onClipChanged() {
+        if (ClipOwnership.onChanged(ownToken, seen()) == ClipOwnership.Action.FORGET) forgetClip()
+    }
+
+    private fun forgetClip() {
+        ownToken = null
+        pendingClearToken = null
+        clearTask?.let { main.removeCallbacks(it) }
+        clearTask = null
     }
 
     /**

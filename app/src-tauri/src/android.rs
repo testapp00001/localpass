@@ -136,6 +136,29 @@ pub extern "system" fn Java_app_localpass_NativeBridge_onAppForeground(
     }
 }
 
+/// The screen went off (Kotlin `ScreenOffLock`): the phone was put away, went to sleep or shows its
+/// lock screen. Like the desktop's screen lock and sleep (L-8) this locks an unlocked vault, also
+/// with "Lock after inactivity: Never", for the UI and for the credential services alike. The call
+/// comes on the main thread and `lock` may wait for an unlock in progress, so it locks on a thread
+/// of its own. The UI's status event then clears a copied secret if it is still ours (L-16).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_localpass_NativeBridge_onScreenOff(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let Some(engine) = ENGINE.get().cloned() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let unlocked = engine.status() == lp_engine::VaultStatus::Unlocked;
+        let event = crate::autolock::SessionEvent::Locked;
+        if crate::autolock::lock_for(event, unlocked, 0, Duration::ZERO) {
+            tracing::info!("locking: the screen went off");
+            engine.lock();
+        }
+    });
+}
+
 /// One background round. Reuses the UI's engine if this process has one,
 /// otherwise opens the vault (locked) just for this sync.
 #[unsafe(no_mangle)]

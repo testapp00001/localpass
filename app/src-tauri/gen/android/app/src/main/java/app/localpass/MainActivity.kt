@@ -36,6 +36,7 @@ class MainActivity : TauriActivity() {
       android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
     requestLocalNetworkAccess()
     SyncWorker.schedulePeriodic(this)
+    ScreenOffLock.register(this)
     ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
       override fun onStart(owner: LifecycleOwner) = NativeBridge.onAppForeground()
 

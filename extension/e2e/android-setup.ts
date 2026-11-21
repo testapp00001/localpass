@@ -114,13 +114,13 @@ try {
   const page = await waitFor(/Preferred service|autofill service/i, 10000);
   check("Android's own page for choosing the service opens", !!page, labels().slice(0, 8).join(" | "));
   const chooser = !!find(/^Preferred service$/);
-  if (chooser) tapNode(await waitFor(/^LocalPass$/, 5000));
+  if (chooser) tapNode(await waitFor(/^LocalPass( Audit)?$/, 5000));
   // Backing out of the confirmation changes nothing.
   const cancel = await waitFor(/^Cancel$/, 8000).catch(() => undefined);
   if (cancel) tapNode(cancel);
   await sleep(1500);
   check("cancelling keeps autofill off", secure("autofill_service") === "null", secure("autofill_service"));
-  if (chooser) tapNode(await waitFor(/^LocalPass$/, 5000));
+  if (chooser) tapNode(await waitFor(/^LocalPass( Audit)?$/, 5000));
   tapNode(await waitFor(chooser ? /^Change$/ : /^OK$/i, 8000));
   await sleep(1500);
   check("confirming makes LocalPass the autofill service", secure("autofill_service") === AUTOFILL, secure("autofill_service"));

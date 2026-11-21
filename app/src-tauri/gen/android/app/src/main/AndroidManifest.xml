@@ -24,10 +24,15 @@
         </intent>
     </queries>
 
-    <!-- allowBackup=false: never let Android copy the vault to cloud backups. -->
+    <!-- No Android backup of any app data (I-2). Up to Android 11, allowBackup=false turns off cloud
+         backup and device-to-device transfer, and fullBackupContent=false (no rules file) means
+         "no full backup content" as well. From Android 12 on, for this target SDK, allowBackup=false
+         no longer stops device-to-device transfer: dataExtractionRules excludes every domain from
+         cloud backup and device transfer. Checked by BackupRulesTest. -->
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="${localpassLabel}"
         android:theme="@style/Theme.localpass"

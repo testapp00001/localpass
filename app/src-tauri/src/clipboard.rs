@@ -3,7 +3,8 @@
 //! (KDE Klipper and others) honour. It's cleared after a delay, on lock and on quit, each time
 //! only if the clipboard still holds exactly what LocalPass put there (L-16).
 
-// Android and iOS copy through their own plugin: the "still ours" check is desktop only.
+// Android and iOS copy through their own plugin: the keyed-hash check below is desktop only. On
+// Android the Kotlin plugin decides "still ours" by a per-copy token (`ClipOwnership.kt`).
 #![cfg_attr(not(desktop), allow(dead_code))]
 
 use std::sync::Mutex;
@@ -127,10 +128,35 @@ pub fn clear_ours_now() -> bool {
     cleared
 }
 
-/// Android's sensitive clipboard is cleared by the Kotlin plugin after the delay. Rust cannot read
-/// the clipboard there to check that it still holds our value, so nothing is cleared on lock or
-/// quit from here (see the Phase 9 handoff, 9.3a).
-#[cfg(not(desktop))]
+/// The app handle of the copy, so a lock can reach the Kotlin plugin; set by the first copy (no copy,
+/// nothing to clear).
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// On lock (and quit): asks the Kotlin plugin to clear the newest copy if the clipboard still holds
+/// it (`LpMobilePlugin.clearIfOurs`, rule in `ClipOwnership.kt`). Android lets only the app with
+/// the focus read the clipboard, so in the background the plugin waits and checks when LocalPass
+/// has the focus again. The plugin call blocks until the UI thread answers, so it runs on a thread
+/// of its own; the answer is only logged, and this returns false.
+#[cfg(target_os = "android")]
+pub fn clear_ours_now() -> bool {
+    use tauri::Manager;
+    let Some(app) = ANDROID_APP.get().cloned() else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        match app
+            .state::<crate::mobile::MobileBridge<tauri::Wry>>()
+            .clear_if_ours()
+        {
+            Ok(result) => tracing::info!(%result, "clipboard check on lock"),
+            Err(e) => tracing::warn!(error = %e, "clipboard check on lock failed"),
+        }
+    });
+    false
+}
+
+#[cfg(target_os = "ios")]
 pub fn clear_ours_now() -> bool {
     false
 }
@@ -246,8 +272,9 @@ pub fn copy_secret(
 ) -> Result<(), String> {
     use tauri::Manager;
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    // The Kotlin plugin clears after the delay. Rust cannot read the clipboard here to tell
-    // whether it still holds this value, so nothing is remembered for lock or quit (L-16).
+    // The Kotlin plugin remembers this copy's token and clears it after the delay, on lock (through
+    // `clear_ours_now`) and on leaving with Back, each time only if it is still on the clipboard.
+    let _ = ANDROID_APP.set(app.clone());
     app.state::<crate::mobile::MobileBridge<tauri::Wry>>()
         .copy_sensitive(&text, clear_after.as_millis() as u64)
 }

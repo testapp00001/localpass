@@ -1,5 +1,5 @@
 //! When the vault locks by itself: after a time without activity, and (desktop) when the session
-//! is locked or the computer goes to sleep. The decisions are pure functions so they can be
+//! is locked or the computer goes to sleep, (Android) when the screen goes off. The decisions are pure functions so they can be
 //! tested without a clock, a window or a vault.
 //!
 //! Idle time is measured with two clocks. The monotonic clock (`Instant`) cannot be set by the
@@ -73,12 +73,12 @@ pub fn idle_limit_passed(minutes: u32, idle: Duration) -> bool {
     minutes != 0 && idle >= Duration::from_secs(u64::from(minutes) * 60)
 }
 
-/// Something the session or the power manager told us (desktop).
+/// Something the session or the power manager told us (desktop), or the screen going off (Android).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub enum SessionEvent {
     /// The screen was locked (Windows: session lock, also on a user switch; Linux: logind
-    /// `Lock` or `LockedHint`).
+    /// `Lock` or `LockedHint`; Android: the screen went off, `android.rs` `onScreenOff`).
     Locked,
     /// The computer is about to sleep or hibernate.
     Suspending,
@@ -90,7 +90,10 @@ pub enum SessionEvent {
 /// vault, also with "Lock after inactivity: Never": that setting is about inactivity only, and a
 /// sleeping or locked computer is out of the user's hands. On waking up the vault locks when
 /// the idle time (which counts the sleep) passed the limit, in case the sleep was not reported.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "android")),
+    allow(dead_code)
+)]
 pub fn lock_for(event: SessionEvent, unlocked: bool, minutes: u32, idle: Duration) -> bool {
     unlocked
         && match event {

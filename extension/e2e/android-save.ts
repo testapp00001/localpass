@@ -92,6 +92,15 @@ try {
     await enabling;
   }
   check("fingerprint unlock is on", await quick());
+  // The app's unlock screen starts its own fingerprint prompt when it first shows a locked vault;
+  // the unlock above went past it, and Android does not always close it when Chrome comes to the
+  // front (seen after a fresh install), so it would cover Chrome's menu. Close it here.
+  await inApp(async () => {
+    if (find(/^Unlock LocalPass$/) && find(/^Use master password$/)) {
+      key("KEYCODE_BACK");
+      await sleep(1000);
+    }
+  });
   const fingerprint = async (prompt: string) => {
     await waitFor(prompt, 20000);
     await sleep(1200);

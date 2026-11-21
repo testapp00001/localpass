@@ -29,6 +29,8 @@ internal object LpProvider {
             // Android's key store is not answering; the vault is untouched and the request can be repeated.
             return Reply(JSONObject().put("error", JSONObject().put("code", "keyStoreUnavailable").put("message", e.message)))
         }
+        // The services may unlock the vault without the app's screen: the screen going off locks it too.
+        ScreenOffLock.register(context)
         val reply = NativeBridge.credentialCall(context.filesDir.absolutePath, secret, request.toString())
         return Reply(JSONObject(reply))
     }

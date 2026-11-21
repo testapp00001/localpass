@@ -187,7 +187,7 @@ if (import.meta.main) {
     await fresh();
     await page.click("#register");
     const createSheet = (await waitFor(/Create passkey to sign in/, 20000)).text;
-    check("the system asks where to save the passkey, and LocalPass is offered", !!find("LocalPass") && !!find(/alice/), createSheet);
+    check("the system asks where to save the passkey, and LocalPass is offered", !!find(/^LocalPass( Audit)?$/) && !!find(/alice/), createSheet);
     await tap("Continue");
     // A passkey left in the vault by an earlier run is not known to this new site: LocalPass asks before replacing it.
     const first = await waitFor(/^Create a passkey for |^Replace your passkey\?$/, 20000);
