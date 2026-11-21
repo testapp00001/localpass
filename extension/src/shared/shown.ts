@@ -31,14 +31,11 @@ export function describePasskey(c: PasskeyCandidate): { label: string; sub: stri
 }
 
 /**
- * How a captured sign-in is offered: a new login, or a new password for a login that is saved
- * already (the app said so; it still asks "Replace?" itself before it changes anything).
+ * How a captured sign-in is offered: always the same, whether the login is new, saved already or a changed password
+ * (L-14, 9.4b-1: nothing is asked of the app before the user's Save). What saving did is told after it (`saveMessage`);
+ * the app asks "Replace?" itself before it changes a saved password.
  */
-export function saveOffer(update: boolean): { question: string; button: string; failed: string } {
-  return update
-    ? { question: "Update the saved password in LocalPass?", button: "Update", failed: "Could not update the password." }
-    : { question: "Save this login to LocalPass?", button: "Save", failed: "Could not save the login." };
-}
+export const SAVE_OFFER = { question: "Save this login to LocalPass?", button: "Save", failed: "Could not save the login." } as const;
 
 /** What the save offer says once the app has answered. */
 export function saveMessage(outcome: SaveOutcome): string {

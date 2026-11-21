@@ -90,14 +90,14 @@ export interface SavedLogin {
 }
 
 /**
- * The app's answer to `checkLogin` for a vault holding `saved`, compared the way
- * `Engine::plan_save_login` compares (user names trimmed, ASCII letters in any case; the site here
- * is the exact origin, which is enough for these tests).
+ * The app's answer to `saveLogin` for a vault holding `saved`, compared the way `Engine::plan_save_login` compares
+ * (user names trimmed, ASCII letters in any case; the site here is the exact origin, which is enough for these tests).
+ * The app's own "Replace?" for an update is taken as answered yes.
  */
-export function checkLoginAnswer(saved: SavedLogin[]) {
+export function saveLoginAnswer(saved: SavedLogin[]) {
   const norm = (u: string) => u.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
   return (request: Json) => {
     const same = saved.find((s) => s.origin === request.origin && norm(s.username) === norm(String(request.username)));
-    return { status: !same ? "new" : same.password === request.password ? "unchanged" : "update" };
+    return { id: "item-1", status: !same ? "created" : same.password === request.password ? "unchanged" : "updated" };
   };
 }

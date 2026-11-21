@@ -11,7 +11,7 @@ import { FakePort, installChrome, installWindows, sleep, until } from "./chrome"
 const EXT = "khlgdnhadbjfghhonaohnhdmedgnenlc";
 const ORIGIN = "https://login.example.com";
 const FILL = { id: "i1", username: "alice", password: "s3cret", totpCode: null };
-const asker = (extra: Partial<{ tabId: number; frameId: number; origin: string }> = {}) => ({ tabId: 7, frameId: 0, origin: ORIGIN, ...extra });
+const asker = (extra: Partial<{ tabId: number; frameId: number; origin: string; documentId: string }> = {}) => ({ tabId: 7, frameId: 0, origin: ORIGIN, ...extra });
 
 const CREATE: DecisionRequest = {
   decision: "passkeyCreate",
@@ -31,6 +31,10 @@ let calls: { op: string; params: Record<string, unknown> }[];
 let calledDeps: string[];
 let pending: PendingSaveInfo | null;
 let failWith: BrokerError | null;
+/** What the app's save does (`savePending`'s outcome). */
+let saveStatus: "created" | "updated" | "unchanged" | "declined";
+/** Where the fills were remembered (L-13: the asking frame's origin and document). */
+let fillTargets: unknown[];
 /** When set, requests to the app wait for it. */
 let gate: Promise<void> | null;
 let decisions: Decisions;
@@ -41,6 +45,8 @@ beforeEach(() => {
   calls = [];
   calledDeps = [];
   failWith = null;
+  saveStatus = "created";
+  fillTargets = [];
   gate = null;
   pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
   const deps: Deps = {
@@ -53,7 +59,7 @@ beforeEach(() => {
       return { credentialId: "cred", authData: "a", signature: "s", userHandle: "u" } as T;
     },
     findLogins: async (origin) => (calledDeps.push(`findLogins:${origin}`), { status: "ok", logins: [] }),
-    rememberFill: async (tabId) => void calledDeps.push(`rememberFill:${tabId}`),
+    rememberFill: async (tabId, _fill, target) => void (calledDeps.push(`rememberFill:${tabId}`), fillTargets.push(target)),
     pendingInfo: async (_tab, id) => (pending && pending.id === id ? pending : null),
     markOffered: async (tab, id, decisionId) => {
       calledDeps.push(`offered:${tab}:${id}`);
@@ -63,7 +69,7 @@ beforeEach(() => {
       calledDeps.push(`save:${tab}:${id}`);
       await gate;
       if (failWith) throw failWith;
-      return { id: "item", status: "created" as const };
+      return { id: "item", status: saveStatus };
     },
     dismissPending: async (tab, id, never) => void calledDeps.push(`dismiss:${tab}:${id}:${never}`),
   };
@@ -227,7 +233,7 @@ describe("answers", () => {
   });
 
   test("fill: the password goes to the asking page, never to the window", async () => {
-    const { outcome, id, windowId } = await open({ decision: "chooseLogin" });
+    const { outcome, id, windowId } = await open({ decision: "chooseLogin" }, asker({ documentId: "doc-1" }));
     const sender = page(id, windowId);
     expect(await decisions.logins(sender, id)).toEqual({ status: "ok", logins: [] });
     expect(calledDeps).toContain(`findLogins:${ORIGIN}`);
@@ -235,6 +241,8 @@ describe("answers", () => {
     expect(JSON.stringify(done)).not.toContain("s3cret");
     expect(calls[0]).toMatchObject({ op: "fillLogin", params: { itemId: "i1", origin: ORIGIN, force: false } });
     expect(calledDeps).toContain("rememberFill:7");
+    // Remembered for the asking frame's site and document only (L-13).
+    expect(fillTargets).toEqual([{ origin: ORIGIN, documentId: "doc-1" }]);
     expect(await outcome).toEqual({ fill: FILL });
   });
 
@@ -250,14 +258,26 @@ describe("answers", () => {
     await until(() => windows.removed.includes(windowId), 3000, "the window to close");
   });
 
-  test("save: the window learns whether the capture is a new login or a changed password (8.2)", async () => {
-    const first = await open({ decision: "saveLogin", id: "p1" });
-    expect((await decisions.info(page(first.id, first.windowId), first.id)) as unknown).toMatchObject({ decision: "saveLogin", update: false });
-    pending = { id: "p2", origin: ORIGIN, username: "alice", update: true, expiresAt: Date.now() + 120_000 };
-    const second = await open({ decision: "saveLogin", id: "p2" });
-    const info = (await decisions.info(page(second.id, second.windowId), second.id)) as unknown as Record<string, unknown>;
-    expect(info).toMatchObject({ decision: "saveLogin", username: "alice", update: true });
+  test("save: the window learns only who and where, never whether the login is saved already (L-14, 9.4b-1)", async () => {
+    const { id, windowId } = await open({ decision: "saveLogin", id: "p1" });
+    const info = (await decisions.info(page(id, windowId), id)) as unknown as Record<string, unknown>;
+    expect(info).toMatchObject({ decision: "saveLogin", username: "alice" });
+    expect("update" in info).toBe(false);
     expect(JSON.stringify(info)).not.toContain("password\":");
+  });
+
+  test("save: after Save the window says what the app did (already saved, updated)", async () => {
+    for (const [status, message] of [
+      ["unchanged", "Already saved."],
+      ["updated", "Password updated in LocalPass."],
+    ] as const) {
+      saveStatus = status;
+      pending = { id: `p-${status}`, origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+      const { outcome, id, windowId } = await open({ decision: "saveLogin", id: pending.id });
+      expect(await decisions.answer(page(id, windowId), id, { action: "save" })).toEqual({ message });
+      expect(await outcome).toMatchObject({ status });
+      await until(() => windows.removed.includes(windowId), 3000, "the window to close");
+    }
   });
 
   test("fallback hands the request back to the browser", async () => {

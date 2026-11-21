@@ -12,7 +12,7 @@ import { displayText } from "../shared/limits";
 import type { DecisionAnswer, DecisionDone, DecisionInfo, FindLoginsReply, PanelNote, Reply, ToBackground } from "../shared/messages";
 import { userCheckName } from "../shared/platform";
 import { BrokerError, type PasskeyCandidate } from "../shared/protocol";
-import { createDialogLines, describePasskey, saveOffer } from "../shared/shown";
+import { SAVE_OFFER, createDialogLines, describePasskey } from "../shared/shown";
 import { timing } from "./timing";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -310,7 +310,7 @@ async function choosePasskey(info: Extract<DecisionInfo, { decision: "passkeyGet
 }
 
 function saveLogin(info: Extract<DecisionInfo, { decision: "saveLogin" }>) {
-  const offer = saveOffer(!!info.update);
+  const offer = SAVE_OFFER;
   show(
     [offer.question, `${displayText(info.username, 60) || "(no username)"} on ${displayText(info.host, 80)}`, ...failedLines(info)],
     [

@@ -6,7 +6,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { type FakeChrome, FakePort, type Json, installChrome, installToolbar, installWindows, sleep, until } from "./chrome";
-import { AppError, type SavedLogin, checkLoginAnswer, honestApp, seedCredentials } from "./fakeapp";
+import { AppError, type SavedLogin, honestApp, saveLoginAnswer, seedCredentials } from "./fakeapp";
 
 const EXT = "khlgdnhadbjfghhonaohnhdmedgnenlc";
 const FILL = { id: "i1", username: "alice", password: "pw", totpCode: null };
@@ -63,15 +63,15 @@ const popup = { id: EXT, url: `chrome-extension://${EXT}/popup.html` };
 const page = (url = "https://a.example/login", tabId = 7) => ({ id: EXT, url, origin: new URL(url).origin, frameId: 0, tab: { id: tabId, url } });
 
 /**
- * What the top page learns from `pendingSave` (only the id, 8.3b), with what the worker keeps for the panel
- * (user name, update) read from session storage, so the 8.2 rules can still be checked.
+ * What the top page learns from `pendingSave` (only the id, 8.3b), with the user name the worker keeps for the panel
+ * read from session storage, so the rules can still be checked.
  */
-async function offer(sender: ReturnType<typeof page> = page()): Promise<{ id: string; username: unknown; update: true | undefined } | null> {
+async function offer(sender: ReturnType<typeof page> = page()): Promise<{ id: string; username: unknown } | null> {
   const reply = await call({ kind: "pendingSave" }, sender);
   if (!reply.data) return null;
   expect(Object.keys(reply.data)).toEqual(["id"]);
   const stored = fake.session.data[`pending:${sender.tab.id}`] as Record<string, unknown> | undefined;
-  return { id: reply.data.id, username: stored?.username, update: stored?.update ? true : undefined };
+  return { id: reply.data.id, username: stored?.username };
 }
 
 /** A login filled through the popup into tab `tabId` at `url` (what the worker remembers, so the sign-in after it is not offered). */
@@ -506,16 +506,18 @@ describe("answers for pages", () => {
   });
 });
 
-// ---- 8.2: a save is offered only for a new login or a changed password ----
+// ---- saving: what LocalPass filled is not offered (8.2, L-13), everything else is offered alike (L-14) ----
 
-/** The app with these logins saved: `checkLogin` answers from them, fills give FILL. */
+/** The app with these logins saved: `saveLogin` answers from them (created, updated, unchanged), fills give FILL. */
 function savedLogins(saved: SavedLogin[]) {
-  const check = checkLoginAnswer(saved);
-  return (request: Json) => (request.op === "fillLogin" ? FILL : request.op === "checkLogin" ? check(request) : {});
+  const save = saveLoginAnswer(saved);
+  return (request: Json) => (request.op === "fillLogin" ? FILL : request.op === "saveLogin" ? save(request) : {});
 }
 
 const pendingKeys = () => Object.keys(fake.session.data).filter((k) => k.startsWith("pending:"));
 const checks = () => requests.filter((r) => r.op === "checkLogin");
+/** A content script's frame in the document `documentId` (Chrome reports it; Firefox does not). */
+const inDocument = (documentId: string, url = "https://a.example/login", tabId = 7) => ({ ...page(url, tabId), documentId });
 
 describe("a sign-in LocalPass filled is not offered (8.2)", () => {
   async function filled(sender = page("https://a.example/login")) {
@@ -555,6 +557,117 @@ describe("a sign-in LocalPass filled is not offered (8.2)", () => {
     await call({ kind: "capture", username: "", password: "pw" }, page("https://a.example/login", 7));
     await call({ kind: "capture", username: "Alice", password: "pw" }, page("https://a.example/login", 7));
     expect(pendingKeys()).toEqual([]);
+  });
+});
+
+describe("a remembered fill is bound to its site, document and lifetime (L-13, 9.4b-1)", () => {
+  const fills = () => boot((request) => (request.op === "fillLogin" ? FILL : new AppError("unsupported", "unknown request")));
+  /** The browser reports a navigation of tab 7 to `url`. */
+  const navigate = (url: string, tabId = 7) => {
+    fake.tabs = [{ id: tabId, url }];
+    for (const f of fake.tabUpdated) f(tabId, { url, status: "loading" });
+  };
+
+  test("a fill on site A, then the same tab on site B: B's sign-in with that password is offered, and A's fill is forgotten", async () => {
+    await fills();
+    await filledFromPopup("https://a.example/login");
+    expect(fake.session.data["filled:7"]).toBeDefined();
+    navigate("https://b.example/login");
+    await until(() => fake.session.data["filled:7"] === undefined);
+    for (const username of ["alice", ""]) {
+      await call({ kind: "capture", username, password: "pw" }, page("https://b.example/login"));
+      expect((await offer(page("https://b.example/login"))), username).toMatchObject({ username });
+    }
+    // Back on A: the fill was forgotten, so A's sign-in is offered too.
+    await call({ kind: "capture", username: "alice", password: "pw" }, page("https://a.example/login"));
+    expect((await offer(page()))).toMatchObject({ username: "alice" });
+  });
+
+  test("a capture from site B that arrives before the browser reports the navigation is never compared with A's fill", async () => {
+    await fills();
+    await filledFromPopup("https://a.example/login");
+    // The tab already shows B, the remembered fill is still there: B's own frame origin is what counts.
+    await call({ kind: "capture", username: "", password: "pw" }, page("https://b.example/login"));
+    expect((await offer(page("https://b.example/login")))).toMatchObject({ username: "" });
+    // A's own filled page, a moment later, is still recognised: B's capture stays the one offered.
+    await call({ kind: "capture", username: "alice", password: "pw" }, page("https://a.example/login"));
+    expect(fake.session.data["pending:7"]).toMatchObject({ origin: "https://b.example", username: "" });
+  });
+
+  test("another address of the same site keeps the fill (a redirect or the next step of a sign-in)", async () => {
+    await fills();
+    await filledFromPopup("https://a.example/login");
+    navigate("https://a.example/challenge");
+    await sleep(10);
+    await call({ kind: "capture", username: "", password: "pw" }, page("https://a.example/challenge"));
+    expect(pendingKeys()).toEqual([]);
+  });
+
+  test("after its lifetime (3 minutes) the sign-in on site A is offered, and the record is gone", async () => {
+    await fills();
+    await filledFromPopup("https://a.example/login");
+    (fake.session.data["filled:7"] as { at: number }).at -= 3 * 60_000 + 1000;
+    await call({ kind: "capture", username: "alice", password: "pw" }, page());
+    expect((await offer(page()))).toMatchObject({ username: "alice" });
+    expect(fake.session.data["filled:7"]).toBeUndefined();
+    // Just inside the lifetime it is still dropped.
+    delete fake.session.data["pending:7"];
+    await filledFromPopup("https://a.example/login");
+    (fake.session.data["filled:7"] as { at: number }).at -= 3 * 60_000 - 5000;
+    await call({ kind: "capture", username: "alice", password: "pw" }, page());
+    expect(pendingKeys()).toEqual([]);
+  });
+
+  test("Chrome: only the very document that was filled; another document of the site with a user name is offered", async () => {
+    await fills();
+    documents((tab) => inDocument("doc-1", tab.url, tab.id));
+    fake.tabs = [{ id: 7, url: "https://a.example/login" }];
+    expect((await call({ kind: "fillTab", tabId: 7, itemId: "i1", force: false }, popup)).ok).toBe(true);
+    expect(fake.session.data["filled:7"]).toMatchObject({ origin: "https://a.example", documentId: "doc-1" });
+    // The filled document's sign-in is dropped.
+    await call({ kind: "capture", username: "alice", password: "pw" }, inDocument("doc-1"));
+    expect(pendingKeys()).toEqual([]);
+    // A password-only step on the next page of the same site still is (the account was the step before's).
+    await call({ kind: "capture", username: "", password: "pw" }, inDocument("doc-2", "https://a.example/challenge"));
+    expect(pendingKeys()).toEqual([]);
+    // Another document of the site with a user name and that password: offered. So is one with no document id.
+    await call({ kind: "capture", username: "alice", password: "pw" }, inDocument("doc-2"));
+    expect((await offer(inDocument("doc-2")))).toMatchObject({ username: "alice" });
+    await call({ kind: "capture", username: "alice", password: "pw" }, page());
+    expect((await offer(page()))).toMatchObject({ username: "alice" });
+  });
+
+  test("a fill picked in the decision panel is remembered for the asking frame's site and document", async () => {
+    await fills();
+    const windows = installWindows();
+    const sender = inDocument("doc-9");
+    fake.tabs = [{ id: 7, url: "https://a.example/login", windowId: 1, active: true } as never];
+    const outcome = call({ kind: "decide", ref: "r", request: { decision: "chooseLogin" } }, sender);
+    await until(() => windows.created.length === 1);
+    const w = windows.created[0]!;
+    const decision = new URL(w.url).searchParams.get("id")!;
+    const answer = await call({ kind: "decisionAnswer", id: decision, answer: { action: "fill", itemId: "i1" } }, { id: EXT, url: w.url, tab: { id: 1, windowId: w.windowId } });
+    expect(answer.ok).toBe(true);
+    expect((await outcome).data).toEqual({ fill: FILL });
+    expect(fake.session.data["filled:7"]).toMatchObject({ origin: "https://a.example", documentId: "doc-9" });
+    await call({ kind: "capture", username: "alice", password: "pw" }, sender);
+    expect(pendingKeys()).toEqual([]);
+  });
+
+  test("the record holds no password and no plain hash: an HMAC under a random key of its own", async () => {
+    await fills();
+    await filledFromPopup("https://a.example/login");
+    const first = { ...(fake.session.data["filled:7"] as Record<string, unknown>) };
+    const plainHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("pw")));
+    const hex = Array.from(plainHash, (b) => b.toString(16).padStart(2, "0")).join("");
+    const text = JSON.stringify(first);
+    expect(text).not.toContain('"pw"');
+    expect(text).not.toContain(hex);
+    expect(Object.keys(first).sort()).toEqual(["at", "key", "mac", "origin", "username"]);
+    await filledFromPopup("https://a.example/login");
+    const second = fake.session.data["filled:7"] as Record<string, unknown>;
+    expect(second.key).not.toBe(first.key);
+    expect(second.mac).not.toBe(first.mac);
   });
 });
 
@@ -600,8 +713,15 @@ describe("the account name of a two-step sign-in (8.2)", () => {
   });
 });
 
-describe("asking the app before offering (8.2)", () => {
+describe("no answer from the app before the user's Save (L-14, 9.4b-1)", () => {
   const SAVED = [{ origin: "https://a.example", username: "Alice", password: "old-pw" }];
+  /** A new login, the saved one unchanged, a changed password, and a page's guesses (also with the user's click). */
+  const CASES = [
+    { what: "new", username: "bob", password: "pw" },
+    { what: "unchanged", username: " alice", password: "old-pw" },
+    { what: "update", username: "alice", password: "new-pw" },
+    { what: "guess", username: "alice", password: "guess-1" },
+  ];
 
   async function connected(answer: (request: Json) => unknown) {
     await boot(answer);
@@ -612,112 +732,97 @@ describe("asking the app before offering (8.2)", () => {
     await sleep(10);
   }
 
-  test("a login typed by hand that is saved already is dropped without an offer", async () => {
-    await connected(savedLogins(SAVED));
-    await call({ kind: "capture", username: " alice", password: "old-pw", byUser: true }, page());
-    expect((await offer(page()))).toBeNull();
-    expect(checks()).toEqual([expect.objectContaining({ origin: "https://a.example", username: " alice", password: "old-pw" })]);
-    expect(pendingKeys()).toEqual([]);
-  });
+  /** What the page, its content script and the panel learn before Save, with the app's requests while it happened. */
+  async function preConsent(username: string, password: string, byUser: unknown) {
+    const before = requests.length;
+    const capture = await call({ kind: "capture", username, password, byUser }, page());
+    const start = Date.now();
+    const replies = [await call({ kind: "pendingSave" }, page()), await call({ kind: "pendingSave" }, page("https://a.example/home"))];
+    const took = Date.now() - start;
+    const stored = fake.session.data["pending:7"] as Record<string, unknown>;
+    return {
+      capture,
+      // The id is random per capture; its shape is what a page sees.
+      replies: replies.map((r) => ({ ok: r.ok, keys: Object.keys(r.data ?? {}), id: typeof r.data?.id })),
+      stored: Object.keys(stored ?? {}).sort(),
+      asked: requests.slice(before),
+      took,
+    };
+  }
 
-  test("a changed password is offered as an update, a new login as a save, and the app is asked once per capture", async () => {
-    await connected(savedLogins(SAVED));
-    await call({ kind: "capture", username: "alice", password: "new-pw", byUser: true }, page());
-    expect((await offer(page()))).toMatchObject({ username: "alice", update: true });
-    expect((await offer(page()))).toMatchObject({ update: true });
-    expect(checks()).toHaveLength(1);
-    await call({ kind: "capture", username: "bob", password: "pw", byUser: true }, page());
-    const offered = (await offer(page()))!;
-    expect(offered).toMatchObject({ username: "bob" });
-    expect(offered.update).toBeUndefined();
-  });
-
-  test("locked, an older app, or no answer: offered as before", async () => {
-    for (const answer of [new AppError("locked", "The vault is locked"), new AppError("unsupported", "unknown request: checkLogin"), { op: "checkLogin" }]) {
-      await connected((request) => (request.op === "checkLogin" ? answer : {}));
-      await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
-      const offered = (await offer(page()))!;
-      expect(offered, JSON.stringify(answer)).toMatchObject({ username: "alice" });
-      expect(offered.update).toBeUndefined();
-      expect(checks()).toHaveLength(1);
+  test("new, unchanged, changed and guessed logins give the same reply, the same stored offer, and the app is not asked", async () => {
+    for (const byUser of [true, false, undefined]) {
+      const seen: unknown[] = [];
+      for (const c of CASES) {
+        await connected(savedLogins(SAVED));
+        const result = await preConsent(c.username, c.password, byUser);
+        expect(result.asked, `${c.what} ${byUser}`).toEqual([]);
+        expect(checks()).toEqual([]);
+        expect(result.took, `${c.what} ${byUser}`).toBeLessThan(200);
+        const { took: _took, ...same } = result;
+        seen.push(same);
+      }
+      for (const s of seen) expect(s).toEqual(seen[0]);
+      expect(seen[0]).toMatchObject({ capture: { ok: true }, replies: [{ ok: true, keys: ["id"], id: "string" }, { ok: true, keys: ["id"], id: "string" }] });
+      expect((seen[0] as { stored: string[] }).stored).toEqual(["at", "id", "origin", "password", "tabId", "username"]);
     }
   });
 
-  test("a page load never connects to ask: without a connection the capture is offered as before", async () => {
-    await boot(savedLogins(SAVED));
-    await call({ kind: "capture", username: "alice", password: "old-pw" }, page());
-    expect((await offer(page()))).toMatchObject({ username: "alice" });
-    expect(fake.ports).toHaveLength(0);
-    expect(requests).toEqual([]);
-  });
+  /** A capture offered in the decision window (the fake browser has no toolbar panel): what the window learns, and its Save. */
+  async function offeredInWindow(username: string, password: string) {
+    const windows = installWindows();
+    const sender = page("https://a.example/login");
+    await call({ kind: "capture", username, password, byUser: true }, sender);
+    const { id } = (await offer(sender))!;
+    const outcome = call({ kind: "decide", ref: "r", request: { decision: "saveLogin", id } }, sender);
+    await until(() => windows.created.length === 1);
+    const w = windows.created[0]!;
+    const decision = new URL(w.url).searchParams.get("id")!;
+    const ui = { id: EXT, url: w.url, tab: { id: 1, windowId: w.windowId } };
+    const info = await call({ kind: "decisionInfo", id: decision }, ui);
+    const save = () => call({ kind: "decisionAnswer", id: decision, answer: { action: "save" } }, ui);
+    return { outcome, info, save };
+  }
 
-  test("8.6 F1: a capture the user did not send is never checked with the app, and is offered as it is", async () => {
-    // A page script can fill a guess and submit it (byUser false): whether an offer follows must not say whether it is saved.
-    for (const byUser of [false, undefined, "true", 1, {}]) {
+  test("the panel shows the same offer for each; after Save it says what the app did (already saved, updated, saved)", async () => {
+    const infos: unknown[] = [];
+    for (const [c, message, status] of [
+      [CASES[0]!, "Saved to LocalPass.", "created"],
+      [CASES[1]!, "Already saved.", "unchanged"],
+      [CASES[2]!, "Password updated in LocalPass.", "updated"],
+    ] as const) {
       await connected(savedLogins(SAVED));
-      await call({ kind: "capture", username: "alice", password: "old-pw", byUser }, page());
-      const offered = (await offer(page()))!;
-      expect(offered, String(byUser)).toMatchObject({ username: "alice" });
-      expect(offered.update, String(byUser)).toBeUndefined();
-      expect(checks(), String(byUser)).toEqual([]);
-      // A changed password the page made up is not marked as an update either.
-      await call({ kind: "capture", username: "alice", password: "guess-2", byUser }, page());
-      expect((await offer(page()))!.update, String(byUser)).toBeUndefined();
-      expect(checks(), String(byUser)).toEqual([]);
+      const { outcome, info, save } = await offeredInWindow(c.username, c.password);
+      expect(info.ok).toBe(true);
+      const { username: _u, ...shape } = info.data as Record<string, unknown>;
+      infos.push(shape);
+      expect(requests.filter((r) => r.op === "saveLogin")).toEqual([]);
+      expect(await save(), c.what).toMatchObject({ ok: true, data: { message } });
+      expect(await outcome).toMatchObject({ ok: true, data: { status } });
+      expect(requests.filter((r) => r.op === "saveLogin")).toEqual([expect.objectContaining({ origin: "https://a.example", username: c.username, password: c.password })]);
+      expect(checks()).toEqual([]);
     }
+    for (const i of infos) expect(i).toEqual(infos[0]);
+    expect("update" in (infos[0] as object)).toBe(false);
   });
 
-  test("8.6 F1: a page's capture after the user's replaces it and is not checked; the user's sending again is", async () => {
-    await connected(savedLogins(SAVED));
-    await call({ kind: "capture", username: "alice", password: "new-pw", byUser: true }, page());
-    expect((await offer(page()))).toMatchObject({ update: true });
-    expect(checks()).toHaveLength(1);
-    // The page submits a guess of its own: it replaces the capture, which is not checked and not an update.
-    await call({ kind: "capture", username: "alice", password: "old-pw", byUser: false }, page());
-    const guessed = (await offer(page()))!;
-    expect(guessed.update).toBeUndefined();
-    expect(checks()).toHaveLength(1);
-    // The user sends the same sign-in: now it is checked (and dropped, it is saved already).
-    await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
-    expect((await offer(page()))).toBeNull();
-    expect(checks()).toHaveLength(2);
-  });
-
-  test("8.6 F1: the password step takes the name from the step before and its own byUser", async () => {
-    await connected(savedLogins(SAVED));
-    await call({ kind: "seenUser", username: "alice" }, page("https://a.example/identifier"));
-    await call({ kind: "capture", username: "", password: "old-pw" }, page("https://a.example/challenge"));
-    expect((await offer(page()))).toMatchObject({ username: "alice" });
-    expect(checks()).toEqual([]);
-    await call({ kind: "capture", username: "", password: "old-pw", byUser: true }, page("https://a.example/challenge"));
-    expect((await offer(page()))).toBeNull();
-    expect(checks()).toEqual([expect.objectContaining({ username: "alice", password: "old-pw" })]);
-  });
-
-  test("8.6 F1: a capture stored without byUser (an older worker) is offered unchecked", async () => {
-    await connected(savedLogins(SAVED));
-    fake.session.data["pending:7"] = { id: "old-1", origin: "https://a.example", username: "alice", password: "old-pw", tabId: 7, at: Date.now() };
-    expect((await offer(page()))).toMatchObject({ id: "old-1", username: "alice" });
-    expect(checks()).toEqual([]);
-  });
-
-  test("Firefox: an unchanged login is never offered; an update is, and the app is asked once per capture", async () => {
+  test("Firefox: the same reply for each, and the app is not asked", async () => {
     const flag = globalThis as unknown as { __FIREFOX__: boolean; indexedDB: unknown };
     const savedIdb = flag.indexedDB;
     try {
-      // Connected as the Chrome build (the test's credentials are in storage.local), then the
-      // worker behaves as the Firefox build, whose never-save list is in IndexedDB.
-      await connected(savedLogins(SAVED));
-      flag.__FIREFOX__ = true;
-      flag.indexedDB = new IDBFactory();
-      await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
-      expect((await offer(page()))).toBeNull();
-      await call({ kind: "capture", username: "alice", password: "new-pw", byUser: true }, page());
-      expect((await offer(page()))).toMatchObject({ update: true });
-      // A later page of the tab gets the capture again, to take the open offer over: the background opens
-      // the panel by itself only once per capture (see the 8.3a tests below and decide.test.ts).
-      expect((await offer(page()))).toMatchObject({ update: true });
-      expect(checks()).toHaveLength(2);
+      const seen: unknown[] = [];
+      for (const c of CASES) {
+        // Connected as the Chrome build (the test's credentials are in storage.local), then the
+        // worker behaves as the Firefox build, whose never-save list is in IndexedDB.
+        await connected(savedLogins(SAVED));
+        flag.__FIREFOX__ = true;
+        flag.indexedDB = new IDBFactory();
+        const { took: _took, ...same } = await preConsent(c.username, c.password, true);
+        expect(same.asked, c.what).toEqual([]);
+        seen.push(same);
+        flag.__FIREFOX__ = false;
+      }
+      for (const s of seen) expect(s).toEqual(seen[0]);
     } finally {
       flag.__FIREFOX__ = false;
       flag.indexedDB = savedIdb;
@@ -729,13 +834,13 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
   const SAVED = [{ origin: "https://a.example", username: "alice", password: "old-pw" }];
   const pairs = () => fake.ports.flatMap((p) => p.sent).filter((m) => m.t === "pair");
 
-  test("(a) a user-sent capture with no connection connects, and the page load after it drops a saved login", async () => {
+  test("(a) a user-sent capture with no connection connects, and is offered without asking the app", async () => {
     await boot(savedLogins(SAVED));
     await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
     expect(fake.ports).toHaveLength(1);
-    expect((await offer(page()))).toBeNull();
-    expect(checks()).toHaveLength(1);
-    expect(pendingKeys()).toEqual([]);
+    expect((await offer(page()))).toMatchObject({ username: "alice" });
+    await sleep(20);
+    expect(requests).toEqual([]);
     expect(pairs()).toEqual([]);
   });
 
@@ -803,8 +908,8 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
     expect((await offer(page()))).toMatchObject({ username: "alice" });
   });
 
-  test("(e) a page load waits a little for a connection being made, and no longer than about 2 s", async () => {
-    // The app answers the handshake after 300 ms: the page load waits and gets the app's answer.
+  test("(e) a page load does not wait for a connection being made: the offer is there at once", async () => {
+    // The app answers the handshake only after 300 ms.
     await boot(savedLogins(SAVED));
     const honest = fake.server!;
     fake.server = (port) => {
@@ -813,21 +918,11 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
       port.onSend = (message, p) => void setTimeout(() => answer(message, p), message.t === "req" ? 0 : 300);
     };
     await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
-    let start = Date.now();
-    expect((await offer(page()))).toBeNull();
-    expect(Date.now() - start).toBeLessThan(1500);
-    expect(checks()).toHaveLength(1);
-
-    // An app that never answers: the offer is made as before after the bounded wait, nothing is asked.
-    await boot(savedLogins(SAVED));
-    fake.server = (port) => void (port.onSend = () => {});
-    await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
-    start = Date.now();
+    const start = Date.now();
     expect((await offer(page()))).toMatchObject({ username: "alice" });
-    const waited = Date.now() - start;
-    expect(waited).toBeGreaterThanOrEqual(1900);
-    expect(waited).toBeLessThan(3000);
-    expect(checks()).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(200);
+    await sleep(400);
+    expect(requests).toEqual([]);
   });
 });
 

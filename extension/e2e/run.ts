@@ -308,26 +308,32 @@ try {
   check("the new login reached the vault", bob?.password === "bob-secret" && bob.urls.some((u) => u.startsWith(`http://localhost:${port}`)), JSON.stringify(bob));
   check("the panel says it was saved, then closes", /Saved to LocalPass/.test(await panelShows(savePanel, /Saved to LocalPass/)) && (await panelClosed(savePanel)));
 
-  // 3b. Only a new login or a changed password is offered (8.2): the app is asked (checkLogin) before the panel opens.
-  const typeAndSubmit = async (user: string, pass: string) => {
-    await page.goto(`http://localhost:${port}/login`);
+  // 3b. Every typed sign-in gets the same offer, also one that is saved already (L-14, 9.4b-1): nothing is asked of
+  // the app before Save, and what saving did is told after it ("Already saved.", or "Password updated").
+  const typeAndSubmit = async (user: string, pass: string, at = `http://localhost:${port}`) => {
+    await page.goto(`${at}/login`);
     await page.type('input[name="username"]', user);
     await page.type('input[name="password"]', pass);
     await page.click("button[type=submit]");
     await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   };
+  offer = panels.next();
   await typeAndSubmit("alice", "alice-secret");
-  check("a saved login typed by hand is not offered", !(await panels.opens(2500)));
-  await typeAndSubmit(" Alice", "alice-secret");
-  check("a saved login typed with other case and spaces is not offered", !(await panels.opens(2500)));
+  savePanel = await offer;
+  const unchangedText = await panelShows(savePanel, /Save this login/);
+  check("a saved login typed by hand gets the same save offer as a new one", unchangedText.includes("Save this login to LocalPass?") && unchangedText.includes("alice on localhost") && !unchangedText.includes("Update"), unchangedText);
+  await panelClick(savePanel, "Save");
+  check("after Save the panel says it was saved already, then closes", /Already saved/.test(await panelShows(savePanel, /Already saved/)) && (await panelClosed(savePanel)));
+  check("no second login was made", vault().filter((i) => i.username === "alice").length === 1);
   offer = panels.next();
   await typeAndSubmit("bob", "bob-changed");
   savePanel = await offer;
-  const updateText = await panelShows(savePanel, /Update the saved password/);
-  check("a changed password is offered as an update", updateText.includes("Update the saved password in LocalPass?") && updateText.includes("bob") && !updateText.includes("Save this login"), updateText);
-  await panelClick(savePanel, "Update");
+  const updateText = await panelShows(savePanel, /Save this login/);
+  check("a changed password gets the same save offer too", updateText.includes("Save this login to LocalPass?") && updateText.includes("bob") && !updateText.includes("Update"), updateText);
+  await panelClick(savePanel, "Save");
   await waitForHost((l) => l.startsWith("VAULT ") && l.includes('"bob-changed"'), 10000);
   check("the saved login got the new password, no second login was made", vault().filter((i) => i.username === "bob").length === 1 && vault().some((i) => i.username === "bob" && i.password === "bob-changed"));
+  check("after Save the panel says the password was updated", /Password updated in LocalPass/.test(await panelShows(savePanel, /Password updated/)));
   await panelClosed(savePanel);
 
   // A two-step sign-in filled by LocalPass on both steps is not offered.
@@ -347,6 +353,15 @@ try {
   await page.click("button[type=submit]");
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   check("a two-step sign-in filled by LocalPass is not offered", !(await panels.opens(2500)));
+  // L-13: what LocalPass filled on localhost is remembered for localhost only. The same tab on another site
+  // (127.0.0.1 is another origin) with that password typed by hand is offered like any sign-in.
+  offer = panels.next();
+  await typeAndSubmit("alice", "alice-secret", `http://127.0.0.1:${port}`);
+  savePanel = await offer;
+  const crossText = await panelShows(savePanel, /Save this login/);
+  check("after a fill on one site, the same password typed on another site in that tab is offered", crossText.includes("Save this login to LocalPass?") && crossText.includes("alice on 127.0.0.1"), crossText);
+  await panelClick(savePanel, "Not now");
+  await panelClosed(savePanel);
   // Typed by hand with a new account: offered, with the account name from the first step.
   await page.goto(`http://localhost:${port}/two-step`);
   await page.type('input[name="username"]', "frank@localhost");

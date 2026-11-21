@@ -71,7 +71,8 @@ export interface PendingSaveInfo extends PendingSave {
 export interface Deps {
   request<T>(op: string, params?: Record<string, unknown>): Promise<T>;
   findLogins(origin: string): Promise<FindLoginsReply>;
-  rememberFill(tabId: number, fill: LoginFill): Promise<void>;
+  /** Remembers a fill delivered to `target`, so the sign-in that follows it is not offered (L-13). */
+  rememberFill(tabId: number, fill: LoginFill, target: FillTarget): Promise<void>;
   pendingInfo(tabId: number, id: string): Promise<PendingSaveInfo | null>;
   /** Records that the capture was offered by this decision (so it is not offered by itself again). */
   markOffered(tabId: number, id: string, decisionId: string): Promise<void>;
@@ -84,6 +85,14 @@ export interface Asker {
   tabId: number;
   frameId: number;
   origin: string;
+  /** Its document (Chrome's `sender.documentId`; Firefox reports none). */
+  documentId?: string;
+}
+
+/** Where a fill went, as the browser reported the document that received it. */
+export interface FillTarget {
+  origin: string;
+  documentId?: string;
 }
 
 /** Timing rules; tests shorten them. */
@@ -172,8 +181,6 @@ interface Decision extends Asker {
   ref: string;
   spec: DecisionRequest;
   username: string;
-  /** A save that would change the password of a saved login (the app said so when it was offered). */
-  update: boolean;
   windowId: number | undefined;
   windowReady: Promise<void>;
   panel: boolean;
@@ -414,7 +421,7 @@ export class Decisions {
     if (auto) await this.openPanel(d).catch(() => {});
   }
 
-  private create(asker: Asker, ref: string, spec: DecisionRequest, extra: { id: string; username: string; update: boolean; deadline: number }) {
+  private create(asker: Asker, ref: string, spec: DecisionRequest, extra: { id: string; username: string; deadline: number }) {
     let d!: Decision;
     const outcome = new Promise<unknown>((resolve, reject) => {
       d = {
@@ -452,7 +459,6 @@ export class Decisions {
     await this.ready;
     const spec = checkRequest(request, asker.origin);
     let username = "";
-    let update = false;
     let origin = asker.origin;
     let deadline = Date.now() + decisionTiming.lifeMs;
     let offered = false;
@@ -466,7 +472,6 @@ export class Decisions {
       const same = [...this.byId.values()].find((o) => o.tabId === asker.tabId && o.spec.decision === "saveLogin" && o.spec.id === spec.id);
       if (same) return this.adopt(same, asker, ref);
       username = pending.username;
-      update = !!pending.update;
       // The site the capture was made on, as the browser reported it then (the tab may show another page by now).
       origin = pending.origin;
       deadline = pending.expiresAt;
@@ -480,7 +485,7 @@ export class Decisions {
     if (this.byId.size >= MAX_OPEN) throw new BrokerError("tooMany", "too many LocalPass windows are open");
     // A capture offered before keeps its decision id: a panel the toolbar still shows for it keeps working.
     const id = (offered && knownId && !this.byId.has(knownId) && knownId) || crypto.randomUUID();
-    const { d, outcome } = this.create({ ...asker, origin }, ref, spec, { id, username, update, deadline });
+    const { d, outcome } = this.create({ ...asker, origin }, ref, spec, { id, username, deadline });
     this.start(d, !offered);
     return outcome;
   }
@@ -495,6 +500,7 @@ export class Decisions {
     });
     d.ref = ref;
     d.frameId = asker.frameId;
+    d.documentId = asker.documentId;
     if (d.panel) void this.popupChange(async () => void (d.settled || (await this.setToolbar(d)))).catch(() => {});
     return outcome;
   }
@@ -525,7 +531,6 @@ export class Decisions {
     const { d, outcome } = this.create({ tabId, frameId: 0, origin: pending.origin }, "", { decision: "saveLogin", id: pending.id }, {
       id: pending.decisionId,
       username: pending.username,
-      update: !!pending.update,
       deadline: pending.expiresAt,
     });
     outcome.catch(() => {}); // nobody asked yet: the next page of the tab takes it over
@@ -809,7 +814,7 @@ export class Decisions {
       case "passkeyGet":
         return { ...base, decision: "passkeyGet", rpId: d.spec.rpId };
       case "saveLogin":
-        return { ...base, decision: "saveLogin", username: d.username, update: d.update };
+        return { ...base, decision: "saveLogin", username: d.username };
       case "chooseLogin":
         return { ...base, decision: "chooseLogin", newPassword: d.spec.newPassword === true, passkeys: !!d.spec.passkeys };
     }
@@ -913,7 +918,7 @@ export class Decisions {
       if (answer.action === "fill") {
         const fill = await this.deps.request<LoginFill>("fillLogin", { itemId: answer.itemId, origin: d.origin, force: false });
         const done = await deliver({ fill });
-        await this.deps.rememberFill(d.tabId, fill);
+        await this.deps.rememberFill(d.tabId, fill, { origin: d.origin, documentId: d.documentId });
         return done;
       }
       if (answer.action === "generate" && spec.newPassword) {

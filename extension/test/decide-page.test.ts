@@ -220,22 +220,24 @@ describe("save a login", () => {
   });
 });
 
-describe("save or update (8.2)", () => {
-  test("a new login is offered as a save", async () => {
-    await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: false });
-    expect(main().querySelector(".lead")!.textContent).toBe("Save this login to LocalPass?");
-    expect(button("Save")).toBeDefined();
-    expect(button("Update")).toBeUndefined();
+describe("one save offer; what it did is told after Save (L-14, 9.4b-1)", () => {
+  test("every capture is offered the same way, also one the panel was told is an update (an older background)", async () => {
+    for (const extra of [{}, { update: true }, { update: false }]) {
+      await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", ...extra });
+      expect(main().querySelector(".lead")!.textContent).toBe("Save this login to LocalPass?");
+      expect(button("Save")).toBeDefined();
+      expect(button("Update")).toBeUndefined();
+    }
   });
 
-  test("a changed password is offered as an update, and Update sends the same save answer", async () => {
-    await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: true });
-    expect(main().querySelector(".lead")!.textContent).toBe("Update the saved password in LocalPass?");
-    expect(main().textContent).toContain("alice on a.example");
-    expect(button("Save")).toBeUndefined();
-    button("Update").click();
-    await until(() => sent.some((m) => m.kind === "decisionAnswer"));
-    expect(sent.at(-1)).toMatchObject({ answer: { action: "save" } });
+  test("after Save the panel shows what the app did: already saved, or the password updated", async () => {
+    for (const message of ["Already saved.", "Password updated in LocalPass."]) {
+      await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" });
+      answers.decisionAnswer = () => ({ ok: true, data: { message } });
+      button("Save").click();
+      await until(() => main().textContent!.includes(message));
+      expect(sent.at(-1)).toMatchObject({ kind: "decisionAnswer", answer: { action: "save" } });
+    }
   });
 });
 
@@ -730,7 +732,7 @@ describe("what the create panel shows (V13, moved from the in-page dialog)", () 
 
 describe("keys and the hold without dimming (8.3c)", () => {
   const CHOOSE = { decision: "chooseLogin", origin: "https://a.example", host: "a.example", newPassword: true, passkeys: false };
-  const SAVE = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: false };
+  const SAVE = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" };
   const twoLogins = () => ({ ok: true, data: { status: "ok", logins: [{ id: "i1", title: "One", username: "alice" }, { id: "i2", title: "Two", username: "bob" }] } });
   const rows = () => [...main().querySelectorAll<HTMLButtonElement>(".row")];
   const answers = () => sent.filter((m) => m.kind === "decisionAnswer");

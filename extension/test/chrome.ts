@@ -101,6 +101,8 @@ export interface FakeChrome {
   answerTab: ((tabId: number, message: unknown, options: unknown) => unknown) | null;
   /** What `runtime.getPlatformInfo` reports as the OS ("win" unless a test changes it). */
   os: string;
+  /** The listeners registered with chrome.tabs.onUpdated (a test fires them for a navigation). */
+  tabUpdated: Array<(tabId: number, change: { url?: string; status?: string }) => void>;
 }
 
 export function installChrome(): FakeChrome {
@@ -117,6 +119,7 @@ export function installChrome(): FakeChrome {
     connected: [],
     answerTab: null,
     os: "win",
+    tabUpdated: [],
   };
   const noEvent = { addListener() {} };
   (globalThis as unknown as { chrome: unknown }).chrome = {
@@ -168,7 +171,7 @@ export function installChrome(): FakeChrome {
         return fake.answerTab?.(tabId, message, options);
       },
       onRemoved: noEvent,
-      onUpdated: noEvent,
+      onUpdated: { addListener: (f: FakeChrome["tabUpdated"][number]) => void fake.tabUpdated.push(f) },
       onActivated: noEvent,
     },
     windows: { get: async (id: number) => ({ id, focused: true }), onRemoved: noEvent, onFocusChanged: noEvent },

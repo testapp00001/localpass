@@ -574,10 +574,10 @@ try {
   check("then the tab has its normal popup again, without a badge", normal(await toolbarIs(normal)));
   h.hostCommand("auto-unlock");
 
-  // 4b. Only a new login or a changed password is offered (8.2). The app is asked (checkLogin) before the offer, but only
-  // for a sign-in the user sent (a trusted click or Enter key: the capture's `byUser`, 8.6 F1). A page's own submit
-  // (`requestSubmit()`, whose submit event is trusted too) is offered as a plain save without asking the app, so a page
-  // cannot use the answer to test passwords. Here the user's sign-ins go through WebDriver BiDi `input.performActions`.
+  // 4b. Every sign-in gets the same offer, whether the login is new, saved already, a changed password or a page's guess
+  // (L-14, 9.4b-1): nothing is asked of the app before Save, and what saving did is told after it. The user's sign-ins go
+  // through WebDriver BiDi `input.performActions`; a page's own submit is `requestSubmit()`. (9.4b-1 changed these
+  // expectations on Windows, where Firefox cannot run: NOT RUN yet, run this first on Linux.)
   /** Types a login into a new login tab and sends it as the user: a real click on Sign in, or Enter in the password box. */
   const typeAndSend = async (user: string, pass: string, how: "click" | "enter") => {
     const tab = await h.newTab(`${site}/login`);
@@ -589,71 +589,72 @@ try {
     }
     return tab;
   };
-  /** The capture the background keeps for the active tab (session storage `pending:<tab>`), without its password. */
-  const capturedHere = async (): Promise<{ username?: string; byUser?: unknown; update?: unknown } | null> =>
+  /** The keys of the capture the background keeps for the active tab (session storage `pending:<tab>`), never values. */
+  const capturedKeys = async (): Promise<string[] | null> =>
     JSON.parse(
       await h.ev<string>(
         popup,
-        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const p = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; return JSON.stringify(p ? { username: p.username, byUser: p.byUser, update: p.update } : null); })`,
+        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const p = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; return JSON.stringify(p ? Object.keys(p).sort() : null); })`,
       ),
     );
+  const SAME_OFFER = /^localhost \|.*Save this login to LocalPass\?.*on localhost.*\| Save \|/;
 
-  // Measured first: Firefox marks a real Enter key in the password box as sent by the user (a new login, so it is offered).
+  // A real Enter key in the password box sends a new login: offered.
   await typeAndSend("mia", "mia-password", "enter");
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Save this login.*mia on localhost/);
-  const miaCapture = await capturedHere();
-  check("a real Enter key in the password box is a sign-in the user sent (byUser)", miaCapture?.username === "mia" && miaCapture.byUser === true, JSON.stringify(miaCapture));
+  const miaKeys = await capturedKeys();
+  check("a capture keeps no app answer (no update or byUser field)", JSON.stringify(miaKeys) === JSON.stringify(["at", "id", "origin", "password", "tabId", "username"]), JSON.stringify(miaKeys));
   await h.clickWindow(win, "Not now");
   await h.windowGone(win);
 
+  // A saved login typed and sent by the user: the same offer; Save says it was saved already.
   await typeAndSend("alice", "alice-secret", "click");
-  await noWindow("a saved login typed by hand is not offered", 3000);
-  await typeAndSend(" Alice", "alice-secret", "enter");
-  await noWindow("a saved login typed with other case and spaces is not offered", 3000);
+  win = await h.decisionWindow();
+  const savedOffer = await h.waitWindowText(win, /Save this login|Update the saved/);
+  check("a saved login the user sent gets the same save offer", SAME_OFFER.test(savedOffer) && /alice on localhost/.test(savedOffer) && !/Update/.test(savedOffer), savedOffer);
+  await h.clickWindow(win, "Save");
+  const already = await h.waitWindowText(win, /Already saved/, 8000);
+  check("after Save the window says it was saved already", /Already saved\./.test(already), already);
+  await h.windowGone(win, 6000);
+  check("no second login was made", h.vault().filter((i) => i.username === "alice").length === 1);
 
-  // F1: the same sign-ins sent by a page script are not checked with the app: offered as a plain save, never dropped, never
-  // "Update".
+  // The same sign-ins sent by a page script: the same offer.
   await typeAndSubmit("alice", "alice-secret");
   win = await h.decisionWindow();
   const pageSaved = await h.waitWindowText(win, /Save this login|Update the saved/);
-  const pageSavedCapture = await capturedHere();
-  check("a saved login that a page script submitted is offered as a plain save (not checked with the app)", /Save this login to LocalPass\?.*alice on localhost/.test(pageSaved) && !/Update/.test(pageSaved), pageSaved);
-  check("a page script's submit is not a sign-in the user sent", pageSavedCapture?.byUser === false && pageSavedCapture.update === undefined, JSON.stringify(pageSavedCapture));
+  check("a saved login that a page script submitted gets the same offer", SAME_OFFER.test(pageSaved) && /alice on localhost/.test(pageSaved), pageSaved);
   await h.clickWindow(win, "Not now");
   check("Not now closes that offer", await h.windowGone(win));
   await typeAndSubmit("bob", "bob-changed");
   win = await h.decisionWindow();
   const pageChanged = await h.waitWindowText(win, /Save this login|Update the saved/);
-  check("a changed password that a page script submitted is offered as \"Save this login\", not as an update", /Save this login to LocalPass\?.*bob on localhost/.test(pageChanged) && !/Update/.test(pageChanged), pageChanged);
+  check("a changed password that a page script submitted gets the same offer", SAME_OFFER.test(pageChanged) && /bob on localhost/.test(pageChanged) && !/Update/.test(pageChanged), pageChanged);
   await h.clickWindow(win, "Not now");
   check("Not now closes that offer too", await h.windowGone(win));
   check("the page-submitted offers saved nothing", h.vault().filter((i) => i.username === "alice").length === 1 && h.vault().some((i) => i.username === "bob" && i.password === "bob-password"));
 
+  // A changed password sent by the user: the same offer; Save updates it (the app's Replace? is answered yes here).
   await typeAndSend("bob", "bob-changed", "click");
   win = await h.decisionWindow();
-  await h.waitWindowText(win, /Update the saved password|Save this login/);
-  const changedCapture = await capturedHere();
-  check("a real click on Sign in is a sign-in the user sent, and the app's answer is kept (byUser, update)", changedCapture?.byUser === true && changedCapture.update === true, JSON.stringify(changedCapture));
-  const update = await h.waitWindowText(win, /Update the saved password/);
-  check("a changed password is offered as an update", /^localhost \|.*Update the saved password in LocalPass\?.*bob on localhost.*\| Update \|/.test(update), update);
-  check("the update window never shows the password", !update.includes("bob-changed"));
-  await h.clickWindow(win, "Update");
+  const changedOffer = await h.waitWindowText(win, /Save this login|Update the saved/);
+  check("a changed password the user sent gets the same offer", SAME_OFFER.test(changedOffer) && /bob on localhost/.test(changedOffer) && !/Update/.test(changedOffer), changedOffer);
+  check("the offer never shows the password", !changedOffer.includes("bob-changed"));
+  await h.clickWindow(win, "Save");
   const updated = await h.waitWindowText(win, /updated/, 8000);
-  check("the window says the password was updated", /Password updated in LocalPass/.test(updated), updated);
+  check("after Save the window says the password was updated", /Password updated in LocalPass/.test(updated), updated);
   const afterUpdate = await h.waitForVault((all) => all.some((i) => i.username === "bob" && i.password === "bob-changed"));
   check("the saved login has the new password and no second login was made", afterUpdate.filter((i) => i.username === "bob").length === 1 && afterUpdate.some((i) => i.username === "bob" && i.password === "bob-changed"));
   await h.windowGone(win, 6000);
 
-  // After the background stopped (Firefox suspends an idle event page; the app may also have been restarted), the
-  // connection is gone. A page's own submit (requestSubmit, which fires a trusted submit event) must not reconnect, so that
-  // sign-in cannot be checked and is offered as before; a real click on Sign in reconnects and the saved login is not offered.
+  // After the background stopped (Firefox suspends an idle event page), a page's own submit and the user's real click
+  // are offered alike.
   const stopped = await h.terminateBackground();
   check("the background page was stopped", stopped === "stopped", stopped);
   await typeAndSubmit("alice", "alice-secret");
   win = await h.decisionWindow();
   const unchecked = await h.waitWindowText(win, /Save this login/);
-  check("after a restart, a sign-in the page itself submitted is not checked (offered as before; it may not connect)", /Save this login to LocalPass\?.*alice on localhost/.test(unchecked), unchecked);
+  check("after a restart, a sign-in the page itself submitted is offered", SAME_OFFER.test(unchecked) && /alice on localhost/.test(unchecked), unchecked);
   await h.clickWindow(win, "Not now");
   await h.windowGone(win);
   await h.terminateBackground();
@@ -661,7 +662,11 @@ try {
   await h.ev(real, `document.getElementById('u').value = 'alice', document.getElementById('p').value = 'alice-secret'`);
   await h.clickElement(real, "#go");
   await h.waitFor("the dashboard", async () => (await h.ev<string>(real, "location.pathname")) === "/dashboard");
-  await noWindow("after a restart, a saved login the user sent with a real click is checked and not offered", 3500);
+  win = await h.decisionWindow();
+  const realOffer = await h.waitWindowText(win, /Save this login/);
+  check("after a restart, a saved login the user sent is offered the same way", SAME_OFFER.test(realOffer) && /alice on localhost/.test(realOffer), realOffer);
+  await h.clickWindow(win, "Not now");
+  await h.windowGone(win);
 
   // A two-step sign-in filled by LocalPass on both steps is not offered.
   const twoStep = await h.newTab(`${site}/two-step`);

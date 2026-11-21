@@ -94,7 +94,7 @@ export type DecisionAnswer =
 export type DecisionInfo = { origin: string; host: string; working?: boolean; failed?: string } & (
   | { decision: "passkeyCreate"; request: PasskeyCreateInput }
   | { decision: "passkeyGet"; rpId: string }
-  | { decision: "saveLogin"; username: string; update: boolean }
+  | { decision: "saveLogin"; username: string }
   | { decision: "chooseLogin"; newPassword: boolean; passkeys: boolean }
 );
 
@@ -159,8 +159,6 @@ export interface PendingSave {
   id: string;
   origin: string;
   username: string;
-  /** The app said this would change the password of a saved login ("Update the saved password?"). */
-  update?: boolean;
 }
 
 export interface PrivacyState {
