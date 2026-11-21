@@ -30,6 +30,8 @@ let windows: ReturnType<typeof installWindows>;
 let calls: { op: string; params: Record<string, unknown> }[];
 let calledDeps: string[];
 let pending: PendingSaveInfo | null;
+/** What `nextPending` answers: the tab's capture to offer again once it has no decision (none unless a test sets it). */
+let waiting: PendingSaveInfo | null;
 let failWith: BrokerError | null;
 /** What the app's save does (`savePending`'s outcome). */
 let saveStatus: "created" | "updated" | "unchanged" | "declined";
@@ -49,6 +51,7 @@ beforeEach(() => {
   fillTargets = [];
   gate = null;
   pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+  waiting = null;
   const deps: Deps = {
     async request<T>(op: string, params: Record<string, unknown> = {}) {
       calls.push({ op, params });
@@ -61,9 +64,11 @@ beforeEach(() => {
     findLogins: async (origin) => (calledDeps.push(`findLogins:${origin}`), { status: "ok", logins: [] }),
     rememberFill: async (tabId, _fill, target) => void (calledDeps.push(`rememberFill:${tabId}`), fillTargets.push(target)),
     pendingInfo: async (_tab, id) => (pending && pending.id === id ? pending : null),
+    nextPending: async (tab) => (calledDeps.push(`next:${tab}`), waiting),
     markOffered: async (tab, id, decisionId) => {
-      calledDeps.push(`offered:${tab}:${id}`);
-      if (pending?.id === id) pending = { ...pending, offered: true, decisionId };
+      calledDeps.push(decisionId === null ? `unoffered:${tab}:${id}` : `offered:${tab}:${id}`);
+      if (pending?.id === id) pending = decisionId === null ? { ...pending, offered: undefined, decisionId: undefined } : { ...pending, offered: true, decisionId };
+      if (waiting?.id === id) waiting = decisionId === null ? { ...waiting, offered: undefined, decisionId: undefined } : { ...waiting, offered: true, decisionId };
     },
     savePending: async (tab, id) => {
       calledDeps.push(`save:${tab}:${id}`);
@@ -697,6 +702,54 @@ describe("Firefox toolbar picker", () => {
       await normal();
     });
 
+    test("B-8: a pick or a passkey request hides a waiting save without dropping it; the save is offered again behind the badge", async () => {
+      for (const request of [CHOOSE, GET]) {
+        pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+        const save = await shown(SAVE, "r-save");
+        (await attachPanel(save.id)).serverClose();
+        await sleep(10);
+        waiting = pending; // what the background's queue still holds (offered by this decision)
+        const other = await shown(request, `r-${request.decision}`);
+        await expect(save.outcome).rejects.toMatchObject({ code: "cancelled", message: "Replaced by a newer request." });
+        expect(dismissed(), request.decision).toEqual([]);
+        await decisions.answer(other.sender, other.id, { action: "cancel" });
+        await until(() => popup === panelUrl(save.id) && badges.get(7) === "1", 1000, "the save offered again");
+        const count = opened.length;
+        await sleep(20);
+        expect(opened).toHaveLength(count); // behind the badge: it does not open by itself again
+        const again = { id: EXT, url: panelUrl(save.id) } as chrome.runtime.MessageSender;
+        expect(await decisions.info(again, save.id)).toMatchObject({ decision: "saveLogin", username: "alice" });
+        await decisions.answer(again, save.id, { action: "save" });
+        expect(calledDeps).toContain("save:7:p1");
+        waiting = null;
+        await normal();
+        calledDeps = [];
+      }
+    });
+
+    test("B-8: a withdrawn save, a closed browser window or a closed panel keeps the capture; only Not now and Never drop it", async () => {
+      const s = await shown(SAVE, "r1");
+      await decisions.withdraw(asker(), "r1");
+      await expect(s.outcome).rejects.toMatchObject({ code: "cancelled" });
+      await normal();
+      pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+      const t = await shown(SAVE, "r2");
+      decisions.onWindowRemoved(20);
+      await expect(t.outcome).rejects.toMatchObject({ code: "cancelled" });
+      expect(dismissed()).toEqual([]);
+      await normal();
+    });
+
+    test("B-8: a save whose capture ran out while its panel showed it says so", async () => {
+      const s = await shown(SAVE);
+      await attachPanel(s.id);
+      expect(await decisions.info(s.sender, s.id)).not.toHaveProperty("expired");
+      pending = null; // the background removed it at the end of its life
+      expect(await decisions.info(s.sender, s.id)).toMatchObject({ decision: "saveLogin", expired: true });
+      decisions.onTabRemoved(7);
+      await normal();
+    });
+
     test("a second page never attaches to a decision that has one; a closed panel can attach again", async () => {
       for (const request of [SAVE, CREATE, CHOOSE]) {
         const p = await shown(request, `r-${request.decision}`);
@@ -836,7 +889,8 @@ describe("Firefox toolbar picker", () => {
       pending = { ...pending!, expiresAt: Date.now() + 60 };
       const s = await shown(SAVE, "r3");
       expect(await settled(s.outcome)).toMatchObject({ error: { code: "cancelled" } });
-      expect(dismissed()).toContain("dismiss:7:p1:false");
+      // Not a dismissal: the capture's own life removes it, when it is read (background/index.ts; B-8, 9.4b-2).
+      expect(dismissed()).toEqual([]);
       await normal();
     });
 

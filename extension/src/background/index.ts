@@ -26,7 +26,8 @@
 //   login was new, unchanged or changed is told only after Save (`saveMessage`).
 // * What LocalPass filled is remembered only to drop the sign-in that follows it (L-13, 9.4b-1): for
 //   the origin (and, where the browser reports it, the document) it was filled into, for a few
-//   minutes, as an HMAC under a random key of its own, and forgotten when the tab goes to another site.
+//   minutes, as an HMAC under a random key kept in the same record (see `Filled`), and forgotten when the tab goes to
+//   another site.
 
 import { fromBase64Url, hmacSha256, toBase64Url } from "../shared/crypto";
 import { MAX_CAPTURE_CHARS } from "../shared/limits";
@@ -47,6 +48,7 @@ import { BrokerError, type ItemSummary, type LoginFill, type LoginMatch, type Sa
 import { BrokerClient } from "./broker";
 import { Decisions, type FillTarget, type PendingSaveInfo } from "./decide";
 import { local } from "./storage";
+import { SAVE_EXPIRED, expiredText, notKeptText } from "../shared/shown";
 
 // Content scripts can read storage.local unless it is restricted: do it the moment the worker
 // starts (every later read and write waits for it, see storage.ts).
@@ -56,8 +58,28 @@ const broker = new BrokerClient((state) => {
   chrome.runtime.sendMessage({ kind: "brokerState", state }).catch(() => {});
 });
 
-/** How long a captured login waits for the page after the sign-in to ask about it. */
-const PENDING_TTL_MS = 2 * 60_000;
+/**
+ * How long a captured sign-in waits to be saved (B-8, 9.4b-2). A sign-up goes on after its form (a confirmation mail or
+ * code, a profile page, the first sign-in), and the user may close the offer and come back to it from the toolbar icon,
+ * or have it hidden behind a pick or a passkey request meanwhile: two minutes lost it in the middle of that. Longer
+ * would keep a password the user has forgotten about in `storage.session` (memory only, trusted extension contexts
+ * only, gone when the browser closes) for longer. When it runs out the user is told (`SaveNotice`).
+ */
+const PENDING_TTL_MS = 10 * 60_000;
+/**
+ * The most captures waiting in one tab. A tab normally has one; a sign-up followed by a sign-in with another account
+ * gives two (the same account again replaces its own entry). More than three that nobody saved or dismissed is a page
+ * submitting by itself, or captures the user does not want: the next one is not kept, and the user is told.
+ */
+const MAX_PENDING_PER_TAB = 3;
+/**
+ * The most captures waiting in the whole browser: `storage.session` is small (10 MB in Chrome, less in older
+ * versions), and a capture holds up to two values of MAX_CAPTURE_CHARS. Four tabs at their limit.
+ */
+const MAX_PENDING_TOTAL = 12;
+/** How many unread notices a tab keeps (the oldest go first), and for how long. */
+const MAX_NOTICES = 5;
+const NOTICE_TTL_MS = PENDING_TTL_MS;
 /** How long the account name from a two-step sign-in's first step is kept for the password step. */
 const SEEN_USER_TTL_MS = 5 * 60_000;
 /**
@@ -76,9 +98,16 @@ const LOGIN_LIST_LIMIT = 200;
 /** How long the popup's Fill waits for the tab's top document to open its fill port. */
 const FILL_CONNECT_MS = 5_000;
 
+/**
+ * A captured sign-in waiting to be saved. A tab's captures are a queue in `storage.session` under `pending:<tab>`,
+ * oldest first (`Pending[]`); only the user's Save, Not now or Never, the end of its life (`PENDING_TTL_MS`) or the tab
+ * closing removes one. A newer decision in the tab (a pick, a passkey request, another capture's offer) only hides it:
+ * decide.ts offers it again when that decision has ended (`nextPending`).
+ */
 interface Pending extends PendingSave {
   password: string;
   tabId: number;
+  /** When it was captured, or sent again for the same account (its life starts again then). */
   at: number;
   /**
    * The save panel (or window) was opened by itself for this capture already, by decision
@@ -179,9 +208,11 @@ async function findLoginsFor(origin: string, interactive: boolean): Promise<Find
 
 /**
  * What LocalPass filled into a tab (L-13): the site and document it went to, when, and the password as an HMAC under
- * a random key of this record only (never the password, and no plain hash that could be matched against a guess list
- * or across records). A comparison is needed at all because a sign-in with another password (one the user changed, a
- * change-password form) must still be offered.
+ * a random key made for this record and stored in it. The record never holds the password; with a key of its own no
+ * precomputed table matches it and no two records can be compared with each other. The key sits beside the MAC, so
+ * whoever can read `storage.session` could still test guesses against it: that is the trusted extension contexts only
+ * (content scripts cannot read it). A comparison is needed at all because a sign-in with another password (one the
+ * user changed, a change-password form) must still be offered.
  */
 interface Filled {
   origin: string;
@@ -276,10 +307,16 @@ function capture(sender: chrome.runtime.MessageSender, username: string, passwor
       if (capturing.get(tabId) === work) capturing.delete(tabId);
     });
   capturing.set(tabId, work);
+  // The reply is the same whether the capture was kept, dropped or not kept (the page learns nothing of the queue).
   return work;
 }
 
-/** Keeps a captured sign-in for an offer; false when it was dropped (never-save site, or what LocalPass filled). */
+/**
+ * Keeps a captured sign-in for an offer; false when it was dropped (never-save site, what LocalPass filled) or not kept
+ * because the queue is full (then the user is told). The same account on the same site replaces its own older entry
+ * and keeps its id: the newest password wins, since a sign-in sent again is a retry after a typo or a refused password,
+ * and a page could change the field before the user's submit anyway.
+ */
 async function storeCapture(sender: chrome.runtime.MessageSender, tabId: number, username: string, password: string): Promise<boolean> {
   const origin = frameOrigin(sender);
   if ((await neverSave()).includes(origin)) return false;
@@ -290,9 +327,24 @@ async function storeCapture(sender: chrome.runtime.MessageSender, tabId: number,
     const seen = await sessionGet<SeenUser>(`seenUser:${tabId}`);
     if (seen && seen.origin === origin && Date.now() - seen.at <= SEEN_USER_TTL_MS) username = seen.username;
   }
-  const pending: Pending = { id: crypto.randomUUID(), origin, username, password, tabId, at: Date.now() };
-  await chrome.storage.session.set({ [`pending:${tabId}`]: pending });
-  return true;
+  return inTurn(tabId, async () => {
+    const queue = await liveQueue(tabId);
+    const now = Date.now();
+    const same = queue.findIndex((p) => p.origin === origin && sameUsername(p.username, username));
+    if (same >= 0) {
+      const [older] = queue.splice(same, 1);
+      queue.push({ ...older!, username, password, at: now });
+    } else {
+      const inTab = queue.length >= MAX_PENDING_PER_TAB;
+      if (inTab || (await totalPending()) >= MAX_PENDING_TOTAL) {
+        await addNotice(tabId, notKeptText({ host: hostOf(origin), username, inTab, limit: inTab ? MAX_PENDING_PER_TAB : MAX_PENDING_TOTAL }));
+        return false;
+      }
+      queue.push({ id: crypto.randomUUID(), origin, username, password, tabId, at: now });
+    }
+    await writeQueue(tabId, queue);
+    return true;
+  });
 }
 
 /**
@@ -307,37 +359,111 @@ async function seenUser(sender: chrome.runtime.MessageSender, username: unknown)
   await chrome.storage.session.set({ [`seenUser:${sender.tab.id}`]: record });
 }
 
-async function pendingFor(tabId: number): Promise<Pending | null> {
-  await capturing.get(tabId)?.catch(() => {});
-  const pending = await sessionGet<Pending>(`pending:${tabId}`);
-  if (!pending) return null;
-  if (Date.now() - pending.at > PENDING_TTL_MS) {
-    await chrome.storage.session.remove(`pending:${tabId}`);
-    return null;
-  }
-  return pending;
+const hostOf = (origin: string) => new URL(origin).hostname;
+
+/**
+ * Runs `work` in the tab's turn: storing, offering, saving and dismissing a tab's captures never interleave, so a
+ * read never races a write. `work` must not ask for the same tab's turn again.
+ */
+const turns = new Map<number, Promise<unknown>>();
+function inTurn<T>(tabId: number, work: () => Promise<T>): Promise<T> {
+  const turn = (turns.get(tabId) ?? Promise.resolve()).catch(() => {}).then(work);
+  turns.set(tabId, turn);
+  void turn.finally(() => turns.get(tabId) === turn && turns.delete(tabId)).catch(() => {});
+  return turn;
 }
 
-/** One offer at a time per tab, so reading a capture never races `markOffered`'s write. */
-const offering = new Map<number, Promise<unknown>>();
+/** A stored queue as written by `writeQueue` (anything else counts as empty). */
+function queueOf(value: unknown): Pending[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((p): p is Pending => !!p && typeof p === "object" && typeof p.id === "string" && typeof p.password === "string" && typeof p.at === "number");
+}
+
+const alive = (p: Pending, now: number) => now - p.at >= 0 && now - p.at <= PENDING_TTL_MS;
+
+/** The tab's captures that are still alive, oldest first. Expired ones are removed here, and the user is told. In the tab's turn. */
+async function liveQueue(tabId: number): Promise<Pending[]> {
+  const queue = queueOf(await sessionGet(`pending:${tabId}`));
+  const now = Date.now();
+  const live = queue.filter((p) => alive(p, now));
+  if (live.length !== queue.length) {
+    await writeQueue(tabId, live);
+    for (const p of queue) if (!alive(p, now)) await addNotice(tabId, expiredText({ host: hostOf(p.origin), username: p.username, minutes: PENDING_TTL_MS / 60_000 }));
+  }
+  return live;
+}
+
+async function writeQueue(tabId: number, queue: Pending[]) {
+  if (queue.length) await chrome.storage.session.set({ [`pending:${tabId}`]: queue });
+  else await chrome.storage.session.remove(`pending:${tabId}`);
+}
+
+/** How many captures wait in all tabs (expired ones not counted). */
+async function totalPending(): Promise<number> {
+  const stored = await chrome.storage.session.get(null);
+  const now = Date.now();
+  let total = 0;
+  for (const [key, value] of Object.entries(stored)) if (key.startsWith("pending:")) total += queueOf(value).filter((p) => alive(p, now)).length;
+  return total;
+}
+
+/**
+ * What the user is told about a tab's captures (one that ran out, one that was not kept because the queue was full):
+ * shown in the tab's save panel and in the toolbar popup, which takes it (once). Only LocalPass's own pages see it,
+ * never a content script.
+ */
+interface SaveNotice {
+  text: string;
+  at: number;
+}
+
+async function noticesOf(tabId: number): Promise<SaveNotice[]> {
+  const stored = await sessionGet<unknown>(`saveNotice:${tabId}`);
+  if (!Array.isArray(stored)) return [];
+  const now = Date.now();
+  return stored.filter((n): n is SaveNotice => !!n && typeof n.text === "string" && typeof n.at === "number" && now - n.at >= 0 && now - n.at <= NOTICE_TTL_MS);
+}
+
+/** In the tab's turn. */
+async function addNotice(tabId: number, text: string) {
+  const list = [...(await noticesOf(tabId)), { text, at: Date.now() }].slice(-MAX_NOTICES);
+  await chrome.storage.session.set({ [`saveNotice:${tabId}`]: list });
+}
+
+/** The toolbar popup shows the tab's notices, once. */
+function takeNotices(tabId: number): Promise<string[]> {
+  return inTurn(tabId, async () => {
+    await liveQueue(tabId); // a capture that ran out while nothing looked is told now
+    const list = await noticesOf(tabId);
+    await chrome.storage.session.remove(`saveNotice:${tabId}`);
+    return list.map((n) => n.text);
+  });
+}
+
+async function pendingFor(tabId: number, id: string): Promise<Pending | null> {
+  await capturing.get(tabId)?.catch(() => {});
+  return inTurn(tabId, async () => (await liveQueue(tabId)).find((p) => p.id === id) ?? null);
+}
 
 /** The top page of a tab asks whether there is a capture to offer: it learns only its id, which it passes to `decide`. */
 async function pendingSave(sender: chrome.runtime.MessageSender): Promise<PendingSaveRef | null> {
   if (!fromContentScript(sender) || sender.tab.id === undefined || sender.frameId !== 0) return null;
-  const tabId = sender.tab.id;
-  const turn = (offering.get(tabId) ?? Promise.resolve()).catch(() => {}).then(() => offerPending(tabId));
-  offering.set(tabId, turn);
-  void turn.finally(() => offering.get(tabId) === turn && offering.delete(tabId)).catch(() => {});
-  const pending = await turn;
+  const pending = await nextPending(sender.tab.id);
   return pending ? { id: pending.id } : null;
 }
 
-async function offerPending(tabId: number): Promise<PendingSave | null> {
-  // Every page of the tab gets the capture and asks for the decision; the background opens the panel by
-  // itself only for the first (`offered`), later pages take the open decision over (decide.ts). Nothing is
-  // asked of the app here (L-14): a new, unchanged or changed login and a page's guess all get the same answer.
-  const pending = await pendingFor(tabId);
-  return pending ? shownPending(pending) : null;
+/**
+ * The capture a tab offers now: its newest (what the user sent last). Every page of the tab gets it and asks for the
+ * decision; the background opens the panel by itself only for the first (`offered`), later pages take the open decision
+ * over (decide.ts), and when a decision of the tab ends the next capture is offered. Nothing is asked of the app here
+ * (L-14): a new, unchanged or changed login and a page's guess all get the same answer.
+ */
+async function nextPending(tabId: number): Promise<PendingSaveInfo | null> {
+  await capturing.get(tabId)?.catch(() => {});
+  return inTurn(tabId, async () => {
+    const newest = (await liveQueue(tabId)).at(-1);
+    return newest ? decisionView(newest) : null;
+  });
 }
 
 /** What the decision panel learns about a capture (never the password; the page learns only the id). */
@@ -346,8 +472,13 @@ function shownPending(pending: Pending): PendingSave {
 }
 
 async function pendingInfo(tabId: number, id: string): Promise<PendingSaveInfo | null> {
-  const pending = await pendingFor(tabId);
-  return pending && pending.id === id ? decisionView(pending) : null;
+  await capturing.get(tabId)?.catch(() => {});
+  return inTurn(tabId, async () => {
+    const pending = (await liveQueue(tabId)).find((p) => p.id === id);
+    if (!pending) return null;
+    const notices = (await noticesOf(tabId)).map((n) => n.text);
+    return { ...decisionView(pending), ...(notices.length ? { notices } : {}) };
+  });
 }
 
 /** What the decisions learn about a capture: what the panel shows, its life, and whether it was offered. */
@@ -355,34 +486,45 @@ function decisionView(pending: Pending): PendingSaveInfo {
   return { ...shownPending(pending), expiresAt: pending.at + PENDING_TTL_MS, offered: pending.offered, decisionId: pending.decisionId };
 }
 
-/** The capture was offered by this decision (in the per-tab queue, so it never races `offerPending`'s write). */
-function markOffered(tabId: number, id: string, decisionId: string): Promise<void> {
-  const turn = (offering.get(tabId) ?? Promise.resolve())
-    .catch(() => {})
-    .then(async () => {
-      const now = await sessionGet<Pending>(`pending:${tabId}`);
-      if (now?.id === id) await chrome.storage.session.set({ [`pending:${tabId}`]: { ...now, offered: true, decisionId } });
-    });
-  offering.set(tabId, turn);
-  void turn.finally(() => offering.get(tabId) === turn && offering.delete(tabId)).catch(() => {});
-  return turn;
+/** The capture was offered by this decision, or (null) is to be offered by itself again (in the tab's turn). */
+function markOffered(tabId: number, id: string, decisionId: string | null): Promise<void> {
+  return inTurn(tabId, async () => {
+    const queue = await liveQueue(tabId);
+    const at = queue.findIndex((p) => p.id === id);
+    if (at < 0) return;
+    const { offered: _offered, decisionId: _decision, ...rest } = queue[at]!;
+    queue[at] = decisionId === null ? rest : { ...rest, offered: true, decisionId };
+    await writeQueue(tabId, queue);
+  });
 }
 
-/** The captures whose save offer is open (after a restart of the background, decide.ts lets them wait again). */
+/** The captures whose save offer is open (after a restart of the background, decide.ts lets them wait again), newest first. */
 async function offeredCaptures(): Promise<{ tabId: number; pending: PendingSaveInfo }[]> {
   const stored = await chrome.storage.session.get(null);
   const out: { tabId: number; pending: PendingSaveInfo }[] = [];
-  for (const [key, value] of Object.entries(stored)) {
+  for (const key of Object.keys(stored)) {
     if (!key.startsWith("pending:")) continue;
-    const pending = value as Pending;
-    if (pending?.offered && Date.now() - pending.at <= PENDING_TTL_MS) out.push({ tabId: pending.tabId, pending: decisionView(pending) });
+    const tabId = Number(key.slice("pending:".length));
+    if (!Number.isSafeInteger(tabId)) continue;
+    const queue = await inTurn(tabId, () => liveQueue(tabId));
+    for (const pending of queue.reverse()) if (pending.offered) out.push({ tabId, pending: decisionView(pending) });
   }
   return out;
 }
 
+/** Removes one capture, if it is still the one that was read (a newer submission of the account replaced it: kept). */
+function removePending(tabId: number, pending: Pending): Promise<void> {
+  return inTurn(tabId, async () => {
+    const queue = await liveQueue(tabId);
+    const rest = queue.filter((p) => !(p.id === pending.id && p.at === pending.at));
+    if (rest.length !== queue.length) await writeQueue(tabId, rest);
+  });
+}
+
 async function savePendingFor(tabId: number, id: string): Promise<SaveOutcome> {
-  const pending = await pendingFor(tabId);
-  if (!pending || pending.id !== id) throw new BrokerError("notFound", "there is nothing to save any more");
+  const pending = await pendingFor(tabId, id);
+  // The decision is still open but its capture is gone: it ran out (the panel says so).
+  if (!pending) throw new BrokerError("expired", SAVE_EXPIRED);
   let outcome: SaveOutcome;
   try {
     outcome = await request<SaveOutcome>("saveLogin", { origin: pending.origin, username: pending.username, password: pending.password });
@@ -390,18 +532,22 @@ async function savePendingFor(tabId: number, id: string): Promise<SaveOutcome> {
     // The user said no to "Replace what is saved?" in the app: that is the answer, so the captured
     // password is dropped and nothing asks again or saves by another route.
     if (!(e instanceof BrokerError && e.code === "denied")) throw e;
-    await chrome.storage.session.remove(`pending:${tabId}`);
+    await removePending(tabId, pending);
     return { id: pending.id, status: "declined" };
   }
-  await chrome.storage.session.remove(`pending:${tabId}`);
+  await removePending(tabId, pending);
   return outcome;
 }
 
+/** Not now (`never` false) drops this capture; Never for this site drops every capture of its site and remembers the site. */
 async function dismissPendingFor(tabId: number, id: string, never: boolean) {
-  const pending = await pendingFor(tabId);
-  if (!pending || pending.id !== id) return;
+  const pending = await pendingFor(tabId, id);
+  if (!pending) return;
   if (never) await (await local()).set({ neverSave: [...new Set([...(await neverSave()), pending.origin])] });
-  await chrome.storage.session.remove(`pending:${tabId}`);
+  await inTurn(tabId, async () => {
+    const queue = await liveQueue(tabId);
+    await writeQueue(tabId, queue.filter((p) => p.id !== id && !(never && p.origin === pending.origin)));
+  });
 }
 
 async function popupState(): Promise<PopupState> {
@@ -412,6 +558,7 @@ async function popupState(): Promise<PopupState> {
     tab: tab?.id !== undefined ? { id: tab.id, origin, host: origin ? new URL(origin).hostname : null, title: tab.title ?? "" } : null,
     logins: [],
     vault: null,
+    notices: tab?.id !== undefined ? await takeNotices(tab.id).catch(() => []) : [],
   };
   if (broker.state.phase !== "ready") {
     // Opening the popup is a user action, so it may connect (and start the app).
@@ -551,6 +698,7 @@ const decisions = new Decisions({
   findLogins: (origin) => findLoginsFor(origin, true),
   rememberFill,
   pendingInfo,
+  nextPending,
   markOffered,
   savePending: savePendingFor,
   dismissPending: dismissPendingFor,
@@ -646,10 +794,10 @@ chrome.runtime.onMessage.addListener((message: ToBackground | { kind: "brokerSta
 // it isn't running (it normally starts with Windows).
 chrome.runtime.onStartup.addListener(() => void broker.connect().catch(() => {}));
 chrome.runtime.onInstalled.addListener(() => void broker.connect().catch(() => {}));
-// A pending sign-in capture belongs to its tab.
+// A tab's captures (and what it was told about them) belong to it: closing the tab removes them.
 chrome.tabs.onRemoved.addListener((tabId) => {
   decisions.onTabRemoved(tabId);
-  void chrome.storage.session.remove([`pending:${tabId}`, `filled:${tabId}`, `seenUser:${tabId}`, `decidePanel:${tabId}`]);
+  void inTurn(tabId, () => chrome.storage.session.remove([`pending:${tabId}`, `saveNotice:${tabId}`, `filled:${tabId}`, `seenUser:${tabId}`, `decidePanel:${tabId}`]));
 });
 // A remembered fill belongs to its site: a navigation elsewhere forgets it (L-13).
 chrome.tabs.onUpdated.addListener((tabId, change) => void forgetFillOnNavigation(tabId, change.url).catch(() => {}));

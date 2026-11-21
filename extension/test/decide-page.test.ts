@@ -241,6 +241,42 @@ describe("one save offer; what it did is told after Save (L-14, 9.4b-1)", () => 
   });
 });
 
+describe("a save queue's errors are visible (B-8, 9.4b-2)", () => {
+  const info = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" };
+
+  test("the tab's notices are shown under the offer, as text", async () => {
+    await openPage({ ...info, notices: ["The sign-in as <b>bob</b> on a.example was not kept for saving."] });
+    expect(main().textContent).toContain("The sign-in as <b>bob</b> on a.example was not kept for saving.");
+    expect(main().querySelector("b")).toBeNull();
+    expect(button("Save")).toBeDefined();
+  });
+
+  test("an offer whose capture ran out says so and has no Save", async () => {
+    await openPage({ ...info, expired: true });
+    expect(main().textContent).toContain("This offer to save the login ran out. Nothing was saved.");
+    expect(button("Save")).toBeUndefined();
+    expect(button("Close")).toBeDefined();
+  });
+
+  test("Save after it ran out says so instead of closing", async () => {
+    await openPage(info);
+    answers.decisionAnswer = () => ({ ok: false, code: "expired", message: "This offer to save the login ran out. Nothing was saved." });
+    button("Save").click();
+    await until(() => main().textContent!.includes("ran out"));
+    expect(button("Close")).toBeDefined();
+  });
+
+  test("an open offer that runs out is redrawn by the keep-alive", async () => {
+    timing.keepAliveMs = 20;
+    let expired = false;
+    await openPage(info, { decisionInfo: () => ({ ok: true, data: expired ? { ...info, expired: true } : info }) });
+    expect(button("Save")).toBeDefined();
+    expired = true;
+    await until(() => main().textContent!.includes("ran out"));
+    expect(button("Save")).toBeUndefined();
+  });
+});
+
 describe("choose a login", () => {
   const info = { decision: "chooseLogin", origin: "https://a.example", host: "a.example" };
 

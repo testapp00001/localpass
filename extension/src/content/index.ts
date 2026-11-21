@@ -8,7 +8,7 @@ import { type ChooseOutcome, type DecisionRequest, FILL_PORT, type FillDelivery,
 import type { LoginFill } from "../shared/protocol";
 import { MAX_CAPTURE_CHARS } from "../shared/limits";
 import { ask, askDecision } from "./ask";
-import { type LoginForm, findLoginForms, setValue } from "./detect";
+import { type LoginForm, findLoginForms, isOtherAction, isSubmitClick, setValue } from "./detect";
 import { opaqueOrigin } from "./origin";
 import { conditionalPending, conditionalRequest, installPasskeyBridge, resolveConditional } from "./passkeys";
 import { hideBadge, showBadge } from "./ui";
@@ -164,21 +164,33 @@ function seenUser(form: LoginForm): void {
   void ask({ kind: "seenUser", username }).catch(() => {});
 }
 
+/** Input types where Enter sends the form (a text-like box), as opposed to a button, a check box or a picker. */
+const NO_ENTER_SUBMIT = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range", "hidden"]);
+
+/**
+ * Only an intended submission is captured (B-9, 9.4b-2): the form's submit event (unless its submitter names another
+ * action, such as a Cancel submit button), a click on a control that sends the sign-in (`isSubmitClick`: a real submit
+ * button, or in a custom sign-in the form's only button or the one named Sign in, Next, ...; never a show-password
+ * toggle, Cancel or reset), and Enter in a text or password box of the form. Not every button-like click inside it.
+ */
 function watchSubmissions(): void {
   document.addEventListener(
     "submit",
     (e) => {
       const form = formOf(e.target as Element);
-      if (form) capture(form, sentByUser(e));
+      if (!form) return;
+      const submitter = (e as SubmitEvent).submitter ?? null;
+      if (submitter && isOtherAction(submitter, form)) return;
+      capture(form, sentByUser(e));
     },
     true,
   );
   document.addEventListener(
     "click",
     (e) => {
-      const button = (e.target as Element | null)?.closest?.('button, input[type="submit"], [role="button"]');
-      const form = formOf(button ?? null);
-      if (form) capture(form, sentByUser(e));
+      const target = e.target as Element | null;
+      const form = formOf(target?.closest?.('button, input, [role="button"]') ?? null);
+      if (form && isSubmitClick(target, form)) capture(form, sentByUser(e));
     },
     true,
   );
@@ -186,7 +198,9 @@ function watchSubmissions(): void {
     "keydown",
     (e) => {
       if (e.key !== "Enter") return;
-      const form = formOf(e.target as Element);
+      const box = e.target;
+      if (!(box instanceof HTMLInputElement) || NO_ENTER_SUBMIT.has(box.type.toLowerCase())) return;
+      const form = formOf(box);
       if (form) capture(form, sentByUser(e));
     },
     true,

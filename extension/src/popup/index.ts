@@ -6,6 +6,7 @@ import { local } from "../background/storage";
 import { timing } from "../decide/timing";
 import { BrokerError, type LoginMatch } from "../shared/protocol";
 import { browserName, userCheckName } from "../shared/platform";
+import { displayText } from "../shared/limits";
 
 /** How the app confirms it is you: Windows Hello on Windows, the master password elsewhere. Known before the first render. */
 let CONFIRM = "";
@@ -146,9 +147,15 @@ function button(label: string, onClick: () => void, primary = false): HTMLButton
   return b;
 }
 
+/**
+ * What the background told this popup about the tab's captures (a save offer that ran out, a sign-in not kept because
+ * too many wait; B-8, 9.4b-2). It hands each over once, so the popup keeps them while it is open and shows them first.
+ */
+let notices: string[] = [];
+
 function show(...nodes: Node[]) {
   firstFill = null;
-  main.replaceChildren(...nodes);
+  main.replaceChildren(...notices.map((text) => h("p", { class: "error" }, displayText(text, 300))), ...nodes);
   hold();
   placeFocus();
 }
@@ -375,6 +382,7 @@ function renderReady(state: PopupState) {
 async function refresh() {
   try {
     const state = await ask<PopupState>({ kind: "state" });
+    notices = [...notices, ...(state.notices ?? [])];
     await confirmKnown;
     render(state);
   } catch (e) {

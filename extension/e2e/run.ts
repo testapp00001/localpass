@@ -50,6 +50,20 @@ const signupPage = `<!doctype html><title>Sign up</title>
   <button type="submit">Create account</button>
 </form>`;
 
+/**
+ * B-9 (9.4b-2): a sign-in with a show-password toggle and a Cancel button that leaves without signing in. Neither click
+ * is a submission, so nothing typed here may be offered for saving.
+ */
+const showPasswordPage = `<!doctype html><title>Show password</title>
+<form method="post" action="/session" id="login">
+  <input name="username" autocomplete="username" placeholder="Username">
+  <input name="password" type="password" id="pw" placeholder="Password">
+  <button type="button" id="show" aria-label="Show password" aria-controls="pw"
+    onclick="const p = document.getElementById('pw'); p.type = p.type === 'password' ? 'text' : 'password'">Show</button>
+  <button type="button" id="cancel" onclick="location.href = '/dashboard'">Cancel</button>
+  <button type="submit">Sign in</button>
+</form>`;
+
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -82,6 +96,7 @@ const server = Bun.serve({
     if (url.pathname === "/two-step") return new Response(accountStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/two-step/password") return new Response(passwordStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/signup") return new Response(signupPage, { headers: { "content-type": "text/html" } });
+    if (url.pathname === "/show-password") return new Response(showPasswordPage, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/session") return new Response(null, { status: 303, headers: { location: "/dashboard" } });
     if (url.pathname === "/dashboard") return new Response("<!doctype html><title>Dashboard</title><h1>Welcome</h1>", { headers: { "content-type": "text/html" } });
     return new Response("not found", { status: 404 });
@@ -389,6 +404,68 @@ try {
   const made = await value(page, "password");
   check("the generated password fills both new password boxes, and not the user name", made.length >= 12 && (await value(page, "confirm")) === made && (await value(page, "username")) === "", `${made.length} characters`);
   check("the generated password never reached the panel", !(await panelText(generator).catch(() => "")).includes(made));
+
+  // B-8 (9.4b-2): the audit's case. The sign-up with the generated password is sent, its save panel opens and is closed
+  // (the offer waits behind the badge), the badge on the next form is used for a pick: the save is still offered
+  // afterwards, from the toolbar icon, and Save stores the generated password.
+  // (The pick's panel first closes: while a panel is open Chrome refuses to open another, and the offer would wait.)
+  check("B-8: the pick's panel has closed", await panelClosed(generator));
+  await page.type('input[name="username"]', "gina");
+  offer = panels.next();
+  await page.click("button[type=submit]");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  savePanel = await offer;
+  check("B-8: the sign-up with a generated password is offered", (await panelShows(savePanel, /gina on localhost/)).includes("gina on localhost"));
+  await savePanel.evaluate(() => window.close()).catch(() => {});
+  if (!(await panelClosed(savePanel, 2000))) await savePanel.close().catch(() => {});
+  check("B-8: closed, the offer waits behind the toolbar badge", (await panelClosed(savePanel)) && (await sleep(300), (await toolbarBadge(chrome)) === "1"));
+  await page.goto(`http://localhost:${port}/login`);
+  await sleep(500);
+  const between = await openPicker(page);
+  check("B-8: the badge on the next form opens the pick", (await panelShows(between, /Local site/)).includes("Local site"));
+  await panelClick(between, "Cancel");
+  await panelClosed(between);
+  await sleep(500);
+  check("B-8: after the pick the save still waits behind the badge", (await toolbarBadge(chrome)) === "1" && !vault().some((i) => i.username === "gina"));
+  {
+    // The user's click on the toolbar icon (see 8.3c part 2: `openPopup` from the extension's own tab).
+    await page.bringToFront();
+    const again = panels.next();
+    const asked = await popup.evaluate(() => chrome.action.openPopup().then(() => "ok", (e: Error) => e.message));
+    const shownAgain = await again.catch(() => null);
+    const againText = shownAgain ? await panelShows(shownAgain, /gina on localhost/) : `openPopup: ${asked}`;
+    check("B-8: the toolbar icon shows the save offer again", againText.includes("Save this login to LocalPass?") && againText.includes("gina on localhost"), againText);
+    if (shownAgain) {
+      await panelClick(shownAgain, "Save");
+      await waitForHost((l) => l.startsWith("VAULT ") && l.includes('"gina"'), 10000).catch(() => "");
+      check("B-8: Save stores the generated password", vault().some((i) => i.username === "gina" && i.password === made));
+      await panelClosed(shownAgain);
+    }
+  }
+
+  // B-9 (9.4b-2): a show-password toggle and a Cancel button are not submissions: nothing typed is offered.
+  await page.goto(`http://localhost:${port}/show-password`);
+  await page.type('input[name="username"]', "hank");
+  await page.type('input[name="password"]', "hank-abandoned");
+  await page.click("#show");
+  check("B-9: the show-password button works (the box shows text)", (await page.$eval("#pw", (el) => (el as HTMLInputElement).type)) === "text");
+  offer = panels.next(4000);
+  offer.catch(() => {});
+  await page.click("#cancel");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  check("B-9: show password and Cancel offer nothing to save", (await offer.then(() => false, () => true)) && (await toolbarBadge(chrome)) === "");
+  // The control: the same page's real Sign in is offered.
+  await page.goto(`http://localhost:${port}/show-password`);
+  await page.type('input[name="username"]', "hank");
+  await page.type('input[name="password"]', "hank-real");
+  await page.click("#show");
+  offer = panels.next();
+  await page.click("button[type=submit]");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  savePanel = await offer;
+  check("B-9: the page's Sign in is offered", (await panelShows(savePanel, /hank on localhost/)).includes("hank on localhost"));
+  await panelClick(savePanel, "Not now");
+  await panelClosed(savePanel);
   await page.goto(`http://localhost:${port}/login`);
   await sleep(500);
   const loginPicker = await openPicker(page);

@@ -42,3 +42,17 @@ export function saveMessage(outcome: SaveOutcome): string {
   if (outcome.status === "declined") return "You chose not to replace the saved password. Nothing was changed.";
   return outcome.status === "created" ? "Saved to LocalPass." : outcome.status === "updated" ? "Password updated in LocalPass." : "Already saved.";
 }
+
+/** What a save offer says when its capture ran out before the user saved it (B-8, 9.4b-2). */
+export const SAVE_EXPIRED = "This offer to save the login ran out. Nothing was saved.";
+
+/** The notice for a capture that ran out while it waited (shown in the tab's save panel, or the toolbar popup). */
+export function expiredText(n: { host: string; username: string; minutes: number }): string {
+  return `The offer to save ${displayText(n.username, 60) || "a login"} on ${displayText(n.host, 80)} ran out after ${n.minutes} minutes. Nothing was saved.`;
+}
+
+/** The notice for a capture that was not kept because too many wait already (in the tab, or in the browser). */
+export function notKeptText(n: { host: string; username: string; inTab: boolean; limit: number }): string {
+  const where = n.inTab ? "in this tab" : "in this browser";
+  return `The sign-in as ${displayText(n.username, 60) || "(no username)"} on ${displayText(n.host, 80)} was not kept for saving: ${n.limit} logins already wait ${where}. Save or dismiss them first.`;
+}

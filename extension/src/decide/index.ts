@@ -12,7 +12,7 @@ import { displayText } from "../shared/limits";
 import type { DecisionAnswer, DecisionDone, DecisionInfo, FindLoginsReply, PanelNote, Reply, ToBackground } from "../shared/messages";
 import { userCheckName } from "../shared/platform";
 import { BrokerError, type PasskeyCandidate } from "../shared/protocol";
-import { SAVE_OFFER, createDialogLines, describePasskey } from "../shared/shown";
+import { SAVE_EXPIRED, SAVE_OFFER, createDialogLines, describePasskey } from "../shared/shown";
 import { timing } from "./timing";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -248,6 +248,8 @@ async function carryOut(a: DecisionAnswer, failed: string, extra: Button[]) {
     paused = false;
     working = false;
     if (code(e) === "cancelled" || code(e) === "notFound") return window.close();
+    // A save whose capture ran out while the panel was open: say so (B-8, 9.4b-2).
+    if (code(e) === "expired") return show([SAVE_EXPIRED], [close]);
     show([code(e) === "denied" ? "Nothing was changed." : failed, text(e)], [...extra, close]);
   }
 }
@@ -309,10 +311,20 @@ async function choosePasskey(info: Extract<DecisionInfo, { decision: "passkeyGet
   );
 }
 
+/** The view that says a save offer ran out was shown (the keep-alive does not draw it again). */
+let shownExpired = false;
+
 function saveLogin(info: Extract<DecisionInfo, { decision: "saveLogin" }>) {
+  // Its capture ran out (the panel was open, or shown again just then): nothing can be saved, and the user is told.
+  if (info.expired) {
+    shownExpired = true;
+    return show([SAVE_EXPIRED], [close]);
+  }
   const offer = SAVE_OFFER;
+  // What the user is told about the tab's other captures (one ran out, one was not kept): built by the background, as text.
+  const notices = (info.notices ?? []).map((n) => displayText(n, 300));
   show(
-    [offer.question, `${displayText(info.username, 60) || "(no username)"} on ${displayText(info.host, 80)}`, ...failedLines(info)],
+    [offer.question, `${displayText(info.username, 60) || "(no username)"} on ${displayText(info.host, 80)}`, ...failedLines(info), ...notices],
     [
       { label: offer.button, primary: true, onClick: () => void carryOut({ action: "save" }, offer.failed, []) },
       { label: "Not now", safe: true, dismiss: true, onClick: cancel.onClick },
@@ -375,12 +387,18 @@ async function chooseLogin(info: Extract<DecisionInfo, { decision: "chooseLogin"
 function keepAlive() {
   const timer = setInterval(() => {
     if (paused) return;
-    ask<DecisionInfo>({ kind: "decisionInfo", id }).catch((e) => {
-      if (code(e) !== "notFound") return;
-      clearInterval(timer);
-      if (panel) return toPopup();
-      show(["This request is no longer open.", "LocalPass forgot it. Try again from the page."], [{ label: "Close", safe: true, dismiss: true, onClick: () => window.close() }]);
-    });
+    ask<DecisionInfo>({ kind: "decisionInfo", id }).then(
+      (info) => {
+        // A save offer whose capture ran out while it was on screen says so at once.
+        if (info.decision === "saveLogin" && info.expired && !working && !shownExpired) render(info);
+      },
+      (e) => {
+        if (code(e) !== "notFound") return;
+        clearInterval(timer);
+        if (panel) return toPopup();
+        show(["This request is no longer open.", "LocalPass forgot it. Try again from the page."], [{ label: "Close", safe: true, dismiss: true, onClick: () => window.close() }]);
+      },
+    );
   }, timing.keepAliveMs);
 }
 

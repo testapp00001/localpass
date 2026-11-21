@@ -70,9 +70,12 @@ async function offer(sender: ReturnType<typeof page> = page()): Promise<{ id: st
   const reply = await call({ kind: "pendingSave" }, sender);
   if (!reply.data) return null;
   expect(Object.keys(reply.data)).toEqual(["id"]);
-  const stored = fake.session.data[`pending:${sender.tab.id}`] as Record<string, unknown> | undefined;
+  const stored = queueOf(sender.tab.id).find((p) => p.id === reply.data.id);
   return { id: reply.data.id, username: stored?.username };
 }
+
+/** The captures waiting in a tab (session storage `pending:<tab>`, oldest first). */
+const queueOf = (tabId = 7) => (fake.session.data[`pending:${tabId}`] as Record<string, unknown>[] | undefined) ?? [];
 
 /** A login filled through the popup into tab `tabId` at `url` (what the worker remembers, so the sign-in after it is not offered). */
 async function filledFromPopup(url = "https://a.example/login", tabId = 7) {
@@ -208,7 +211,7 @@ describe("what a content script may no longer ask by itself (8.3b)", () => {
       await boot((request) => (request.op === "fillLogin" ? FILL : request.op === "generatePassword" ? { password: "Zx9" } : { op: request.op }));
       await call({ kind: "capture", username: "alice", password: "typed-pw" }, page());
       // The real id, so a refusal cannot hide behind "nothing to save".
-      if ("id" in message) message.id = (fake.session.data["pending:7"] as { id: string }).id;
+      if ("id" in message) message.id = queueOf(7).at(-1)!.id as string;
       const before = JSON.stringify(fake.session.data);
       expect(await call(message, page()), message.kind).toMatchObject({ ok: false, code: "forbidden" });
       expect(requests).toEqual([]);
@@ -591,7 +594,7 @@ describe("a remembered fill is bound to its site, document and lifetime (L-13, 9
     expect((await offer(page("https://b.example/login")))).toMatchObject({ username: "" });
     // A's own filled page, a moment later, is still recognised: B's capture stays the one offered.
     await call({ kind: "capture", username: "alice", password: "pw" }, page("https://a.example/login"));
-    expect(fake.session.data["pending:7"]).toMatchObject({ origin: "https://b.example", username: "" });
+    expect(queueOf(7)).toMatchObject([{ origin: "https://b.example", username: "" }]);
   });
 
   test("another address of the same site keeps the fill (a redirect or the next step of a sign-in)", async () => {
@@ -739,7 +742,7 @@ describe("no answer from the app before the user's Save (L-14, 9.4b-1)", () => {
     const start = Date.now();
     const replies = [await call({ kind: "pendingSave" }, page()), await call({ kind: "pendingSave" }, page("https://a.example/home"))];
     const took = Date.now() - start;
-    const stored = fake.session.data["pending:7"] as Record<string, unknown>;
+    const stored = queueOf(7).at(-1);
     return {
       capture,
       // The id is random per capture; its shape is what a page sees.
@@ -931,7 +934,7 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
   let savedIdb: unknown;
   let toolbar: ReturnType<typeof installToolbar>;
   const panelOf = (id: string) => `chrome-extension://${EXT}/decide.html?id=${id}&presentation=panel`;
-  const pendingOf = (tab = 7) => fake.session.data[`pending:${tab}`] as Record<string, unknown> | undefined;
+  const pendingOf = (tab = 7) => queueOf(tab).at(-1);
 
   async function firefox(answer?: (request: Json) => unknown, seed?: () => void) {
     savedIdb = flag.indexedDB;
@@ -998,7 +1001,7 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
         fake.session.data = {
           "decidePanel:8": stale,
           "decidePanel:7": kept,
-          "pending:7": { id: "cap", origin: "https://a.example", username: "zoe", password: "pw", tabId: 7, at: Date.now(), offered: true, decisionId: "keep-id" },
+          "pending:7": [{ id: "cap", origin: "https://a.example", username: "zoe", password: "pw", tabId: 7, at: Date.now(), offered: true, decisionId: "keep-id" }],
         };
         toolbar.popups.set(8, stale);
         toolbar.badges.set(8, "1");
@@ -1024,7 +1027,7 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
       await firefox(undefined, () => {
         fake.session.data = {
           "decidePanel:7": kept,
-          "pending:7": { id: "cap", origin: "https://a.example", username: "zoe", password: "pw", tabId: 7, at: Date.now() - 3 * 60_000, offered: true, decisionId: "old-id" },
+          "pending:7": [{ id: "cap", origin: "https://a.example", username: "zoe", password: "pw", tabId: 7, at: Date.now() - 10 * 60_000 - 1000, offered: true, decisionId: "old-id" }],
         };
         toolbar.popups.set(7, kept);
         toolbar.badges.set(7, "1");
@@ -1032,6 +1035,197 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
       expect(await call({ kind: "decisionInfo", id: "old-id" }, { id: EXT, url: kept })).toMatchObject({ ok: false, code: "notFound" });
       expect(toolbar.popups.get(7)).toBe(`chrome-extension://${EXT}/popup.html`);
       expect(toolbar.badges.get(7)).toBe("");
+    } finally {
+      done();
+    }
+  });
+
+  // ---- B-8 (9.4b-2): a waiting save survives other decisions; a bounded queue with visible errors ----
+
+  const panelSender = (id: string) => ({ id: EXT, url: panelOf(id) });
+  const popupDecision = (tab = 7) => new URL(toolbar.popups.get(tab) ?? "http://x/").searchParams.get("id");
+  const PICK = { decision: "chooseLogin", newPassword: true };
+  const GET = { decision: "passkeyGet", rpId: "a.example", allow: [], challenge: "AAAA", uv: "preferred" };
+
+  /** A sign-up with a generated password is sent, offered by itself, and its panel closed: it waits behind the badge. */
+  async function waitingSave(username = "zoe", password = "Gen-9f$k2") {
+    await call({ kind: "capture", username, password, byUser: true }, page("https://a.example/signup"));
+    const { id } = (await offer(page("https://a.example/welcome")))!;
+    const first = call({ kind: "decide", ref: "save-1", request: { decision: "saveLogin", id } }, page("https://a.example/welcome"));
+    await until(() => toolbar.opened.length === 1 && pendingOf()?.offered === true);
+    return { id, decision: popupDecision()!, first };
+  }
+
+  /** The Firefox build keeps its pairing in IndexedDB: the test's credentials go there too, so Save can reach the app. */
+  async function pairedFirefox() {
+    await firefox(savedLogins([]));
+    const { local } = await import("../src/background/storage");
+    await (await local()).set({ clientId: fake.local.data.clientId, secret: fake.local.data.secret });
+  }
+
+  test("B-8: a generated-password save survives a pick and a passkey request in the tab, is offered again behind the badge, and Save works", async () => {
+    try {
+      await pairedFirefox();
+      const save = await waitingSave();
+      expect(toolbar.badges.get(7)).toBe("1");
+      for (const request of [PICK, GET]) {
+        const opened = toolbar.opened.length;
+        const other = call({ kind: "decide", ref: `other-${request.decision}`, request }, page("https://a.example/login"));
+        await until(() => toolbar.opened.length === opened + 1 && popupDecision() !== save.decision);
+        // The newer request is shown; the save's capture is still there (never dismissed).
+        expect(queueOf()).toHaveLength(1);
+        expect(queueOf()[0]).toMatchObject({ id: save.id, password: "Gen-9f$k2" });
+        const otherId = popupDecision()!;
+        expect((await call({ kind: "decisionAnswer", id: otherId, answer: { action: "cancel" } }, panelSender(otherId))).ok).toBe(true);
+        expect((await other).ok).toBe(false);
+        // Offered again under its old decision id, behind the badge: no panel opens by itself.
+        await until(() => popupDecision() === save.decision && toolbar.badges.get(7) === "1", 1500, "the save offered again");
+        await sleep(20);
+        expect(toolbar.opened).toHaveLength(opened + 1);
+      }
+      expect((await save.first).ok).toBe(false); // that page's request was replaced; the capture was not
+      const info = await call({ kind: "decisionInfo", id: save.decision }, panelSender(save.decision));
+      expect(info).toMatchObject({ ok: true, data: { decision: "saveLogin", username: "zoe", host: "a.example" } });
+      expect(await call({ kind: "decisionAnswer", id: save.decision, answer: { action: "save" } }, panelSender(save.decision))).toMatchObject({ ok: true, data: { message: "Saved to LocalPass." } });
+      expect(requests.filter((r) => r.op === "saveLogin")).toEqual([expect.objectContaining({ origin: "https://a.example", username: "zoe", password: "Gen-9f$k2" })]);
+      expect(queueOf()).toEqual([]);
+    } finally {
+      done();
+    }
+  });
+
+  test("B-8: two captures in a tab are both kept; after the newer one is saved the older one is offered", async () => {
+    try {
+      await firefox(savedLogins([]));
+      const older = await waitingSave("zoe", "zoe-pw");
+      await call({ kind: "capture", username: "yan", password: "yan-pw", byUser: true }, page("https://a.example/login"));
+      expect(queueOf().map((p) => p.username)).toEqual(["zoe", "yan"]);
+      // The page after the second sign-in is offered the newer capture; the older one's decision is only hidden.
+      const newer = (await offer(page("https://a.example/home")))!;
+      expect(newer.username).toBe("yan");
+      void call({ kind: "decide", ref: "save-2", request: { decision: "saveLogin", id: newer.id } }, page("https://a.example/home"));
+      await until(() => toolbar.opened.length === 2 && popupDecision() !== older.decision);
+      const newerDecision = popupDecision()!;
+      await call({ kind: "decisionAnswer", id: newerDecision, answer: { action: "save" } }, panelSender(newerDecision));
+      await until(() => popupDecision() === older.decision, 1500, "the older save offered again");
+      expect(queueOf().map((p) => p.username)).toEqual(["zoe"]);
+      expect((await call({ kind: "decisionInfo", id: older.decision }, panelSender(older.decision))).data).toMatchObject({ username: "zoe" });
+    } finally {
+      done();
+    }
+  });
+
+  test("B-8: the same account sent again keeps one entry with the newest password; another account is a second entry", async () => {
+    await boot();
+    for (const password of ["first-try", "second-try", "third-try"]) await call({ kind: "capture", username: "Pat", password }, page());
+    const first = queueOf()[0]!.id;
+    await call({ kind: "capture", username: " pat ", password: "fourth-try" }, page("https://a.example/retry"));
+    expect(queueOf()).toHaveLength(1);
+    expect(queueOf()[0]).toMatchObject({ id: first, password: "fourth-try" });
+    // Another site, or another account, is not the same entry.
+    await call({ kind: "capture", username: "pat", password: "b-pw" }, page("https://b.example/login"));
+    await call({ kind: "capture", username: "quinn", password: "q-pw" }, page());
+    expect(queueOf().map((p) => [p.origin, p.username, p.password])).toEqual([
+      ["https://a.example", " pat ", "fourth-try"],
+      ["https://b.example", "pat", "b-pw"],
+      ["https://a.example", "quinn", "q-pw"],
+    ]);
+  });
+
+  test("B-8: a full queue keeps what it has and says so in the panel and in the popup; nothing is told to the page", async () => {
+    await boot();
+    const replies = [];
+    for (const user of ["u1", "u2", "u3", "u4"]) replies.push(await call({ kind: "capture", username: user, password: `${user}-pw` }, page()));
+    // The fourth reply is the same as the others: the page cannot tell it was not kept.
+    for (const r of replies) expect(r).toEqual(replies[0]!);
+    expect(queueOf().map((p) => p.username)).toEqual(["u1", "u2", "u3"]);
+    expect((await call({ kind: "pendingSave" }, page())).data).toEqual({ id: queueOf()[2]!.id });
+    // The panel for a waiting capture shows the notice.
+    const windows = installWindows();
+    const sender = page();
+    void call({ kind: "decide", ref: "r", request: { decision: "saveLogin", id: queueOf()[2]!.id } }, sender);
+    await until(() => windows.created.length === 1);
+    const w = windows.created[0]!;
+    const decision = new URL(w.url).searchParams.get("id")!;
+    const info = await call({ kind: "decisionInfo", id: decision }, { id: EXT, url: w.url, tab: { id: 1, windowId: w.windowId } });
+    expect(info.data.notices).toEqual([expect.stringContaining("u4 on a.example was not kept for saving: 3 logins already wait in this tab")]);
+    // The toolbar popup tells it once.
+    fake.tabs = [{ id: 7, url: "https://a.example/login" }];
+    const state = await call({ kind: "state" }, popup);
+    expect(state.data.notices).toEqual([expect.stringContaining("u4 on a.example was not kept")]);
+    expect((await call({ kind: "state" }, popup)).data.notices).toEqual([]);
+  });
+
+  test("B-8: the whole browser holds at most 12; the 13th is not kept and its tab is told", async () => {
+    await boot();
+    for (const tab of [1, 2, 3, 4]) for (const user of ["a", "b", "c"]) await call({ kind: "capture", username: user, password: "pw" }, page("https://a.example/login", tab));
+    await call({ kind: "capture", username: "d", password: "pw" }, page("https://a.example/login", 5));
+    expect(queueOf(5)).toEqual([]);
+    fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+    expect((await call({ kind: "state" }, popup)).data.notices).toEqual([expect.stringContaining("12 logins already wait in this browser")]);
+  });
+
+  test("B-8: a capture lives 10 minutes; one that ran out is removed and the user is told, also in an open panel", async () => {
+    try {
+      await firefox(savedLogins([]));
+      const save = await waitingSave();
+      // Just inside its life it is still offered.
+      (queueOf()[0] as { at: number }).at -= 10 * 60_000 - 5000;
+      expect((await offer(page()))?.id).toBe(save.id);
+      (queueOf()[0] as { at: number }).at -= 10_000;
+      // The panel shown now says it ran out, and Save says so too instead of closing silently.
+      expect((await call({ kind: "decisionInfo", id: save.decision }, panelSender(save.decision))).data).toMatchObject({ decision: "saveLogin", expired: true });
+      expect(queueOf()).toEqual([]);
+      expect(await call({ kind: "decisionAnswer", id: save.decision, answer: { action: "save" } }, panelSender(save.decision))).toMatchObject({ ok: false, code: "expired" });
+      expect(requests.filter((r) => r.op === "saveLogin")).toEqual([]);
+      expect((await offer(page()))).toBeNull();
+      fake.tabs[0] = { ...fake.tabs[0]!, id: 7, url: "https://a.example/login" };
+      expect((await call({ kind: "state" }, popup)).data.notices).toEqual([expect.stringContaining("The offer to save zoe on a.example ran out after 10 minutes")]);
+    } finally {
+      done();
+    }
+  });
+
+  test("B-8: Not now drops only its capture; Never drops every capture of that site and remembers it", async () => {
+    try {
+      await firefox(savedLogins([]));
+      await call({ kind: "capture", username: "x1", password: "p" }, page());
+      await call({ kind: "capture", username: "y1", password: "p" }, page("https://b.example/login"));
+      const save = await waitingSave("x2", "p2");
+      await call({ kind: "decisionAnswer", id: save.decision, answer: { action: "cancel" } }, panelSender(save.decision));
+      expect(queueOf().map((p) => p.username)).toEqual(["x1", "y1"]);
+      // The newest one left is offered by itself (it never was); Never for this site drops every capture of b.example.
+      await until(() => toolbar.opened.length === 2, 1500, "the next capture offered");
+      const next = popupDecision()!;
+      expect((await call({ kind: "decisionInfo", id: next }, panelSender(next))).data).toMatchObject({ username: "y1", host: "b.example" });
+      await call({ kind: "capture", username: "y2", password: "p" }, page("https://b.example/login"));
+      await call({ kind: "decisionAnswer", id: next, answer: { action: "never" } }, panelSender(next));
+      expect(queueOf().map((p) => p.username)).toEqual(["x1"]);
+      // And b.example is remembered: its next sign-in is not kept.
+      await call({ kind: "capture", username: "y3", password: "p" }, page("https://b.example/login"));
+      expect(queueOf().map((p) => p.username)).toEqual(["x1"]);
+    } finally {
+      done();
+    }
+  });
+
+  test("B-8: after a restart the queue is still there and the offered save waits again", async () => {
+    try {
+      const now = Date.now();
+      await firefox(undefined, () => {
+        fake.session.data = {
+          "pending:7": [
+            { id: "cap-1", origin: "https://a.example", username: "zoe", password: "pw1", tabId: 7, at: now, offered: true, decisionId: "keep-id" },
+            { id: "cap-2", origin: "https://a.example", username: "yan", password: "pw2", tabId: 7, at: now },
+          ],
+        };
+      });
+      await until(() => popupDecision() === "keep-id" && toolbar.badges.get(7) === "1");
+      expect(toolbar.opened).toEqual([]);
+      expect(queueOf().map((p) => p.id)).toEqual(["cap-1", "cap-2"]);
+      expect((await call({ kind: "decisionInfo", id: "keep-id" }, panelSender("keep-id"))).data).toMatchObject({ username: "zoe" });
+      // The page asks for the newest; it gets its own offer, and the older one waits.
+      expect((await offer(page()))?.id).toBe("cap-2");
     } finally {
       done();
     }

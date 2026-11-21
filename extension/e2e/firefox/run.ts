@@ -589,12 +589,12 @@ try {
     }
     return tab;
   };
-  /** The keys of the capture the background keeps for the active tab (session storage `pending:<tab>`), never values. */
+  /** The keys of the newest capture the background keeps for the active tab (session storage `pending:<tab>`, a queue since 9.4b-2), never values. */
   const capturedKeys = async (): Promise<string[] | null> =>
     JSON.parse(
       await h.ev<string>(
         popup,
-        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const p = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; return JSON.stringify(p ? Object.keys(p).sort() : null); })`,
+        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const q = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; const p = Array.isArray(q) ? q.at(-1) : null; return JSON.stringify(p ? Object.keys(p).sort() : null); })`,
       ),
     );
   const SAME_OFFER = /^localhost \|.*Save this login to LocalPass\?.*on localhost.*\| Save \|/;

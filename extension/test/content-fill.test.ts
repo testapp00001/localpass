@@ -328,3 +328,82 @@ describe("the badge asks for LocalPass's picker (8.3b)", () => {
     }
   });
 });
+
+describe("only an intended submission is captured (B-9, 9.4b-2)", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const trusted = <E extends Event>(e: E) => (Object.defineProperty(e, "isTrusted", { value: true }), e);
+  const captures = () => sent.filter((m) => m.kind === "capture");
+  async function page(html: string, user = "hal") {
+    document.body.innerHTML = html;
+    await sleep(400);
+    sent.length = 0;
+    const u = document.querySelector('input[name="username"]') as HTMLInputElement | null;
+    if (u) u.value = user;
+    (document.querySelector('input[name="password"]') as HTMLInputElement).value = `${user}-pw`;
+  }
+  const click = (selector: string) => document.querySelector(selector)!.dispatchEvent(trusted(new MouseEvent("click", { bubbles: true, cancelable: true })));
+  const FIELDS = `<input name="username" autocomplete="username"><input name="password" type="password" id="pw">`;
+
+  test("show-password, Cancel, reset and toggle controls in a form do not capture", async () => {
+    await page(`<form>${FIELDS}
+      <button type="button" id="show" aria-label="Show password">👁</button>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="reset" id="reset">Reset</button>
+      <button type="button" id="pressed" aria-pressed="false">◉</button>
+      <button type="button" id="ctl" aria-controls="pw">◉</button>
+      <span role="button" id="eye" title="Hide password">*</span>
+      <button type="submit" id="go">Sign in</button></form>`);
+    for (const id of ["show", "cancel", "reset", "pressed", "ctl", "eye"]) {
+      click(`#${id}`);
+      expect(captures(), id).toEqual([]);
+    }
+  });
+
+  test("the same controls in a custom sign-in (no form) do not capture either; its role=button Sign in does", async () => {
+    await page(`<div>${FIELDS}
+      <button type="button" id="pressed" aria-pressed="true"></button>
+      <div role="button" id="cancel">Cancel</div>
+      <button type="button" id="ctl" aria-controls="pw"></button>
+      <div role="button" id="go">Sign in</div></div>`, "ida");
+    for (const id of ["pressed", "cancel", "ctl"]) {
+      click(`#${id}`);
+      expect(captures(), id).toEqual([]);
+    }
+    click("#go");
+    expect(captures()).toEqual([{ kind: "capture", username: "ida", password: "ida-pw", byUser: true }]);
+  });
+
+  test("a custom sign-in whose only button has no name captures with it; one of two unnamed buttons does not", async () => {
+    await page(`<div>${FIELDS}<button type="button" id="only"><svg></svg></button></div>`, "jo");
+    click("#only");
+    expect(captures().map((m) => m.username)).toEqual(["jo"]);
+    await page(`<div>${FIELDS}<button type="button" id="a"></button><button type="button" id="b"></button></div>`, "kim");
+    click("#a");
+    expect(captures()).toEqual([]);
+  });
+
+  test("a submit button and Enter in a box capture; Enter on a button or a check box does not", async () => {
+    await page(`<form>${FIELDS}<input type="checkbox" name="remember"><button type="button" id="show">Show</button><button id="go">Log in</button></form>`, "lea");
+    for (const target of ["#show", 'input[name="remember"]']) {
+      document.querySelector(target)!.dispatchEvent(trusted(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    }
+    expect(captures()).toEqual([]);
+    document.querySelector('input[name="password"]')!.dispatchEvent(trusted(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(captures()).toEqual([{ kind: "capture", username: "lea", password: "lea-pw", byUser: true }]);
+    await page(`<form>${FIELDS}<button id="go">Log in</button></form>`, "max");
+    click("#go");
+    expect(captures().map((m) => [m.username, m.byUser])).toEqual([["max", true]]);
+  });
+
+  test("two steps: a role=button Next sends the account name, the password step's Sign in captures", async () => {
+    document.body.innerHTML = `<div><input name="username" type="email" autocomplete="username"><div role="button" id="next">Next</div></div>`;
+    await sleep(400);
+    sent.length = 0;
+    (document.querySelector('input[name="username"]') as HTMLInputElement).value = "nia@a.example";
+    click("#next");
+    expect(sent).toEqual([{ kind: "seenUser", username: "nia@a.example" }]);
+    await page(`<div><input name="password" type="password" autocomplete="current-password"><input type="hidden" name="x"><div role="button" id="go">Sign in</div></div>`, "nia");
+    click("#go");
+    expect(captures()).toEqual([{ kind: "capture", username: "", password: "nia-pw", byUser: true }]);
+  });
+});

@@ -89,12 +89,14 @@ export type DecisionAnswer =
 /**
  * What the decision panel (or window) shows: the site is the one the browser reported for the asking frame (for a
  * save, the one it reported for the sign-in). `working`: an answer (or the app's Unlock) is being carried
- * out. `failed`: what went wrong the last time an answer was carried out while no panel showed it.
+ * out. `failed`: what went wrong the last time an answer was carried out while no panel showed it. A save: `expired`, its
+ * capture ran out (nothing can be saved any more); `notices`, what the user is told about the tab's other captures (one
+ * ran out, one was not kept because too many wait).
  */
 export type DecisionInfo = { origin: string; host: string; working?: boolean; failed?: string } & (
   | { decision: "passkeyCreate"; request: PasskeyCreateInput }
   | { decision: "passkeyGet"; rpId: string }
-  | { decision: "saveLogin"; username: string }
+  | { decision: "saveLogin"; username: string; expired?: true; notices?: string[] }
   | { decision: "chooseLogin"; newPassword: boolean; passkeys: boolean }
 );
 
@@ -136,6 +138,8 @@ export interface PopupState {
   logins: LoginMatch[];
   /** The vault status when the popup asked, if connected. */
   vault: "locked" | "unlocked" | "noVault" | null;
+  /** What the user is told about the tab's captures (one ran out, one was not kept); shown once. */
+  notices: string[];
 }
 
 /** What a content script learns for its field's badge: "ok" or why LocalPass cannot help, and whether there are logins. */
