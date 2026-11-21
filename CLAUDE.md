@@ -6,7 +6,7 @@ LocalPass is a fully local password manager. The vault lives only on the user's 
 
 ## Current work
 
-**Phase 9 is the active approved work:** read `docs/handoff-phase9.md` and `docs/plans/2026-11-16-phase9-audit-remediation.md`. 9.1 is done; of 9.2, tasks 1a, 1b, 2 and 3a (vault recovery in the engine) are done, next are 3b (survivor review and import) and then 3c (front ends). Start from `docs/handoff-phase9.md`, "Resume here". Earlier phase notes below are historical context.
+**Phase 9 is the active approved work:** read `docs/handoff-phase9.md` and `docs/plans/2026-11-16-phase9-audit-remediation.md`. 9.1, 9.2 and 9.3 are complete in code; next is 9.4 (browser origin binding, save privacy and capture loss). Start from `docs/handoff-phase9.md`, "Resume here". Earlier phase notes below are historical context.
 
 Phases 0-4 (shared core, browser extension, passkeys, Android provider, Windows system passkey
 provider) are done. Phase 5 (hardening and release builds) is in progress: 5.1 (property tests),
@@ -57,6 +57,7 @@ bunx tsc --noEmit
 cargo build -p lp-broker --examples && cd extension && bun run build --e2e && bun run e2e/run.ts
 bun run e2e/app.ts       # the real debug app (own profile + WebView2 folder) with Settings, pairing approval, fill and a passkey; needs `cargo build -p localpass --features custom-protocol`
 bun run e2e/app-recovery.ts  # Windows: the recovery screens in the real debug app against `lp` as the other device (replace a vault, archive delete, survivor join with review); needs `cargo build -p localpass --features custom-protocol` and `cargo build -p lp-cli`, no browser
+bun run e2e/app-pairing.ts   # Windows: browser pairing in the real debug app with localpass.exe as the helper on the stdio protocol (Pair a browser window, countdown, Cancel, closed window, Approve with matching code, Deny, lock); needs `cd app && bun run build` then `cargo build -p localpass --features custom-protocol`, no browser, no registry keys
 bun run e2e/passkeys.ts  # passkeys against a local relying party (SimpleWebAuthn): register, sign in, conditional UI, locked vault, wrong site, fallback
 bun run e2e/host.ts      # localpass.exe as the native-messaging helper (pass the release exe path to test the GUI build)
 bun run e2e/windows-provider.ts  # ASSISTED: the real Windows passkey provider checked by a local SimpleWebAuthn relying party in a throwaway Edge profile; needs a person (Windows sheet, Hello), flags --all|--cancel|--locked|--app-closed, `--virtual` is the unattended self-test (notes, "Phase 4.6")

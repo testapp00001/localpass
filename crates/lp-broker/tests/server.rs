@@ -237,6 +237,38 @@ async fn a_declined_unlock_is_reported_as_locked() {
     assert_eq!(ok(c.request(&fill).await)["username"], "alice");
 }
 
+/// The panel's Unlock (e2e `run.ts` 5b): the unlock is itself the session change that 9.3b
+/// watches for, and the user's answer still reaches the client that asked, which then lists its
+/// logins in the session that unlock opened. A lock afterwards ends that: nothing carries over.
+#[tokio::test]
+async fn a_waiting_unlock_the_user_completes_answers_its_client_in_the_new_session() {
+    let s = setup(false, true);
+    s.host
+        .engine
+        .save_item(&login_item("Example", "https://example.com", "alice", "pw"))
+        .unwrap();
+    let mut c = paired_login(&s).await;
+    s.host.engine.lock();
+    let before = s.host.engine.session_generation();
+
+    let find = json!({"op": "findLogins", "origin": "https://example.com"});
+    assert_eq!(error_code(c.request(&find).await), "locked");
+    let unlock = c.send_request(&json!({"op": "unlock"})).await.unwrap();
+    eventually("the unlock prompt", || {
+        s.host.unlocks.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    s.host.unlock_gate.as_ref().unwrap().notify_one();
+    assert_eq!(ok(c.response(unlock).await)["status"], "unlocked");
+    assert_ne!(s.host.engine.session_generation(), before);
+    let found = ok(c.request(&find).await);
+    assert_eq!(found[0]["username"], "alice", "{found}");
+
+    s.host.engine.lock();
+    assert_eq!(error_code(c.request(&find).await), "locked");
+    assert_eq!(s.host.unlocks.load(Ordering::SeqCst), 1);
+}
+
 /// Pairs a client that calls itself `name` and returns its connection and credentials.
 async fn pair_named(s: &Setup, name: &str) -> (Client<DuplexStream>, lp_broker::client::Paired) {
     open_window(s);

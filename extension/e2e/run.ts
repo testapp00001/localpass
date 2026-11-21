@@ -420,9 +420,13 @@ try {
       check("and it does not open again", !(await panels.opens(2500)));
       continue;
     }
-    await first.close();
+    // The page closes itself, as Chrome's own closing of a panel reaches it (CDP's close only as a fallback), and the
+    // close is checked on its own: a panel the harness could not close is not reported as a missing reopen.
+    await first.evaluate(() => window.close()).catch(() => {});
+    if (!(await panelClosed(first, 2000))) await first.close().catch(() => {});
+    check("the harness closed the panel's page", await panelClosed(first));
     const again = await next.catch(() => null);
-    check("a panel closed after the Unlock worked opens again by itself", again !== null);
+    check("a panel closed after the Unlock worked opens again by itself", again !== null, again ? "" : `${panels.open()} panel(s) open`);
     if (!again) continue;
     const shownAgain = await panelShows(again, /Local site/);
     const held = await again.evaluate(() => [...document.querySelectorAll("button.row")].every((b) => b.getAttribute("aria-disabled") === "true"));
