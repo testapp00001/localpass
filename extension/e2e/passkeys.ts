@@ -7,7 +7,7 @@
 // that calls LocalPass declines still reach the browser's own implementation.
 
 import type { Page } from "puppeteer-core";
-import { EXTENSION_ID, Harness, Panels, inPageControls, panelClick, panelShows, sleep, toolbarBadge } from "./harness";
+import { EXTENSION_ID, Harness, Panels, inPageControls, panelClick, panelClosed, panelShows, sleep, toolbarBadge } from "./harness";
 import { startRelyingParty } from "./rp";
 
 const h = new Harness();
@@ -70,6 +70,9 @@ try {
   const refused = await panelShows(panel, /Could not create/i);
   check("the panel says a passkey already exists", /already exists/i.test(refused), refused);
   await panelClick(panel, "Close");
+  // The next request's panel opens only once this one has gone: Chrome refuses `openPopup` while a panel is still
+  // open, and the request then waits behind the badge. The page hears the refusal before the panel closes.
+  check("Close closes the panel", await panelClosed(panel));
   const again = await status(p1, /^(registered|error:.*)$/);
   check("a second registration is refused by the exclude list", again.startsWith("error:InvalidStateError"), again);
   check("still one passkey in the vault", h.vault().filter((i) => i.kind === "passkey").length === 1);
