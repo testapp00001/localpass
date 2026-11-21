@@ -355,9 +355,13 @@ export class FirefoxHarness {
     }
   }
 
-  /** What a decision window shows now (header site, then the main text, rows and buttons separated by " | "). */
+  /**
+   * What a decision window shows now (header site, then the main text, rows and buttons separated by " | "), without
+   * the isolate marks LocalPass puts around a host inside a sentence (U+2066 ... U+2069; L-15, 9.4c).
+   */
   async windowText(ctx: string): Promise<string> {
-    return this.ev<string>(ctx, `(document.getElementById('site')?.textContent ?? '') + ' | ' + [...document.querySelectorAll('#main p, #main button')].map((e) => e.textContent).join(' | ')`);
+    const text = await this.ev<string>(ctx, `(document.getElementById('site')?.textContent ?? '') + ' | ' + [...document.querySelectorAll('#main p, #main button')].map((e) => e.textContent).join(' | ')`);
+    return text.replace(/[\u2066\u2069]/g, "");
   }
 
   async waitWindowText(ctx: string, pattern: RegExp, timeoutMs = 10000): Promise<string> {

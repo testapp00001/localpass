@@ -136,6 +136,18 @@ try {
   check("a security-key request goes to the browser, not LocalPass", (await status(p6, "registered-key", 20000)) === "registered-key", await p6.$eval("#status", (e) => e.textContent ?? ""));
   check("LocalPass did not take that registration", h.vault().filter((i) => i.kind === "passkey").length === 1);
 
+  // 8b. A modal sign-in for which LocalPass has no passkey (its allow list names only that security key; L-14, 9.4c):
+  // the panel says so and the page hears nothing until the user's "Use another method", then the browser's flow.
+  panel = await ask(p6, "#signin-key");
+  const none = await panelShows(panel, /no passkey/);
+  check("a sign-in LocalPass has no passkey for waits in the panel, naming the site", none.includes("LocalPass has no passkey for this sign-in.") && none.includes("localhost") && none.includes("Use another method"), none);
+  await sleep(2000);
+  const quiet = await p6.$eval("#status", (e) => e.textContent ?? "");
+  check("the page hears nothing before the user acts (no automatic fallback)", quiet === "registered-key", quiet);
+  await panelClick(panel, "Use another method");
+  check("Use another method hands it to the browser, whose own flow signs in", (await status(p6, "signed-in", 20000)) === "signed-in", await p6.$eval("#status", (e) => e.textContent ?? ""));
+  check("the panel closed", await panelClosed(panel));
+
   // 9. The popup's switch turns passkey handling off (and back on).
   const popup = await h.chrome.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);

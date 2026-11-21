@@ -308,7 +308,7 @@ try {
   await h.waitFor("the first Fill to have the focus", async () => (await h.ev<string>(toolbarPopup, "document.activeElement?.textContent ?? ''")) === "Fill", 8000).catch(() => {});
   const popupFocus = await h.ev<string>(
     toolbarPopup,
-    `JSON.stringify({ active: document.activeElement?.textContent ?? '', own: !!document.activeElement?.closest('ul.list') && document.querySelector('h2')?.textContent === 'Logins for localhost', held: document.querySelectorAll('[aria-disabled]').length })`,
+    `JSON.stringify({ active: document.activeElement?.textContent ?? '', own: !!document.activeElement?.closest('ul.list') && document.querySelector('h2')?.textContent === 'Logins for \u2066localhost\u2069', held: document.querySelectorAll('[aria-disabled]').length })`,
   );
   check("a popup the user opened focuses the first Fill for this site, and nothing is held", popupFocus === JSON.stringify({ active: "Fill", own: true, held: 0 }), popupFocus);
   await h.pressKey(toolbarPopup, "Enter");

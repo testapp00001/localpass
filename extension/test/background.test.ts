@@ -1148,11 +1148,11 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
     const w = windows.created[0]!;
     const decision = new URL(w.url).searchParams.get("id")!;
     const info = await call({ kind: "decisionInfo", id: decision }, { id: EXT, url: w.url, tab: { id: 1, windowId: w.windowId } });
-    expect(info.data.notices).toEqual([expect.stringContaining("u4 on a.example was not kept for saving: 3 logins already wait in this tab")]);
+    expect(info.data.notices).toEqual([expect.stringContaining("u4 on \u2066a.example\u2069 was not kept for saving: 3 logins already wait in this tab")]);
     // The toolbar popup tells it once.
     fake.tabs = [{ id: 7, url: "https://a.example/login" }];
     const state = await call({ kind: "state" }, popup);
-    expect(state.data.notices).toEqual([expect.stringContaining("u4 on a.example was not kept")]);
+    expect(state.data.notices).toEqual([expect.stringContaining("u4 on \u2066a.example\u2069 was not kept")]);
     expect((await call({ kind: "state" }, popup)).data.notices).toEqual([]);
   });
 
@@ -1180,7 +1180,7 @@ describe("Firefox: the save offer in the toolbar panel (8.3a)", () => {
       expect(requests.filter((r) => r.op === "saveLogin")).toEqual([]);
       expect((await offer(page()))).toBeNull();
       fake.tabs[0] = { ...fake.tabs[0]!, id: 7, url: "https://a.example/login" };
-      expect((await call({ kind: "state" }, popup)).data.notices).toEqual([expect.stringContaining("The offer to save zoe on a.example ran out after 10 minutes")]);
+      expect((await call({ kind: "state" }, popup)).data.notices).toEqual([expect.stringContaining("The offer to save zoe on \u2066a.example\u2069 ran out after 10 minutes")]);
     } finally {
       done();
     }

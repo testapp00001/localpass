@@ -89,6 +89,8 @@ interface StoredCredential {
   transports?: WebAuthnCredential["transports"];
   aaguid: string;
   flags: { up: boolean; uv: boolean; be: boolean; bs: boolean };
+  /** Registered with `register-key` (a security key: the browser's own flow, never LocalPass). */
+  key?: boolean;
 }
 
 const flagsOf = (f: { up: boolean; uv: boolean; be: boolean; bs: boolean }) => ({ up: f.up, uv: f.uv, be: f.be, bs: f.bs });
@@ -121,7 +123,7 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
   <pre id="result"></pre>`
     : `<input id="cond" autocomplete="username webauthn" placeholder="Username">
   <button id="register">Register</button><button id="signin">Sign in</button>
-  <button id="register-key">Register security key</button><button id="wrong-rp">Wrong RP</button>`;
+  <button id="register-key">Register security key</button><button id="signin-key">Sign in with security key</button><button id="wrong-rp">Wrong RP</button>`;
 
   const page = `<!doctype html><title>Passkey test</title>
   ${assistedMarkup}
@@ -143,10 +145,10 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
         status(result.verified ? 'registered' + (attachment ? '-key' : '') : 'register-failed');
       } catch (e) { report('create', started, e); status('error:' + e.name + ':' + e.message); }
     }
-    async function signIn(mediation) {
+    async function signIn(mediation, keys) {
       const started = performance.now();
       try {
-        const options = await post('/api/auth/options');
+        const options = await post('/api/auth/options', keys ? { keys: true } : undefined);
         const credential = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options), mediation });
         report('get', started);
         const result = await post('/api/auth/verify', credential.toJSON());
@@ -157,6 +159,8 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
     field('register').onclick = () => register();
     field('signin').onclick = () => signIn();
     if (field('register-key')) field('register-key').onclick = () => register('cross-platform');
+    // A modal sign-in whose allow list names only the security keys registered here: LocalPass holds none of them.
+    if (field('signin-key')) field('signin-key').onclick = () => signIn(undefined, true);
     if (field('wrong-rp')) field('wrong-rp').onclick = async () => {
       try {
         const challenge = crypto.getRandomValues(new Uint8Array(32));
@@ -209,6 +213,7 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
             });
             challenges.set("register", options.challenge);
             challenges.set("register-user", userName);
+            challenges.set("register-key", body.attachment ? "1" : "");
             return json(options);
           }
           case "/api/register/verify": {
@@ -225,7 +230,7 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
                 const flags = flagsOf(authData.flags);
                 const alg = decodeCredentialPublicKey(c.publicKey).get(cose.COSEKEYS.alg);
                 const userName = challenges.get("register-user") ?? "alice";
-                credentials.set(c.id, { id: c.id, userName, userID: new TextEncoder().encode(`${userName}-1`), publicKey: c.publicKey, counter: c.counter, transports: c.transports, aaguid: info.aaguid, flags });
+                credentials.set(c.id, { id: c.id, userName, userID: new TextEncoder().encode(`${userName}-1`), publicKey: c.publicKey, counter: c.counter, transports: c.transports, aaguid: info.aaguid, flags, key: challenges.get("register-key") === "1" });
                 check("user presence flag (UP)", flags.up);
                 check("user verification flag (UV)", flags.uv, uvRequired ? "required by this site" : "not required by this site");
                 check("backup flags BE=1 BS=1 (LocalPass design)", flags.be && flags.bs, `BE=${+flags.be} BS=${+flags.bs}`);
@@ -245,7 +250,8 @@ export function startRelyingParty(options: RelyingPartyOptions = {}) {
             }
           }
           case "/api/auth/options": {
-            const options = await generateAuthenticationOptions({ rpID, userVerification: uvAsked });
+            const keys = body.keys === true ? [...credentials.values()].filter((c) => c.key).map((c) => ({ id: c.id, transports: c.transports })) : undefined;
+            const options = await generateAuthenticationOptions({ rpID, userVerification: uvAsked, ...(keys ? { allowCredentials: keys } : {}) });
             challenges.set("auth", options.challenge);
             return json(options);
           }

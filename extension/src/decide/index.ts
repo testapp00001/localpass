@@ -3,16 +3,16 @@
 // a page's pending sign-in), saves one, or confirms a passkey. The background opened it for one request and tells it
 // what the request is (`decisionInfo`); the user decides here, and the background carries the answer out and hands
 // any secret to the page's content script, never to this page. Everything the page supplied is shown only as text,
-// through `displayText`, after the site the browser reported.
+// through `displayText`, after the site the browser reported (hosts through `displayHost`, which keeps their right end).
 // A panel can be closed and shown again (toolbar icon) while a save or passkey request waits: each showing
 // starts afresh from `decisionInfo`, with the same hold on every acting control (none when the user opened it).
 // Keys: Up and Down move between the rows, Enter or Space acts on the focused one, Esc closes.
 
-import { displayText } from "../shared/limits";
+import { displayNotice, displayText, isolatedHost } from "../shared/limits";
 import type { DecisionAnswer, DecisionDone, DecisionInfo, FindLoginsReply, PanelNote, Reply, ToBackground } from "../shared/messages";
 import { userCheckName } from "../shared/platform";
 import { BrokerError, type PasskeyCandidate } from "../shared/protocol";
-import { SAVE_EXPIRED, SAVE_OFFER, createDialogLines, describePasskey } from "../shared/shown";
+import { SAVE_EXPIRED, SAVE_OFFER, createDialogLines, describePasskey, hostNode } from "../shared/shown";
 import { timing } from "./timing";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -303,9 +303,14 @@ async function choosePasskey(info: Extract<DecisionInfo, { decision: "passkeyGet
     if (UNAVAILABLE.has(code(e))) return void answer({ action: "fallback" }).catch(() => window.close());
     return show(["Could not look for passkeys.", text(e)], [another, close]);
   }
-  if (!found.length) return void answer({ action: "fallback" }).catch(() => window.close());
+  const site = isolatedHost(info.rpId || info.host, 253);
+  // None: said so, and the request waits like one with passkeys (L-14). An answer at once would tell the page,
+  // before the user did anything, that LocalPass holds no passkey for it (or none of those it listed).
+  // Only the user's "Use another method" hands it to the browser; Cancel, Esc and every other ending are the same
+  // as with passkeys.
+  if (!found.length) return show([site, "LocalPass has no passkey for this sign-in.", "Use another method to sign in another way.", ...failedLines(info)], [another, cancel]);
   show(
-    [displayText(info.rpId || info.host, 253), "Choose a passkey to sign in with:", ...failedLines(info)],
+    [site, "Choose a passkey to sign in with:", ...failedLines(info)],
     [another, cancel],
     found.map((c) => ({ ...describePasskey(c), onSelect: () => void carryOut({ action: "assert", itemId: c.itemId }, "Could not sign in.", [another]) })),
   );
@@ -322,9 +327,9 @@ function saveLogin(info: Extract<DecisionInfo, { decision: "saveLogin" }>) {
   }
   const offer = SAVE_OFFER;
   // What the user is told about the tab's other captures (one ran out, one was not kept): built by the background, as text.
-  const notices = (info.notices ?? []).map((n) => displayText(n, 300));
+  const notices = (info.notices ?? []).map((n) => displayNotice(n, 300));
   show(
-    [offer.question, `${displayText(info.username, 60) || "(no username)"} on ${displayText(info.host, 80)}`, ...failedLines(info), ...notices],
+    [offer.question, `${displayText(info.username, 60) || "(no username)"} on ${isolatedHost(info.host, 80)}`, ...failedLines(info), ...notices],
     [
       { label: offer.button, primary: true, onClick: () => void carryOut({ action: "save" }, offer.failed, []) },
       { label: "Not now", safe: true, dismiss: true, onClick: cancel.onClick },
@@ -373,7 +378,7 @@ async function chooseLogin(info: Extract<DecisionInfo, { decision: "chooseLogin"
   if (info.newPassword) {
     rows.push({ label: "Generate a strong password", sub: "Fills the new password boxes", onSelect: () => void carryOut({ action: "generate" }, "Could not make a password.", []) });
   }
-  const host = displayText(info.host, 80);
+  const host = isolatedHost(info.host, 80);
   if (!rows.length) return show([`No saved logins for ${host} yet.`], [close]);
   show([found.length || reply.logins.length ? `Fill a login for ${host}` : `No saved logins for ${host} yet.`], [cancel], rows);
 }
@@ -422,7 +427,7 @@ async function start() {
     if (panel && code(e) === "notFound") return toPopup();
     return show(["This request is no longer open.", text(e)], [{ label: "Close", safe: true, dismiss: true, onClick: () => window.close() }]);
   }
-  siteLabel.textContent = displayText(info.host, 80);
+  siteLabel.replaceChildren(hostNode(info.host, 80));
   decision = info.decision;
   render(info);
 }

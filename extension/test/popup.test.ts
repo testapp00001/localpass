@@ -506,7 +506,7 @@ describe("inline messages instead of alert and confirm", () => {
     const row = () => main().querySelectorAll("ul.list li")[0] as HTMLElement;
     (row().querySelector("button") as HTMLButtonElement).click();
     await until(() => !!button("Fill anyway"));
-    expect(row().textContent).toContain("Saved for a different website than a.example");
+    expect(row().textContent).toContain("Saved for a different website than \u2066a.example\u2069");
     expect(active()?.textContent).toBe("Back"); // a second Enter does not confirm
     expect(fills()).toEqual([]);
     press("Enter");

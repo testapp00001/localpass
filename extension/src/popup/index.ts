@@ -6,7 +6,8 @@ import { local } from "../background/storage";
 import { timing } from "../decide/timing";
 import { BrokerError, type LoginMatch } from "../shared/protocol";
 import { browserName, userCheckName } from "../shared/platform";
-import { displayText } from "../shared/limits";
+import { displayNotice, isolatedHost } from "../shared/limits";
+import { hostNode } from "../shared/shown";
 
 /** How the app confirms it is you: Windows Hello on Windows, the master password elsewhere. Known before the first render. */
 let CONFIRM = "";
@@ -155,7 +156,7 @@ let notices: string[] = [];
 
 function show(...nodes: Node[]) {
   firstFill = null;
-  main.replaceChildren(...notices.map((text) => h("p", { class: "error" }, displayText(text, 300))), ...nodes);
+  main.replaceChildren(...notices.map((text) => h("p", { class: "error" }, displayNotice(text, 300))), ...nodes);
   hold();
   placeFocus();
 }
@@ -203,7 +204,7 @@ function loginRow(login: { id: string; title: string; username: string }, state:
       fillButton.focus();
     });
     question.replaceChildren(
-      h("p", { class: "small" }, `Saved for a different website than ${state.tab?.host ?? "this page"}. LocalPass will ask for ${CONFIRM} before it fills it here.`),
+      h("p", { class: "small" }, `Saved for a different website than ${state.tab?.host ? isolatedHost(state.tab.host) : "this page"}. LocalPass will ask for ${CONFIRM} before it fills it here.`),
       h("div", { class: "actions" }, button("Fill anyway", fill, true), back),
     );
     fillButton.remove();
@@ -290,7 +291,7 @@ function pairButton(label: string) {
 }
 
 function render(state: PopupState) {
-  site.textContent = state.tab?.host ?? "";
+  site.replaceChildren(...(state.tab?.host ? [hostNode(state.tab.host, 80)] : []));
   const { phase, code, detail } = state.broker;
   const retry = button("Try again", () => refresh(), true);
   switch (phase) {
@@ -367,13 +368,13 @@ function renderReady(state: PopupState) {
     nodes.push(h("p", { class: "muted" }, "This page can't be filled."));
   } else if (state.logins.length) {
     const rows = state.logins.map((l: LoginMatch) => loginRow(l, state, false));
-    nodes.push(h("h2", {}, `Logins for ${state.tab.host}`), h("ul", { class: "list" }, ...rows));
+    nodes.push(h("h2", {}, `Logins for ${isolatedHost(state.tab.host ?? "")}`), h("ul", { class: "list" }, ...rows));
     show(...nodes, searchSection(state));
     // The first Fill for this site: focused when the user opened the popup (`placeFocus`), so the shortcut then Enter fills.
     firstFill = rows[0]?.querySelector("button") ?? null;
     return placeFocus();
   } else {
-    nodes.push(h("p", { class: "muted" }, `No saved logins for ${state.tab.host}. Sign in once and LocalPass will offer to save it.`));
+    nodes.push(h("p", { class: "muted" }, `No saved logins for ${isolatedHost(state.tab.host ?? "")}. Sign in once and LocalPass will offer to save it.`));
   }
   if (state.tab?.origin) nodes.push(searchSection(state));
   show(...nodes);

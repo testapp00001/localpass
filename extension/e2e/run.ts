@@ -20,6 +20,8 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Hosts inside the panel's and popup's sentences sit between LocalPass's own left-to-right isolate marks
+// (U+2066 ... U+2069; L-15, 9.4c), so a right-to-left label cannot reorder the sentence.
 
 // ---- the web sites under test ----
 
@@ -194,7 +196,7 @@ try {
   await sleep(500);
   const picker = await openPicker(page);
   const pickerText = await panelShows(picker, /alice/);
-  check("the panel lists the saved login for this site", pickerText.includes("Local site") && pickerText.includes("alice") && pickerText.includes(`Fill a login for localhost`), pickerText);
+  check("the panel lists the saved login for this site", pickerText.includes("Local site") && pickerText.includes("alice") && pickerText.includes(`Fill a login for \u2066localhost\u2069`), pickerText);
   check("the only LocalPass control in the page is the badge", JSON.stringify(await inPageControls(page)) === JSON.stringify(["button.badge"]), JSON.stringify(await inPageControls(page)));
   const held = await picker.evaluate(
     () =>
@@ -263,7 +265,7 @@ try {
     await toolbar.waitForFunction(() => document.activeElement?.textContent === "Fill", { timeout: 8000 }).catch(() => {});
     const focus = await toolbar.evaluate(() => ({
       active: document.activeElement?.textContent ?? "",
-      inOwnList: !!document.activeElement?.closest("ul.list") && document.querySelector("h2")?.textContent === "Logins for localhost",
+      inOwnList: !!document.activeElement?.closest("ul.list") && document.querySelector("h2")?.textContent === "Logins for \u2066localhost\u2069",
       held: document.querySelectorAll("[aria-disabled]").length,
     }));
     check("a popup the user opened focuses the first Fill for this site, and nothing is held", focus.active === "Fill" && focus.inOwnList && focus.held === 0, JSON.stringify(focus));
@@ -314,7 +316,7 @@ try {
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   let savePanel = await offer;
   const saveText = await panelShows(savePanel, /Save this login/);
-  check("a new login is offered for saving, in the panel", saveText.includes("Save this login to LocalPass") && saveText.includes("bob on localhost"), saveText);
+  check("a new login is offered for saving, in the panel", saveText.includes("Save this login to LocalPass") && saveText.includes("bob on \u2066localhost\u2069"), saveText);
   check("the save offer draws nothing into the page", (await inPageControls(page)).length === 0, JSON.stringify(await inPageControls(page)));
   check("a waiting save shows the badge on the toolbar icon", (await toolbarBadge(chrome)) === "1");
   await panelClick(savePanel, "Save");
@@ -336,7 +338,7 @@ try {
   await typeAndSubmit("alice", "alice-secret");
   savePanel = await offer;
   const unchangedText = await panelShows(savePanel, /Save this login/);
-  check("a saved login typed by hand gets the same save offer as a new one", unchangedText.includes("Save this login to LocalPass?") && unchangedText.includes("alice on localhost") && !unchangedText.includes("Update"), unchangedText);
+  check("a saved login typed by hand gets the same save offer as a new one", unchangedText.includes("Save this login to LocalPass?") && unchangedText.includes("alice on \u2066localhost\u2069") && !unchangedText.includes("Update"), unchangedText);
   await panelClick(savePanel, "Save");
   check("after Save the panel says it was saved already, then closes", /Already saved/.test(await panelShows(savePanel, /Already saved/)) && (await panelClosed(savePanel)));
   check("no second login was made", vault().filter((i) => i.username === "alice").length === 1);
@@ -374,7 +376,7 @@ try {
   await typeAndSubmit("alice", "alice-secret", `http://127.0.0.1:${port}`);
   savePanel = await offer;
   const crossText = await panelShows(savePanel, /Save this login/);
-  check("after a fill on one site, the same password typed on another site in that tab is offered", crossText.includes("Save this login to LocalPass?") && crossText.includes("alice on 127.0.0.1"), crossText);
+  check("after a fill on one site, the same password typed on another site in that tab is offered", crossText.includes("Save this login to LocalPass?") && crossText.includes("alice on \u2066127.0.0.1\u2069"), crossText);
   await panelClick(savePanel, "Not now");
   await panelClosed(savePanel);
   // Typed by hand with a new account: offered, with the account name from the first step.
@@ -415,7 +417,7 @@ try {
   await page.click("button[type=submit]");
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   savePanel = await offer;
-  check("B-8: the sign-up with a generated password is offered", (await panelShows(savePanel, /gina on localhost/)).includes("gina on localhost"));
+  check("B-8: the sign-up with a generated password is offered", (await panelShows(savePanel, /gina on \u2066localhost\u2069/)).includes("gina on \u2066localhost\u2069"));
   await savePanel.evaluate(() => window.close()).catch(() => {});
   if (!(await panelClosed(savePanel, 2000))) await savePanel.close().catch(() => {});
   check("B-8: closed, the offer waits behind the toolbar badge", (await panelClosed(savePanel)) && (await sleep(300), (await toolbarBadge(chrome)) === "1"));
@@ -433,8 +435,8 @@ try {
     const again = panels.next();
     const asked = await popup.evaluate(() => chrome.action.openPopup().then(() => "ok", (e: Error) => e.message));
     const shownAgain = await again.catch(() => null);
-    const againText = shownAgain ? await panelShows(shownAgain, /gina on localhost/) : `openPopup: ${asked}`;
-    check("B-8: the toolbar icon shows the save offer again", againText.includes("Save this login to LocalPass?") && againText.includes("gina on localhost"), againText);
+    const againText = shownAgain ? await panelShows(shownAgain, /gina on \u2066localhost\u2069/) : `openPopup: ${asked}`;
+    check("B-8: the toolbar icon shows the save offer again", againText.includes("Save this login to LocalPass?") && againText.includes("gina on \u2066localhost\u2069"), againText);
     if (shownAgain) {
       await panelClick(shownAgain, "Save");
       await waitForHost((l) => l.startsWith("VAULT ") && l.includes('"gina"'), 10000).catch(() => "");
@@ -463,7 +465,7 @@ try {
   await page.click("button[type=submit]");
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   savePanel = await offer;
-  check("B-9: the page's Sign in is offered", (await panelShows(savePanel, /hank on localhost/)).includes("hank on localhost"));
+  check("B-9: the page's Sign in is offered", (await panelShows(savePanel, /hank on \u2066localhost\u2069/)).includes("hank on \u2066localhost\u2069"));
   await panelClick(savePanel, "Not now");
   await panelClosed(savePanel);
   await page.goto(`http://localhost:${port}/login`);
@@ -479,7 +481,7 @@ try {
   await sleep(500);
   const otherPanel = await openPicker(other);
   const otherText = await panelShows(otherPanel, /No saved logins/);
-  check("another site sees no saved logins", otherText.includes("No saved logins for 127.0.0.1") && !otherText.includes("alice"), otherText);
+  check("another site sees no saved logins", otherText.includes("No saved logins for \u2066127.0.0.1\u2069") && !otherText.includes("alice"), otherText);
   check("nothing was filled on the other site", (await value(other, "username")) === "");
   await panelClick(otherPanel, "Close");
   await panelClosed(otherPanel);

@@ -39,6 +39,8 @@ let saveStatus: "created" | "updated" | "unchanged" | "declined";
 let fillTargets: unknown[];
 /** When set, requests to the app wait for it. */
 let gate: Promise<void> | null;
+/** The vault holds no passkey for the site (`passkeyCandidates` answers an empty list). */
+let noPasskeys: boolean;
 let decisions: Decisions;
 
 beforeEach(() => {
@@ -50,6 +52,7 @@ beforeEach(() => {
   saveStatus = "created";
   fillTargets = [];
   gate = null;
+  noPasskeys = false;
   pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
   waiting = null;
   const deps: Deps = {
@@ -58,7 +61,7 @@ beforeEach(() => {
       await gate;
       if (failWith) throw failWith;
       if (op === "fillLogin") return FILL as T;
-      if (op === "passkeyCandidates") return [{ itemId: "k1", rpId: "example.com" }] as T;
+      if (op === "passkeyCandidates") return (noPasskeys ? [] : [{ itemId: "k1", rpId: "example.com" }]) as T;
       return { credentialId: "cred", authData: "a", signature: "s", userHandle: "u" } as T;
     },
     findLogins: async (origin) => (calledDeps.push(`findLogins:${origin}`), { status: "ok", logins: [] }),
@@ -871,6 +874,52 @@ describe("Firefox toolbar picker", () => {
         await normal();
       }
       expect(calls).toEqual([]);
+    });
+
+    test("L-14: a passkey sign-in ends the same for the page with or without a matching passkey, however it ends", async () => {
+      decisionTiming.lifeMs = 80;
+      // Each ending, with the panel shown and its passkeys (or none) listed first, as the panel page does.
+      const ends: [string, (p: { id: string; sender: chrome.runtime.MessageSender }, port: FakePort) => unknown][] = [
+        ["the deadline, panel closed", async (_p, port) => port.serverClose()],
+        ["the deadline while shown, then closed", async (_p, port) => (await sleep(120), port.serverClose())],
+        ["Cancel (and Esc)", (p) => decisions.answer(p.sender, p.id, { action: "cancel" })],
+        ["Use another method", (p) => decisions.answer(p.sender, p.id, { action: "fallback" })],
+        ["the page withdrew it", () => decisions.withdraw(asker(), "r1")],
+        ["a navigation", () => decisions.onTabUpdated(7, { status: "loading" })],
+        ["the tab closed", () => decisions.onTabRemoved(7)],
+      ];
+      for (const [why, end] of ends) {
+        const seen: unknown[] = [];
+        for (const none of [false, true]) {
+          noPasskeys = none;
+          const p = await shown(GET);
+          const port = await attachPanel(p.id);
+          expect(await decisions.candidates(p.sender, p.id)).toHaveLength(none ? 0 : 1);
+          await sleep(5);
+          expect(p.state.done, why).toBe(false);
+          const started = Date.now();
+          await end(p, port);
+          const result = (await settled(p.outcome)) as { error: BrokerError };
+          seen.push({ code: result.error.code, message: result.error.message, slow: Date.now() - started > 40 });
+          await normal();
+        }
+        expect(seen[1], why).toEqual(seen[0]);
+      }
+      // A locked vault: the same Unlock view either way (the candidates are not known yet), then the same ending.
+      const locked: unknown[] = [];
+      for (const none of [false, true]) {
+        noPasskeys = none;
+        failWith = new BrokerError("locked", "locked");
+        const p = await shown(GET);
+        const port = await attachPanel(p.id);
+        await expect(decisions.candidates(p.sender, p.id)).rejects.toMatchObject({ code: "locked" });
+        failWith = null;
+        port.serverClose();
+        const result = (await settled(p.outcome)) as { error: BrokerError };
+        locked.push({ code: result.error.code, message: result.error.message });
+        await normal();
+      }
+      expect(locked[1]).toEqual(locked[0]);
     });
 
     test("a waiting request ends after its life (a save with its capture's), but not while a panel shows it", async () => {

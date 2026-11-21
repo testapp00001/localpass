@@ -2,14 +2,14 @@
 // line names the relying party id or site the extension checked, never the name a page gave itself;
 // page text is cleaned, shortened and only ever shown as text.
 
-import { displayText } from "./limits";
+import { displayHost, displayText, isolatedHost } from "./limits";
 import type { PasskeyCreateInput } from "./messages";
 import type { PasskeyCandidate, SaveOutcome } from "./protocol";
 
 /** What the create dialog says. */
 export function createDialogLines(p: PasskeyCreateInput, host: string): string[] {
-  const rpId = displayText(p.rpId || host, 253);
-  const lines = [rpId];
+  const rpId = displayHost(p.rpId || host, 253);
+  const lines = [isolatedHost(p.rpId || host, 253)];
   const account = displayText(p.userName);
   const display = displayText(p.userDisplayName);
   if (account) lines.push(`Account: ${account}${display && display !== account ? ` (${display})` : ""}`);
@@ -21,12 +21,12 @@ export function createDialogLines(p: PasskeyCreateInput, host: string): string[]
 
 /** Every passkey row names the site (its id, as the app verified it) before anything the page called it. */
 export function describePasskey(c: PasskeyCandidate): { label: string; sub: string } {
-  const site = displayText(c.rpId);
+  const site = displayHost(c.rpId);
   const name = displayText(c.rpName);
   const named = name && name.toLowerCase() !== site.toLowerCase() ? ` (${name})` : "";
   return {
     label: displayText(c.userName || c.userDisplayName) || "Passkey",
-    sub: `${site}${named}${c.createdMs ? ` · ${new Date(c.createdMs).toLocaleDateString()}` : ""}`,
+    sub: `${isolatedHost(c.rpId)}${named}${c.createdMs ? ` · ${new Date(c.createdMs).toLocaleDateString()}` : ""}`,
   };
 }
 
@@ -48,11 +48,23 @@ export const SAVE_EXPIRED = "This offer to save the login ran out. Nothing was s
 
 /** The notice for a capture that ran out while it waited (shown in the tab's save panel, or the toolbar popup). */
 export function expiredText(n: { host: string; username: string; minutes: number }): string {
-  return `The offer to save ${displayText(n.username, 60) || "a login"} on ${displayText(n.host, 80)} ran out after ${n.minutes} minutes. Nothing was saved.`;
+  return `The offer to save ${displayText(n.username, 60) || "a login"} on ${isolatedHost(n.host, 80)} ran out after ${n.minutes} minutes. Nothing was saved.`;
 }
 
 /** The notice for a capture that was not kept because too many wait already (in the tab, or in the browser). */
 export function notKeptText(n: { host: string; username: string; inTab: boolean; limit: number }): string {
   const where = n.inTab ? "in this tab" : "in this browser";
-  return `The sign-in as ${displayText(n.username, 60) || "(no username)"} on ${displayText(n.host, 80)} was not kept for saving: ${n.limit} logins already wait ${where}. Save or dismiss them first.`;
+  return `The sign-in as ${displayText(n.username, 60) || "(no username)"} on ${isolatedHost(n.host, 80)} was not kept for saving: ${n.limit} logins already wait ${where}. Save or dismiss them first.`;
+}
+
+/**
+ * A host shown in an element of its own (the header): an isolated left-to-right `<bdi>` that keeps the right end of a
+ * long host (`displayHost`). Its container may cut it further with CSS: `header #site` cuts from the left (L-15).
+ */
+export function hostNode(host: string, max = 80): HTMLElement {
+  const node = document.createElement("bdi");
+  node.dir = "ltr";
+  node.className = "host";
+  node.textContent = displayHost(host, max);
+  return node;
 }
