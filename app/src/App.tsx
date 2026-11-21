@@ -9,7 +9,7 @@ import { Unlock } from "./screens/Unlock";
 import { Shell } from "./screens/Shell";
 import { VerifyDialog } from "./components/VerifyDialog";
 import { ScanOverlay } from "./components/ScanOverlay";
-import { approvalsStayOpen } from "./lib/broker";
+import { approvalsStayOpen, spacedCode } from "./lib/broker";
 
 function applyTheme(theme: string) {
   const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -124,6 +124,9 @@ export default function App() {
           break;
         case "brokerStatus":
           window.dispatchEvent(new Event("lp-broker-status"));
+          break;
+        case "brokerPairingWindow":
+          window.dispatchEvent(new CustomEvent("lp-pairing-window", { detail: e.status }));
           break;
         case "vaultReplaced":
           window.dispatchEvent(new CustomEvent("lp-vault-replaced", { detail: { oldVault: e.oldVault, newVault: e.newVault } }));
@@ -249,7 +252,7 @@ export default function App() {
               Deny
             </Button>
             <Button variant="primary" onClick={() => respondBrowser(true)}>
-              Connect
+              Approve
             </Button>
           </>
         }
@@ -268,9 +271,9 @@ export default function App() {
               </p>
             )}
             <p className="text-sm text-slate-500">
-              Connect only if {browserPairing.kind === "provider" ? "the Windows passkey provider" : "the extension"} shows this same code:
+              Approve only if {browserPairing.kind === "provider" ? "the Windows passkey provider" : "the extension"} shows this same code:
               <br />
-              <span className="font-mono text-2xl tracking-widest text-slate-800 dark:text-slate-200">{browserPairing.code}</span>
+              <span className="font-mono text-2xl tracking-widest text-slate-800 dark:text-slate-200">{spacedCode(browserPairing.code)}</span>
             </p>
           </div>
         )}

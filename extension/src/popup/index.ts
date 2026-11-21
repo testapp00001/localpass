@@ -269,6 +269,19 @@ function searchSection(state: PopupState): HTMLElement {
 
 // ---- states ----
 
+/** What the user does to pair (the app's pairing window must be open first). */
+const PAIR_STEPS = "Open LocalPass > Settings > Browser extension > Pair a browser, then click Pair here.";
+
+/** "123456" as "123 456", easier to compare. */
+const spaced = (code: string | undefined) => (code && /^\d{6}$/.test(code) ? `${code.slice(0, 3)} ${code.slice(3)}` : "··· ···");
+
+function pairButton(label: string) {
+  return button(label, async () => {
+    await ask({ kind: "connect" });
+    await refresh();
+  }, true);
+}
+
 function render(state: PopupState) {
   site.textContent = state.tab?.host ?? "";
   const { phase, code, detail } = state.broker;
@@ -277,27 +290,35 @@ function render(state: PopupState) {
     case "ready":
       return renderReady(state);
     case "unpaired":
-      return message(
-        state.broker.forgotten ? "Connect again" : "Connect to LocalPass",
-        state.broker.forgotten
-          ? "LocalPass no longer knows this browser (it was removed in the app, or the app was reset). Pair it again to keep using it here. You will confirm a code in the app."
-          : "Link this browser to the LocalPass app on this computer. You will confirm a code in the app.",
-        button(state.broker.forgotten ? "Connect again" : "Connect", async () => {
-          await ask({ kind: "connect" });
-          await refresh();
-        }, true),
-      );
+    case "pairingClosed": {
+      const forgotten = phase === "unpaired" && state.broker.forgotten;
+      const lines = [
+        phase === "pairingClosed"
+          ? "Pairing is not open in LocalPass."
+          : forgotten
+            ? "LocalPass no longer knows this browser (it was removed in the app, or the app was reset)."
+            : "This browser is not paired with LocalPass yet.",
+        PAIR_STEPS,
+      ];
+      if (phase === "unpaired" && detail) lines.unshift(detail);
+      return message(phase === "pairingClosed" ? "Open pairing in LocalPass" : forgotten ? "Pair again" : "Pair with LocalPass", lines.join(" "), pairButton("Pair"));
+    }
     case "pairing":
       return show(
-        h("h2", {}, "Confirm in LocalPass"),
-        h("p", { class: "muted" }, "Open the LocalPass app and check that it shows this code, then choose Connect."),
-        h("div", { class: "code" }, code ?? "······"),
+        h("h2", {}, "Compare the code"),
+        h("p", { class: "muted" }, `Check that LocalPass shows the same code: ${spaced(code)}. If it does, choose Approve in LocalPass.`),
+        h("div", { class: "code" }, spaced(code)),
+        button("Cancel", async () => {
+          await ask({ kind: "cancelPairing" });
+          await refresh();
+        }),
       );
     case "denied":
-      return message("Not connected", "The connection was declined in LocalPass.", button("Connect again", async () => {
-        await ask({ kind: "connect" });
-        await refresh();
-      }, true));
+      return message("Not paired", `The pairing was declined in LocalPass, or it was not approved in time. ${PAIR_STEPS}`, pairButton("Pair again"));
+    case "updateRequired":
+      return message("Update this extension", "LocalPass on this computer is newer than this extension. Update the LocalPass extension, then try again.", retry);
+    case "appOutdated":
+      return message("Update LocalPass", "An older version of LocalPass is running. Update LocalPass, or quit it and start it again, then try again.", retry);
     case "appNotRunning":
       return message(
         "LocalPass isn't available",
@@ -402,8 +423,15 @@ async function loadPasskeys() {
 
 passkeysBox.addEventListener("change", () => void local().then((area) => area.set({ passkeysEnabled: passkeysBox.checked })));
 
-chrome.runtime.onMessage.addListener((m: { kind?: string }) => {
-  if (m.kind === "brokerState") void refresh();
+/** The last connection phase announced: the popup redraws only when it changes (never for "connecting"). */
+let announced: string | undefined;
+
+chrome.runtime.onMessage.addListener((m: { kind?: string; state?: { phase?: string } }) => {
+  if (m.kind !== "brokerState") return;
+  const phase = m.state?.phase;
+  if (phase === "connecting" || (phase !== undefined && phase === announced)) return;
+  announced = phase;
+  void refresh();
 });
 
 hold();

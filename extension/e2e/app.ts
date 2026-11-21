@@ -152,18 +152,29 @@ try {
   const panels = new Panels(chrome);
   const popup = await chrome.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-  await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 30000 });
-  await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s (8.3c)
-  await popup.waitForFunction(() => /\d{6}/.test(document.querySelector(".code")?.textContent ?? ""), { timeout: 15000 });
+  await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 30000 });
+  check("an unpaired browser opens no connection and says how to pair", (await popup.evaluate(() => document.body.innerText)).includes("Pair a browser, then click Pair here"));
+  // 9.3c: with the app's pairing window closed the browser is told so, and the app shows nothing.
+  await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s (8.3c)
+  await popup.waitForFunction(() => document.body.innerText.includes("Pairing is not open in LocalPass"), { timeout: 30000 });
+  check("pairing with the window closed is refused without a dialog in the app", !(await text(ui)).includes("Connect a browser?"));
+  // The user opens the pairing window in Settings, then pairs from the popup.
+  await clickButton(ui, "Pair a browser");
+  await waitForText(ui, "Waiting for a browser");
+  check("Settings shows the pairing window with its countdown", /Waiting for a browser… \((2:00|1:5\d)\)/.test(await text(ui)), (await text(ui)).match(/Waiting for a browser[^)]*\)/)?.[0]);
+  await panelClick(popup, "Pair");
+  await popup.waitForFunction(() => /^\d{3} \d{3}$/.test(document.querySelector(".code")?.textContent ?? ""), { timeout: 15000 });
   const shown = await popup.$eval(".code", (el) => el.textContent ?? "");
   await waitForText(ui, "Connect a browser?");
   const prompt = await text(ui);
   check("the app asks to approve the browser with the same code", prompt.includes(shown), `popup shows ${shown}`);
-  await clickButton(ui, "Connect");
-  await popup.waitForFunction(() => !document.body.innerText.includes("Confirm in LocalPass"), { timeout: 15000 });
+  check("the popup asks to compare the same code", (await popup.evaluate(() => document.body.innerText)).includes(`Check that LocalPass shows the same code: ${shown}`));
+  await clickButton(ui, "Approve");
+  await popup.waitForFunction(() => !document.body.innerText.includes("Compare the code"), { timeout: 15000 });
   await waitForText(ui, "Connected browsers");
   await sleep(500);
   check("the connected browser is listed in Settings", /Last used/.test(await text(ui)));
+  check("the pairing window closed after the pairing", !(await text(ui)).includes("Waiting for a browser") && (await text(ui)).includes("Pair a browser"));
 
   // A login is filled on its own site.
   const page = await chrome.newPage();

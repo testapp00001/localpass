@@ -22,7 +22,7 @@ const main = document.getElementById("main") as HTMLElement;
 const siteLabel = document.getElementById("site") as HTMLElement;
 
 /** Codes that mean LocalPass cannot be used right now: a passkey request then goes back to the browser. */
-const UNAVAILABLE = new Set(["unpaired", "appNotRunning", "disconnected", "denied", "untrusted", "error", "noVault", "offline", "timeout"]);
+const UNAVAILABLE = new Set(["unpaired", "pairingClosed", "appNotRunning", "disconnected", "denied", "updateRequired", "appOutdated", "untrusted", "error", "noVault", "offline", "timeout"]);
 
 async function ask<T>(message: ToBackground): Promise<T> {
   const reply = (await chrome.runtime.sendMessage(message)) as Reply<T> | undefined;
@@ -323,8 +323,11 @@ function saveLogin(info: Extract<DecisionInfo, { decision: "saveLogin" }>) {
 
 const WHY: Record<string, string> = {
   noVault: "Create or join a vault in the LocalPass app first.",
-  unpaired: "Click the LocalPass icon in the browser toolbar and choose Connect.",
-  denied: "Click the LocalPass icon in the browser toolbar and choose Connect.",
+  unpaired: "This browser is not paired. In LocalPass open Settings > Browser extension > Pair a browser, then click the LocalPass icon in the toolbar and choose Pair.",
+  pairingClosed: "This browser is not paired. In LocalPass open Settings > Browser extension > Pair a browser, then click the LocalPass icon in the toolbar and choose Pair.",
+  denied: "This browser is not paired. In LocalPass open Settings > Browser extension > Pair a browser, then click the LocalPass icon in the toolbar and choose Pair.",
+  updateRequired: "LocalPass is newer than this extension. Update the LocalPass extension.",
+  appOutdated: "An older LocalPass is running. Update or restart LocalPass.",
   untrusted: "Something answered that could not prove it is LocalPass. Nothing was shared.",
   tooMany: "LocalPass is busy right now. Try again in a moment.",
   tooLarge: "LocalPass could not send that answer (too much data).",

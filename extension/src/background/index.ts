@@ -16,7 +16,8 @@
 //   script marks `byUser` (a trusted click or Enter key, never a submit event, which a page script
 //   can fire as trusted) and that is kept as a pending save starts a connection when there is none
 //   (disconnected, or the app was not running): without pairing and without waiting for it, as at
-//   browser start. Unpaired, denied, untrusted or errored connections are left as they are. Asking
+//   browser start. Unpaired, denied, untrusted or errored connections are left as they are (a
+//   browser that is not paired opens no connection at all: pairing is only the popup's Pair). Asking
 //   whether a pending save is already in the vault (`pendingSave`, on page load) never starts a
 //   connection; it only waits up to 2 s for one that is already being made. Only a capture the user
 //   sent is checked with the app at all (`Pending.byUser`): the answer must not become a way for a page
@@ -152,7 +153,7 @@ async function findLoginsFor(origin: string, interactive: boolean): Promise<Find
     return { status: "ok", logins };
   } catch (e) {
     const { code } = describe(e);
-    if (["locked", "noVault", "unpaired", "appNotRunning", "denied", "untrusted", "disconnected", "error", "tooMany", "tooLarge"].includes(code)) {
+    if (["locked", "noVault", "unpaired", "pairingClosed", "appNotRunning", "denied", "updateRequired", "appOutdated", "untrusted", "disconnected", "error", "tooMany", "tooLarge"].includes(code)) {
       return { status: code, logins: [] };
     }
     throw e;
@@ -397,7 +398,8 @@ async function popupState(): Promise<PopupState> {
   if (broker.state.phase !== "ready") {
     // Opening the popup is a user action, so it may connect (and start the app).
     await broker.connect().catch(() => {});
-    await Promise.race([broker.whenReady().catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
+    // Only while the connection is being made: a pairing code is shown at once.
+    await broker.settled(4000);
     info.broker = broker.state;
   }
   if (broker.state.phase === "ready") {
@@ -526,6 +528,10 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "connect":
       popupOnly();
       await broker.connect(true);
+      return broker.state;
+    case "cancelPairing":
+      popupOnly();
+      broker.cancelPairing();
       return broker.state;
     case "loadLogins":
       popupOnly();

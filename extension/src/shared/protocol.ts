@@ -61,18 +61,16 @@ export class BrokerError extends Error {
   }
 }
 
-// Handshake messages
+// The native-messaging helper's stdio protocol (crates/lp-broker/src/nmhost.rs). The helper ends
+// the encrypted channel to the app; these are what it sends to the extension. Every field is
+// checked before use (broker.ts): the types say what is expected, not what arrived.
 
-export type ServerMessage =
-  | { type: "challenge"; nonce: string }
-  | { type: "unpaired" }
-  | { type: "pairing"; code: string }
-  | { type: "paired"; clientId: string; secret: string; status: VaultStatus }
-  | { type: "ready"; status: VaultStatus; serverProof: string; appVersion: string }
-  | { type: "denied" }
-  | { type: "error"; code: string; message: string }
-  // From the native-messaging helper itself rather than the app.
-  | { type: "hostError"; code: string; message: string };
+export type HelperMessage =
+  | { t: "ready"; status: VaultStatus; appVersion: string }
+  | { t: "pairing"; code: string }
+  | { t: "paired"; clientId: string; secret: string; status: VaultStatus }
+  | { t: "res"; body: ResponseMessage }
+  | { t: "error"; code: string; message?: string };
 
 export interface ResponseMessage {
   id: number;

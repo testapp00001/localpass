@@ -840,6 +840,14 @@ impl<H: Host> Broker<H> {
             let _ = send_plain(writer, &ServerMessage::AuthFailed).await;
             return None;
         };
+        // A hello that names another kind than the one this client was paired as is not this
+        // client: the same refusal as a wrong secret (and counted the same way).
+        if record.kind != kind {
+            warn!(client = %record.id, "broker client named another kind than it was paired as");
+            self.note_failure(&record.id);
+            let _ = send_plain(writer, &ServerMessage::AuthFailed).await;
+            return None;
+        }
         let mut hs = psk_handshake(false, kind, &record.id, &record.secret).ok()?;
         if read_handshake_frame(&mut hs, first_message).is_err() {
             warn!(client = %record.id, "broker client failed authentication");

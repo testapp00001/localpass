@@ -37,9 +37,9 @@ export class FakePort {
     for (const f of this.disconnectListeners) f();
   }
 
-  /** Requests (messages with an `op`) the extension sent. */
+  /** The bodies of the requests (`{t: "req", body}`) the extension sent. */
   get requests(): Json[] {
-    return this.sent.filter((m) => "op" in m);
+    return this.sent.filter((m) => m.t === "req").map((m) => m.body as Json);
   }
 }
 

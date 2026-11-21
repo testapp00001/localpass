@@ -6,7 +6,10 @@ import type { ItemSummary, LoginFill, LoginMatch, PasskeyCandidate, SaveOutcome 
 export type ToBackground =
   /** Popup: connection, vault state and the logins for the active tab. */
   | { kind: "state" }
+  /** Popup: the user's Pair click (the only way pairing starts). */
   | { kind: "connect" }
+  /** Popup: the user cancelled a pairing that waits for the code to be compared. */
+  | { kind: "cancelPairing" }
   /** Popup: ask the app to unlock. */
   | { kind: "unlock" }
   /**

@@ -218,18 +218,72 @@ describe("platform wording", () => {
   });
 });
 
-describe("a browser the app forgot", () => {
-  test("asks to pair again instead of showing the first-time text", async () => {
+describe("pairing and connection states (9.3c-2)", () => {
+  const STEPS = "Open LocalPass > Settings > Browser extension > Pair a browser, then click Pair here.";
+  const text = () => main().textContent ?? "";
+
+  test("a browser the app forgot asks to pair again", async () => {
     await boot({ broker: { phase: "unpaired", forgotten: true } });
-    await until(() => main().textContent!.includes("no longer knows this browser"));
-    expect(button("Connect again")).toBeDefined();
-    expect(main().textContent).not.toContain("Link this browser");
+    await until(() => text().includes("no longer knows this browser"));
+    expect(button("Pair")).toBeDefined();
+    expect(text()).toContain("Pair again");
+    expect(text()).toContain(STEPS);
   });
 
-  test("a new browser sees the normal first-time text", async () => {
+  test("a new browser sees how to pair, and Pair asks the background", async () => {
+    timing.holdMs = 0;
     await boot({ broker: { phase: "unpaired" } });
-    await until(() => !!button("Connect"));
-    expect(main().textContent).toContain("Link this browser");
+    await until(() => !!button("Pair"));
+    expect(text()).toContain("not paired with LocalPass yet");
+    expect(text()).toContain(STEPS);
+    button("Pair")!.click();
+    await until(() => count("connect") === 1);
+  });
+
+  test("the pairing window is closed: says where to open it", async () => {
+    await boot({ broker: { phase: "pairingClosed", reason: "pairingClosed" } });
+    await until(() => !!button("Pair"));
+    expect(text()).toContain("Pairing is not open in LocalPass.");
+    expect(text()).toContain(STEPS);
+  });
+
+  test("the code to compare is shown, and Cancel withdraws the pairing", async () => {
+    timing.holdMs = 0;
+    await boot({ broker: { phase: "pairing", code: "123456" } });
+    await until(() => text().includes("Check that LocalPass shows the same code: 123 456"));
+    expect(main().querySelector(".code")!.textContent).toBe("123 456");
+    button("Cancel")!.click();
+    await until(() => count("cancelPairing") === 1);
+  });
+
+  test("a refused pairing", async () => {
+    await boot({ broker: { phase: "denied", reason: "denied" } });
+    await until(() => !!button("Pair again"));
+    expect(text()).toContain("declined in LocalPass");
+    expect(text()).toContain(STEPS);
+  });
+
+  test("the app is newer: update the extension; the app is older: update LocalPass", async () => {
+    await boot({ broker: { phase: "updateRequired", reason: "updateRequired" } });
+    await until(() => text().includes("Update this extension"));
+    expect(text()).toContain("newer than this extension");
+    expect(button("Try again")).toBeDefined();
+    await boot({ broker: { phase: "appOutdated", reason: "appOutdated" } });
+    await until(() => text().includes("Update LocalPass"));
+    expect(text()).toContain("older version of LocalPass is running");
+  });
+
+  test("the app is not running, and an impostor", async () => {
+    await boot({ broker: { phase: "appNotRunning", reason: "appNotRunning" } });
+    await until(() => text().includes("LocalPass isn't available"));
+    await boot({ broker: { phase: "untrusted", reason: "notLocalPass", detail: "The program on the other end could not prove it is LocalPass." } });
+    await until(() => text().includes("could not prove it is LocalPass"));
+  });
+
+  test("busy: another pairing runs in the app", async () => {
+    await boot({ broker: { phase: "unpaired", reason: "busy", detail: "LocalPass is pairing another browser or app right now. Try again when it has finished." } });
+    await until(() => text().includes("pairing another browser"));
+    expect(button("Pair")).toBeDefined();
   });
 });
 

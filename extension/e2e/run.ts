@@ -160,12 +160,12 @@ try {
   // 1. Connect the browser to the app.
   const popup = await chrome.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-  await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 20000 });
+  await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 20000 });
   check("the popup offers to connect an unknown browser", true);
-  await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
+  await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
   const paired = await waitForHost((l) => l.startsWith("PAIRED"));
   check("the app was asked to approve the browser", /PAIRED .*extension code=\d{6}/.test(paired), paired);
-  await popup.waitForFunction(() => !document.body.innerText.includes("Connect to LocalPass"), { timeout: 10000 });
+  await popup.waitForFunction(() => !document.body.innerText.includes("Pair with LocalPass"), { timeout: 10000 });
 
   // 2. Fill a saved login on the site it belongs to: the badge opens the panel, the panel's row fills.
   const page = await chrome.newPage();

@@ -261,16 +261,17 @@ pub async fn pair(s: &Setup, kind: ClientKind) -> (Client<DuplexStream>, Paired)
     (client, paired)
 }
 
-/// Opens an authenticated connection for a paired client. (The kind in the hello is ignored for
-/// a known client: the app uses what it stored at pairing time.)
+/// Opens an authenticated connection for a paired client, with the kind it was paired as (a hello
+/// that names another kind is refused like a wrong secret).
 pub async fn login(s: &Setup, credentials: &Credentials) -> Client<DuplexStream> {
-    Client::connect(
-        connect_stream(s),
-        &options(ClientKind::Extension),
-        credentials,
-    )
-    .await
-    .expect("login works")
+    let kind = s
+        .host
+        .clients
+        .get(&credentials.client_id)
+        .map_or(ClientKind::Extension, |c| c.kind);
+    Client::connect(connect_stream(s), &options(kind), credentials)
+        .await
+        .expect("login works")
 }
 
 pub async fn paired_login(s: &Setup) -> Client<DuplexStream> {

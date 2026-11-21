@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { approvalsStayOpen, listenerProblem, waitingText } from "../src/lib/broker";
+import { approvalsStayOpen, countdown, listenerProblem, pairingView, spacedCode, waitingText } from "../src/lib/broker";
 
 describe("browser connection status", () => {
   test("running, starting and unsupported show nothing", () => {
@@ -33,5 +33,34 @@ describe("approvals and the unlock screen", () => {
     );
     expect(waitingText({ name: "Chrome extension", what: null })).toBe("Chrome extension is waiting: unlock LocalPass to continue.");
     expect(waitingText({ name: null, what: null })).toBeNull();
+  });
+});
+
+describe("the pairing window in Settings (9.3c-2)", () => {
+  const base = { open: true, kind: "extension" as const, expiresMs: 120_000, pending: null };
+
+  test("closed or expired offers Pair a browser", () => {
+    expect(pairingView(null, 0)).toEqual({ state: "idle" });
+    expect(pairingView({ ...base, open: false }, 0)).toEqual({ state: "idle" });
+    expect(pairingView(base, 120_000)).toEqual({ state: "idle" });
+  });
+
+  test("open counts down", () => {
+    expect(pairingView(base, 0)).toEqual({ state: "waiting", text: "Waiting for a browser… (2:00)" });
+    expect(pairingView({ ...base, kind: null }, 61_500)).toEqual({ state: "waiting", text: "Waiting for a browser… (0:59)" });
+    expect(countdown(-5)).toBe("0:00");
+    expect(countdown(9_001)).toBe("0:10");
+  });
+
+  test("a browser that asks is named with the code to compare", () => {
+    const view = pairingView({ ...base, pending: { name: "Chrome extension", kind: "extension", code: "042137" } }, 0);
+    expect(view).toEqual({ state: "comparing", text: "Chrome extension asks to pair: compare the code 042 137 with the browser." });
+    expect(spacedCode("123456")).toBe("123 456");
+    expect(spacedCode("12a")).toBe("12a");
+  });
+
+  test("a window for the Windows passkey provider is not the browser's", () => {
+    expect(pairingView({ ...base, kind: "provider" }, 0)).toEqual({ state: "other" });
+    expect(pairingView({ ...base, kind: null, pending: { name: "Provider", kind: "provider", code: "111111" } }, 0)).toEqual({ state: "other" });
   });
 });

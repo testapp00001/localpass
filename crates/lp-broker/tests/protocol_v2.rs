@@ -162,6 +162,31 @@ async fn a_wrong_secret_never_reaches_pairing_or_any_prompt_and_backs_off() {
 }
 
 #[tokio::test]
+async fn a_paired_client_that_names_another_kind_is_refused() {
+    let s = setup(false, false);
+    // Paired as an extension; the right secret with a provider hello is still refused.
+    let credentials = pre_upgrade_client(&s);
+    open_window(&s);
+    let refused = Client::connect(
+        connect_stream(&s),
+        &options(ClientKind::Provider),
+        &credentials,
+    )
+    .await;
+    assert!(matches!(refused, Err(ClientError::Unpaired)), "{refused:?}");
+    nobody_was_asked(&s);
+    assert_eq!(s.host.clients.list().len(), 1, "nothing was paired");
+    // The kind it was paired as still works.
+    Client::connect(
+        connect_stream(&s),
+        &options(ClientKind::Extension),
+        &credentials,
+    )
+    .await
+    .expect("the stored kind logs in");
+}
+
+#[tokio::test]
 async fn an_unknown_client_with_the_window_closed_is_told_so_and_nobody_is_asked() {
     let s = setup(false, false);
     for locked in [false, true] {

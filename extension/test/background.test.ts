@@ -458,8 +458,10 @@ describe("asking the app before offering (8.2)", () => {
 
   async function connected(answer: (request: Json) => unknown) {
     await boot(answer);
-    expect((await call({ kind: "connect" }, popup)).ok).toBe(true);
-    await until(() => fake.ports.length === 1 && fake.ports[0]!.sent.some((m) => m.type === "auth"));
+    // Opening the popup connects a paired browser (the popup's Connect is only Pair since 9.3c-2).
+    fake.tabs = [{ id: 7, url: "https://a.example/login" }];
+    expect((await call({ kind: "state" }, popup)).ok).toBe(true);
+    await until(() => fake.ports.length === 1 && fake.ports[0]!.sent.some((m) => m.t === "open"));
     await sleep(10);
   }
 
@@ -578,7 +580,7 @@ describe("asking the app before offering (8.2)", () => {
 
 describe("a sign-in the user sent may connect; a page load never does (8.2)", () => {
   const SAVED = [{ origin: "https://a.example", username: "alice", password: "old-pw" }];
-  const pairs = () => fake.ports.flatMap((p) => p.sent).filter((m) => m.type === "pair");
+  const pairs = () => fake.ports.flatMap((p) => p.sent).filter((m) => m.t === "pair");
 
   test("(a) a user-sent capture with no connection connects, and the page load after it drops a saved login", async () => {
     await boot(savedLogins(SAVED));
@@ -630,11 +632,11 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
     delete fake.local.data.clientId;
     delete fake.local.data.secret;
     await call({ kind: "findLogins", interactive: true }, page());
-    await until(() => fake.ports[0]?.sent.some((m) => m.type === "hello") ?? false);
     await sleep(20);
     await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
     await sleep(20);
-    expect(fake.ports).toHaveLength(1);
+    // Not paired: nothing to open at all (9.3c-2), and nothing asks to pair.
+    expect(fake.ports).toHaveLength(0);
     expect(pairs()).toEqual([]);
     expect((await offer(page()))).toMatchObject({ username: "alice" });
   });
@@ -643,8 +645,7 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
     await boot(savedLogins(SAVED));
     fake.server = (port) => {
       port.onSend = (message) => {
-        if (message.type === "hello") port.emit({ type: "challenge", nonce: "A".repeat(43) });
-        else if (message.type === "auth") port.emit({ type: "ready", status: "unlocked", serverProof: "A".repeat(43), appVersion: "x" });
+        if (message.t === "open") port.emit({ t: "error", code: "notLocalPass", message: "the other end failed the handshake" });
       };
     };
     await call({ kind: "findLogins", interactive: true }, page());
@@ -662,7 +663,7 @@ describe("a sign-in the user sent may connect; a page load never does (8.2)", ()
     fake.server = (port) => {
       honest(port);
       const answer = port.onSend!;
-      port.onSend = (message, p) => void setTimeout(() => answer(message, p), "op" in message ? 0 : 300);
+      port.onSend = (message, p) => void setTimeout(() => answer(message, p), message.t === "req" ? 0 : 300);
     };
     await call({ kind: "capture", username: "alice", password: "old-pw", byUser: true }, page());
     let start = Date.now();

@@ -1,44 +1,58 @@
-// The connection to the LocalPass app: a native-messaging port to the helper, which relays to the
-// app. Handles the handshake (pairing the first time, proving the secret afterwards, and checking
-// the app proves it too) and then matches requests to responses.
+// The connection to the LocalPass app: a native-messaging port to the helper (`localpass.exe`
+// started by the browser), which ends the encrypted channel to the app (broker protocol 2, Noise in
+// the helper, crates/lp-broker/src/nmhost.rs). This side speaks the helper's stdio protocol:
 //
-// Everything the handshake needs lives in one `Connection` per port, so nothing from an earlier
-// connection (nonces, "we asked to pair") can make a later one look trusted, and a service worker
-// that was just restarted has exactly the same rules as one that has been running. A peer that
-// does not follow the handshake is refused (the port is closed and nothing is sent to it).
+//   open{clientId, secret}  -> ready{status, appVersion}            | error{code}
+//   pair{name}              -> pairing{code} -> paired{clientId, secret, status} | error{code}
+//   req{body}               -> res{body}   (only after ready or paired)
+//
+// The browser's stdio to its own native host is private to this extension, so the secret goes to
+// the helper and nowhere else (only in `open`); the helper proves the app knows it. Pairing works
+// only while the user has the app's pairing window open, and both sides show a code to compare.
+//
+// Everything a connection has done lives in one `Connection` per port, so nothing from an earlier
+// connection can make a later one look ready. Nothing is sent before `ready` or `paired` on this
+// very connection; a message out of turn is refused (the port is closed and nothing is sent to it).
 
-import { BrokerError, type ResponseMessage, type ServerMessage, type VaultStatus } from "../shared/protocol";
-import { constantTimeEqual, fromBase64Url, hmacSha256, proofInput, toBase64Url } from "../shared/crypto";
+import { BrokerError, type HelperMessage, type ResponseMessage, type VaultStatus } from "../shared/protocol";
+import { fromBase64Url } from "../shared/crypto";
 import { browserName } from "../shared/platform";
 import { local } from "./storage";
 
 const HOST = "app.localpass.host";
-const PROTOCOL_VERSION = 1;
 /** The app may need a few seconds to start when the helper launches it. */
 const CONNECT_TIMEOUT_MS = 40_000;
 const REQUEST_TIMEOUT_MS = 130_000;
-/** The helper refuses frames over 1 MiB (and then exits): never send one. */
+/** The helper refuses frames over 1 MiB: never send one. */
 const MAX_REQUEST_BYTES = 1_000_000;
+/** The helper cuts names to 200 characters. */
+const MAX_NAME = 200;
+const MAX_CLIENT_ID = 128;
 
 export type Phase =
   | "disconnected"
   | "connecting"
-  | "unpaired" // the app doesn't know this browser yet (or any more)
-  | "pairing" // waiting for the user to approve in the app
+  | "unpaired" // no pairing stored (never paired, or the app no longer knows this browser)
+  | "pairingClosed" // asked to pair, but the app's pairing window is not open
+  | "pairing" // waiting for the user to compare the code and approve in the app
   | "ready"
   | "appNotRunning"
-  | "denied"
+  | "denied" // the pairing was refused, timed out or the window closed
+  | "updateRequired" // the app is newer: this extension must be updated
+  | "appOutdated" // an older LocalPass is running: it must be updated or restarted
   | "untrusted" // whatever answered could not prove it is the app
   | "error";
 
 export interface BrokerState {
   phase: Phase;
-  /** The confirmation code while pairing. */
+  /** The comparison code while pairing. */
   code?: string;
   vaultStatus?: VaultStatus;
   detail?: string;
   /** With `unpaired`: this browser was paired once, and the app no longer knows it. */
   forgotten?: boolean;
+  /** The helper's error code that led here, if any. */
+  reason?: string;
 }
 
 interface Credentials {
@@ -55,16 +69,63 @@ interface Pending {
 /** One port and what has happened on it so far. */
 interface Connection {
   port: chrome.runtime.Port;
-  /** The credentials this connection said hello with (none for an unknown browser). */
+  /** `open`: logging in with stored credentials; `pair`: asking to be paired. */
+  mode: "open" | "pair";
+  /** The credentials this connection sent in `open`. */
   creds: Credentials | null;
-  serverNonce: Uint8Array | null;
-  clientNonce: Uint8Array | null;
-  authSent: boolean;
-  pairSent: boolean;
-  /** The app proved it knows the secret, or the user approved a new pairing. */
+  /** The comparison code the helper showed (pairing only). */
+  code: string | null;
+  /** `ready` or `paired` arrived on this connection: requests may be sent. */
   trusted: boolean;
-  /** Handshake messages are handled one at a time, in order. */
+  /** Messages are handled one at a time, in order. */
   queue: Promise<void>;
+}
+
+const VAULT_STATUSES = new Set(["noVault", "locked", "unlocked"]);
+/** After `ready`, these error codes concern one request; the connection stays. */
+const REQUEST_ERRORS = new Set(["tooLarge", "tooMany"]);
+
+const isStatus = (value: unknown): value is VaultStatus => typeof value === "string" && VAULT_STATUSES.has(value);
+
+function isSecret(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return false;
+  try {
+    return fromBase64Url(value).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+const isClientId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= MAX_CLIENT_ID;
+
+/** What the popup shows for an error code of the helper. */
+export function stateForError(code: string, message?: string): BrokerState {
+  switch (code) {
+    case "appNotRunning":
+      return { phase: "appNotRunning", reason: code, detail: message };
+    case "pairingClosed":
+    case "denied":
+    case "updateRequired":
+    case "appOutdated":
+      return { phase: code, reason: code };
+    case "notLocalPass":
+    case "protocol":
+      return { phase: "untrusted", reason: code, detail: "The program on the other end could not prove it is LocalPass." };
+    case "busy":
+      return { phase: "unpaired", reason: code, detail: "LocalPass is pairing another browser or app right now. Try again when it has finished." };
+    case "cancelled":
+      return { phase: "unpaired", reason: code };
+    case "appClosed":
+      return { phase: "disconnected", reason: code, detail: message ?? "LocalPass closed the connection" };
+    case "retryLater":
+      return { phase: "error", reason: code, detail: "LocalPass refused several tries from this browser. Try again in a minute." };
+    case "locked":
+      return { phase: "error", reason: code, detail: "Unlock LocalPass first, then try again." };
+    case "forbidden":
+      return { phase: "error", reason: code, detail: "This extension may not use LocalPass (it is not the LocalPass extension the app knows)." };
+    default:
+      return { phase: "error", reason: code, detail: message ?? code };
+  }
 }
 
 export class BrokerClient {
@@ -73,7 +134,8 @@ export class BrokerClient {
   private opening: Promise<void> | null = null;
   private pending = new Map<number, Pending>();
   private nextId = 1;
-  private wantPair = false;
+  /** The current state is the outcome of the user's own Pair click: an automatic connection leaves it shown. */
+  private pairOutcome = false;
   private waiters: Array<() => void> = [];
   private onState: (state: BrokerState) => void;
 
@@ -81,9 +143,10 @@ export class BrokerClient {
     this.onState = onState;
   }
 
-  private setState(next: BrokerState) {
+  /** `quiet`: nobody is told (a check that found nothing to connect to). */
+  private setState(next: BrokerState, quiet = false) {
     this.state = next;
-    this.onState(next);
+    if (!quiet) this.onState(next);
     // Wake anyone waiting for the connection to settle.
     if (next.phase !== "connecting") {
       const waiting = this.waiters;
@@ -94,52 +157,39 @@ export class BrokerClient {
 
   private async loadCredentials(): Promise<Credentials | null> {
     const stored = await (await local()).get(["clientId", "secret"]);
-    if (typeof stored.clientId === "string" && typeof stored.secret === "string") {
+    if (isClientId(stored.clientId) && isSecret(stored.secret)) {
       return { clientId: stored.clientId, secret: stored.secret };
     }
     return null;
   }
 
-  /** Opens the connection if it isn't open. `pair` asks to be paired if the app doesn't know us. */
+  /**
+   * Opens the connection if it isn't open. `pair` (only ever the user's own Pair click) asks the
+   * app to pair this browser; without it, a browser with no stored pairing does not connect at all.
+   */
   async connect(pair = false): Promise<void> {
-    if (pair) this.wantPair = true;
-    await (this.opening ??= this.open().finally(() => {
+    if (pair) return this.startPairing();
+    await (this.opening ??= this.openWithCredentials().finally(() => {
       this.opening = null;
     }));
-    // Already connected: if we were waiting for permission to pair, ask now.
-    if (pair && this.conn && this.state.phase === "unpaired") this.sendPair(this.conn);
   }
 
-  private async open(): Promise<void> {
-    if (this.conn) return;
-    this.setState({ phase: "connecting" });
-    let creds: Credentials | null;
-    try {
-      creds = await this.loadCredentials();
-    } catch (e) {
-      this.setState({ phase: "error", detail: `LocalPass could not protect this extension's storage, so it does not connect (${String(e)})` });
-      return;
-    }
+  private openPort(mode: Connection["mode"], creds: Credentials | null): Connection | null {
     let port: chrome.runtime.Port;
     try {
       port = chrome.runtime.connectNative(HOST);
     } catch (e) {
       this.setState({ phase: "error", detail: String(e) });
-      return;
+      return null;
     }
-    const conn: Connection = { port, creds, serverNonce: null, clientNonce: null, authSent: false, pairSent: false, trusted: false, queue: Promise.resolve() };
+    const conn: Connection = { port, mode, creds, code: null, trusted: false, queue: Promise.resolve() };
     this.conn = conn;
-    port.onMessage.addListener((message: ServerMessage | ResponseMessage) => {
+    port.onMessage.addListener((message: unknown) => {
       if (this.conn !== conn) return;
-      if (!("type" in message)) {
-        this.onResponse(conn, message);
-        return;
-      }
       conn.queue = conn.queue
         .then(() => this.onMessage(conn, message))
         .catch((e) => {
-          console.warn("broker message failed", e);
-          // Something went wrong while still checking who is there: do not trust it.
+          console.warn("broker message failed", e instanceof Error ? e.message : String(e));
           if (!conn.trusted) this.refuse(conn);
         });
     });
@@ -148,19 +198,63 @@ export class BrokerClient {
       if (this.conn !== conn) return;
       this.dropConnection(conn);
       const phase = this.state.phase;
-      if (phase === "ready" || phase === "connecting" || phase === "pairing" || phase === "unpaired") {
+      if (phase === "ready" || phase === "connecting" || phase === "pairing") {
         // "Specified native messaging host not found" means the browser connection isn't set up.
         const detail = reason ?? "disconnected";
         this.setState({ phase: /not found|forbidden/i.test(detail) ? "appNotRunning" : "disconnected", detail });
       }
     });
-    this.send(conn, {
-      type: "hello",
-      v: PROTOCOL_VERSION,
-      name: `${browserName()} extension`,
-      kind: "extension",
-      ...(creds ? { clientId: creds.clientId } : {}),
-    });
+    return conn;
+  }
+
+  private async openWithCredentials(): Promise<void> {
+    if (this.conn) return;
+    const before = this.state;
+    // Quietly until it is known whether there is anything to open: a browser that is not paired
+    // never connects, and the popup redraws on every announced change.
+    this.setState({ phase: "connecting" }, true);
+    let creds: Credentials | null;
+    try {
+      creds = await this.loadCredentials();
+    } catch (e) {
+      this.setState({ phase: "error", detail: `LocalPass could not protect this extension's storage, so it does not connect (${String(e)})` });
+      return;
+    }
+    // A Pair click meanwhile owns the connection.
+    if (this.conn) return;
+    if (!creds) {
+      // Not paired: nothing to open. The answer to the user's last Pair click (or "forgotten") stays shown.
+      const keep = this.pairOutcome || before.phase === "unpaired";
+      this.setState(keep ? before : { phase: "unpaired" }, keep);
+      return;
+    }
+    this.pairOutcome = false;
+    this.setState({ phase: "connecting" });
+    const conn = this.openPort("open", creds);
+    if (!conn) return;
+    this.send(conn, { t: "open", clientId: creds.clientId, secret: creds.secret });
+  }
+
+  private async startPairing(): Promise<void> {
+    if (this.opening) await this.opening.catch(() => {});
+    const current = this.conn;
+    if (current?.trusted) return;
+    if (current?.mode === "pair") return; // already asking
+    if (current) this.dropConnection(current);
+    this.pairOutcome = true;
+    this.setState({ phase: "connecting" });
+    const conn = this.openPort("pair", null);
+    if (!conn) return;
+    this.send(conn, { t: "pair", name: `${browserName()} extension`.slice(0, MAX_NAME) });
+  }
+
+  /** The user cancelled a pairing in the popup: the helper withdraws the app's dialog. */
+  cancelPairing() {
+    const conn = this.conn;
+    if (!conn || conn.mode !== "pair" || conn.trusted) return;
+    this.send(conn, { t: "cancel" });
+    this.dropConnection(conn);
+    this.setState({ phase: "unpaired", reason: "cancelled" });
   }
 
   private send(conn: Connection, message: unknown): boolean {
@@ -177,16 +271,9 @@ export class BrokerClient {
     }
   }
 
-  private sendPair(conn: Connection) {
-    if (conn.pairSent || conn.trusted) return;
-    conn.pairSent = true;
-    this.send(conn, { type: "pair" });
-  }
-
   /** Closes the port and forgets it; requests still waiting fail at once. */
   private dropConnection(conn: Connection) {
     if (this.conn === conn) this.conn = null;
-    this.wantPair = false;
     try {
       conn.port.disconnect();
     } catch {}
@@ -197,8 +284,8 @@ export class BrokerClient {
     this.pending.clear();
   }
 
-  /** Whatever answered did not follow the handshake or could not prove it is the app. */
-  private refuse(conn: Connection, detail = "The program on the other end could not prove it is LocalPass.") {
+  /** Whatever answered did not follow the protocol. */
+  private refuse(conn: Connection, detail = "The program on the other end did not answer like LocalPass.") {
     if (this.conn !== conn) return;
     this.dropConnection(conn);
     this.setState({ phase: "untrusted", detail });
@@ -209,117 +296,110 @@ export class BrokerClient {
     this.setState({ phase: "disconnected" });
   }
 
-  private async onMessage(conn: Connection, message: ServerMessage) {
+  private async onMessage(conn: Connection, raw: unknown) {
     if (this.conn !== conn) return;
-    // Once the peer is trusted only the helper's own notices (below) are expected; a handshake
-    // message now is either a replay or an attack.
-    if (conn.trusted && message.type !== "hostError") return;
-    switch (message.type) {
-      case "challenge": {
-        const creds = conn.creds;
-        if (!creds || conn.authSent || conn.pairSent) return this.refuse(conn);
-        const serverNonce = fromBase64Url(message.nonce);
-        const clientNonce = crypto.getRandomValues(new Uint8Array(32));
-        conn.serverNonce = serverNonce;
-        conn.clientNonce = clientNonce;
-        conn.authSent = true;
-        const proof = await hmacSha256(fromBase64Url(creds.secret), proofInput("lp-broker/client/v1", serverNonce, clientNonce, creds.clientId));
-        if (this.conn !== conn) return;
-        this.send(conn, { type: "auth", clientNonce: toBase64Url(clientNonce), proof: toBase64Url(proof) });
-        break;
-      }
+    if (typeof raw !== "object" || raw === null) return this.refuse(conn);
+    const message = raw as HelperMessage;
+    switch (message.t) {
       case "ready": {
-        // Only an app that proves it knows the secret is trusted: this connection must have
-        // exchanged nonces, and the proof must match. There is no other way to become ready.
-        const { creds, serverNonce, clientNonce } = conn;
-        if (!creds || !serverNonce || !clientNonce || !conn.authSent) return this.refuse(conn);
-        const expected = await hmacSha256(fromBase64Url(creds.secret), proofInput("lp-broker/server/v1", serverNonce, clientNonce, creds.clientId));
-        if (this.conn !== conn) return;
-        if (!constantTimeEqual(expected, fromBase64Url(message.serverProof))) return this.refuse(conn);
+        if (conn.mode !== "open" || conn.trusted || !isStatus(message.status)) return this.refuse(conn);
         conn.trusted = true;
         this.setState({ phase: "ready", vaultStatus: message.status });
-        break;
+        return;
       }
-      case "unpaired":
-        // The app doesn't know this browser. Nothing here proves who is saying so, so the stored
-        // credentials stay (an impostor must not be able to erase them); the user's Connect pairs
-        // again and replaces them.
-        if (conn.authSent || conn.pairSent) return this.refuse(conn);
-        this.setState({
-          phase: "unpaired",
-          forgotten: !!conn.creds,
-          detail: conn.creds ? "LocalPass no longer knows this browser. Connect it again." : undefined,
-        });
-        if (this.wantPair) this.sendPair(conn);
-        break;
-      case "pairing":
-        if (!conn.pairSent) return this.refuse(conn);
+      case "pairing": {
+        if (conn.mode !== "pair" || conn.trusted || conn.code !== null) return this.refuse(conn);
+        if (typeof message.code !== "string" || !/^\d{6}$/.test(message.code)) return this.refuse(conn);
+        conn.code = message.code;
         this.setState({ phase: "pairing", code: message.code });
-        break;
+        return;
+      }
       case "paired": {
-        if (!conn.pairSent || typeof message.clientId !== "string" || typeof message.secret !== "string") return this.refuse(conn);
-        await (await local()).set({ clientId: message.clientId, secret: message.secret });
+        if (conn.mode !== "pair" || conn.trusted || conn.code === null) return this.refuse(conn);
+        if (!isClientId(message.clientId) || !isSecret(message.secret) || !isStatus(message.status)) return this.refuse(conn);
+        const creds = { clientId: message.clientId, secret: message.secret };
+        try {
+          await (await local()).set(creds);
+        } catch (e) {
+          if (this.conn !== conn) return;
+          this.dropConnection(conn);
+          this.setState({ phase: "error", detail: `LocalPass paired, but this extension could not store the pairing (${String(e)})` });
+          return;
+        }
         if (this.conn !== conn) return;
-        conn.creds = { clientId: message.clientId, secret: message.secret };
+        conn.creds = creds;
         conn.trusted = true;
-        this.wantPair = false;
+        this.pairOutcome = false;
         this.setState({ phase: "ready", vaultStatus: message.status });
-        break;
+        return;
       }
-      case "denied":
-        if (!conn.pairSent) return this.refuse(conn);
-        this.wantPair = false;
-        this.setState({ phase: "denied" });
-        break;
-      case "error":
-        if (message.code === "auth") this.setState({ phase: "unpaired", detail: message.message, forgotten: !!conn.creds });
-        else this.setState({ phase: "error", detail: message.message });
-        break;
-      case "hostError": {
-        const phase = message.code === "appClosed" ? "disconnected" : message.code === "forbidden" ? "error" : "appNotRunning";
-        // The helper ends after this: close our side too so the next request reconnects.
+      case "res": {
+        // Requests are only sent on a ready connection; answers on any other are out of turn.
+        if (!conn.trusted) return this.refuse(conn);
+        this.onResponse(conn, message.body);
+        return;
+      }
+      case "error": {
+        const code = typeof message.code === "string" ? message.code : "error";
+        const text = typeof message.message === "string" ? message.message : undefined;
+        if (conn.trusted && REQUEST_ERRORS.has(code)) return; // one request was refused; it times out or was never sent
         this.dropConnection(conn);
-        this.setState({ phase, detail: message.message });
-        break;
+        if (code === "authFailed" && conn.mode === "open" && !conn.trusted) {
+          // The app does not know these credentials (removed, reset, or a wrong secret). Forget them
+          // once and show "not paired": pairing again is the user's explicit step, never automatic.
+          await this.forgetCredentials(conn.creds);
+          this.setState({ phase: "unpaired", forgotten: true, reason: code });
+          return;
+        }
+        this.setState(stateForError(code, text));
+        return;
       }
+      default:
+        if (!conn.trusted) return this.refuse(conn);
+        // A ready connection ignores what it does not know.
+        return;
     }
   }
 
-  private onResponse(conn: Connection, message: ResponseMessage) {
-    // Requests are only sent on a trusted connection; answers from any other are noise.
-    if (!conn.trusted) return;
-    const pending = this.pending.get(message.id);
+  private onResponse(conn: Connection, body: ResponseMessage | undefined) {
+    if (!body || typeof body !== "object" || typeof body.id !== "number") return;
+    const pending = this.pending.get(body.id);
     if (!pending) return;
-    this.pending.delete(message.id);
+    this.pending.delete(body.id);
     clearTimeout(pending.timer);
-    if (message.ok) {
-      pending.resolve(message.result);
+    if (body.ok) {
+      pending.resolve(body.result);
       return;
     }
-    const code = message.error?.code ?? "internal";
-    pending.reject(new BrokerError(code, message.error?.message ?? "request failed"));
-    // The app (which proved itself) says this browser was removed: forget the secret and ask for a
-    // new pairing instead of trying again with a key the app no longer accepts.
+    const code = body.error?.code ?? "internal";
+    pending.reject(new BrokerError(code, body.error?.message ?? "request failed"));
+    // The app says this browser was removed: forget the secret and show "not paired" instead of
+    // trying again with a key the app no longer accepts.
     if (code === "unpaired") void this.forget(conn);
+  }
+
+  /** Removes the stored pairing if it is still the one `creds` names (a newer pairing stays). */
+  private async forgetCredentials(creds: Credentials | null) {
+    try {
+      const area = await local();
+      const stored = await area.get(["clientId", "secret"]);
+      if (!creds || (stored.clientId === creds.clientId && stored.secret === creds.secret)) await area.remove(["clientId", "secret"]);
+    } catch (e) {
+      console.warn("could not forget the pairing", e instanceof Error ? e.message : String(e));
+    }
   }
 
   private async forget(conn: Connection) {
     if (this.conn === conn) {
       this.dropConnection(conn);
-      this.setState({ phase: "unpaired", forgotten: true, detail: "LocalPass no longer knows this browser. Connect it again." });
+      this.setState({ phase: "unpaired", forgotten: true });
     }
-    try {
-      await (await local()).remove(["clientId", "secret"]);
-    } catch (e) {
-      console.warn("could not forget the credentials", e);
-    }
+    await this.forgetCredentials(conn.creds);
   }
 
-  /** Waits until the connection is ready, or fails with a reason the UI can show. */
-  async whenReady(): Promise<void> {
-    if (this.state.phase !== "ready" || !this.conn) await this.connect();
-    const deadline = Date.now() + CONNECT_TIMEOUT_MS;
-    while (this.state.phase === "connecting" || this.state.phase === "pairing") {
+  /** Waits (at most until `deadline`) while the phase is one of `phases`. */
+  private async waitWhile(phases: Phase[], deadline: number): Promise<void> {
+    while (phases.includes(this.state.phase)) {
       const left = deadline - Date.now();
       if (left <= 0) break;
       await new Promise<void>((resolve) => {
@@ -330,6 +410,17 @@ export class BrokerClient {
         });
       });
     }
+  }
+
+  /** Waits up to `ms` for a connection being made to get an answer (ready, a pairing code, a refusal). Never connects. */
+  async settled(ms: number): Promise<void> {
+    await this.waitWhile(["connecting"], Date.now() + ms);
+  }
+
+  /** Waits until the connection is ready, or fails with a reason the UI can show. */
+  async whenReady(): Promise<void> {
+    if (this.state.phase !== "ready" || !this.conn) await this.connect();
+    await this.waitWhile(["connecting", "pairing"], Date.now() + CONNECT_TIMEOUT_MS);
     if (this.state.phase !== "ready") {
       throw new BrokerError(this.state.phase, this.state.detail ?? `not connected (${this.state.phase})`);
     }
@@ -341,7 +432,7 @@ export class BrokerClient {
     if (!conn || !conn.trusted) throw new BrokerError("disconnected", "LocalPass is not connected");
     const id = this.nextId++;
     // The envelope goes last: a parameter named `id` or `op` must not replace it.
-    const frame = { ...params, id, op };
+    const frame = { t: "req", body: { ...params, id, op } };
     if (new TextEncoder().encode(JSON.stringify(frame)).length > MAX_REQUEST_BYTES) {
       throw new BrokerError("tooLarge", "That request is too large for LocalPass");
     }

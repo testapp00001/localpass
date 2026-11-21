@@ -355,10 +355,10 @@ export class Harness {
   async pair() {
     const popup = await this.chrome.newPage();
     await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-    await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 20000 });
-    await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
+    await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 20000 });
+    await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
     await this.waitForHost((l) => l.startsWith("PAIRED"));
-    await popup.waitForFunction(() => !document.body.innerText.includes("Connect to LocalPass"), { timeout: 10000 });
+    await popup.waitForFunction(() => !document.body.innerText.includes("Pair with LocalPass"), { timeout: 10000 });
     await popup.close();
   }
 

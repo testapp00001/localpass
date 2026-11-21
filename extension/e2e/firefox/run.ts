@@ -167,16 +167,16 @@ try {
   await h.trustedClick(login, badge);
   let win = await h.decisionWindow();
   const why = await h.waitWindowText(win, /LocalPass icon/);
-  check("an unpaired browser is told to connect", /LocalPass icon.*Connect/.test(why), why);
+  check("an unpaired browser is told to connect", /LocalPass icon.*Pair/.test(why), why);
 
   // BiDi cannot navigate a tab to moz-extension://, but the window (an extension page) can open the popup in a tab.
   await h.ev(win, `chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }).then(() => "ok")`);
   popup = (await h.waitFor("the popup tab", async () => (await h.find("popup.html"))[0])).context;
-  await h.waitFor("the connect offer", async () => (await h.ev<string>(popup, "document.body.innerText")).includes("Connect to LocalPass"), 20000);
-  await h.clickWindow(popup, "Connect"); // the popup in a tab is held for 0.6 s (8.3c)
+  await h.waitFor("the connect offer", async () => (await h.ev<string>(popup, "document.body.innerText")).includes("Pair with LocalPass"), 20000);
+  await h.clickWindow(popup, "Pair"); // the popup in a tab is held for 0.6 s (8.3c)
   const paired = await h.waitForHost((l) => l.startsWith("PAIRED"));
   check("the app is asked to approve a Firefox extension", /PAIRED Firefox extension code=\d{6}/.test(paired), paired);
-  await h.waitFor("the popup to be connected", async () => !(await h.ev<string>(popup, "document.body.innerText")).includes("Connect to LocalPass"), 10000);
+  await h.waitFor("the popup to be connected", async () => !(await h.ev<string>(popup, "document.body.innerText")).includes("Pair with LocalPass"), 10000);
   check("the popup is connected", true);
   // (The popup stays open as a control surface for the extension's own pages, e.g. its passkeys switch.)
   await h.closeContext(win);

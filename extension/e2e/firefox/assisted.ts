@@ -108,10 +108,10 @@ async function main() {
     const controlText = () => h.ev<string>(control, "document.body.innerText");
     await h.waitFor("the control tab", async () => (await controlText()).trim() !== "" && !/^Connecting/.test((await controlText()).trim()), 20_000).catch(() => {});
 
-    if ((await controlText()).includes("Connect to LocalPass")) {
+    if ((await controlText()).includes("Pair with LocalPass")) {
       say("A. Pairing: approve the browser in the LocalPass app when it asks (compare the 6-digit code with the one the app shows).");
-      await h.clickWindow(control, "Connect"); // the popup in a tab is held for 0.6 s (8.3c)
-      const paired = await person.until("waiting for the pairing...", async () => !(await controlText()).includes("Connect to LocalPass"));
+      await h.clickWindow(control, "Pair"); // the popup in a tab is held for 0.6 s (8.3c)
+      const paired = await person.until("waiting for the pairing...", async () => !(await controlText()).includes("Pair with LocalPass"));
       person.note("A pairing", paired ? "paired" : "NOT paired");
       log.print("A");
       if (paired) {
