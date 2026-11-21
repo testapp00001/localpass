@@ -24,24 +24,88 @@ beforeAll(async () => {
 
 const value = (name: string) => (document.querySelector(`input[name=${name}]`) as HTMLInputElement).value;
 const FILL = { id: "i", username: "alice", password: "pw", totpCode: null };
-const deliver = (message: unknown) => fake.onMessage!(message, {}, () => {});
+const NONCE = "0b5c1f3e-2a4d-4e6f-8a9b-1c2d3e4f5a6b";
 
-describe("doFill", () => {
+/** The background's `fillConnect` to this document: the reply says whether it opened its fill port. */
+function askToConnect(nonce: unknown = NONCE): unknown {
+  let reply: unknown;
+  fake.onMessage!({ kind: "fillConnect", nonce }, {}, (r) => (reply = r));
+  return reply;
+}
+
+/** Opens the fill port and has the background deliver `message` through it. */
+function deliver(message: unknown) {
+  fake.connected.length = 0;
+  expect(askToConnect()).toBe(true);
+  const port = fake.connected[0]!;
+  expect(port.name).toBe(`fill:${NONCE}`);
+  port.emit(message);
+  return port;
+}
+
+/** Runs `f` while the document's real origin is opaque (a page served with a sandbox CSP), its address unchanged. */
+function sandboxed(f: () => void) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, "origin");
+  Object.defineProperty(globalThis, "origin", { value: "null", configurable: true });
+  try {
+    expect(self.origin).toBe("null");
+    expect(location.origin).toBe("https://a.example");
+    f();
+  } finally {
+    if (before) Object.defineProperty(globalThis, "origin", before);
+    else delete (globalThis as { origin?: string }).origin;
+  }
+}
+
+describe("doFill, through the document's own fill port (M-2, 9.4a)", () => {
+  const clear = () => document.querySelectorAll("input").forEach((i) => (i.value = ""));
+
   test("a fill fetched for another site is ignored", () => {
+    clear();
     deliver({ kind: "doFill", fill: FILL, origin: "https://evil.example" });
     expect(value("username")).toBe("");
     expect(value("password")).toBe("");
   });
 
   test("a fill without a site is ignored", () => {
+    clear();
     deliver({ kind: "doFill", fill: FILL });
     expect(value("password")).toBe("");
   });
 
-  test("a fill for this site is applied", () => {
-    deliver({ kind: "doFill", fill: FILL, origin: "https://a.example" });
+  test("a fill for this site is applied, and the port is closed after it", () => {
+    clear();
+    const port = deliver({ kind: "doFill", fill: FILL, origin: "https://a.example" });
     expect(value("username")).toBe("alice");
     expect(value("password")).toBe("pw");
+    expect(port.disconnected).toBe(true);
+  });
+
+  test("a fill sent to the tab as a message (not through the port) is ignored", () => {
+    clear();
+    fake.onMessage!({ kind: "doFill", fill: FILL, origin: "https://a.example" }, {}, () => {});
+    expect(value("password")).toBe("");
+  });
+
+  test("a sandboxed document (opaque origin, the site's address) opens no port and fills nothing", () => {
+    clear();
+    fake.connected.length = 0;
+    sandboxed(() => expect(askToConnect()).toBe(false));
+    expect(fake.connected).toEqual([]);
+  });
+
+  test("a document that became opaque since its port opened fills nothing", () => {
+    clear();
+    fake.connected.length = 0;
+    expect(askToConnect()).toBe(true);
+    sandboxed(() => fake.connected[0]!.emit({ kind: "doFill", fill: FILL, origin: "https://a.example" }));
+    expect(value("password")).toBe("");
+  });
+
+  test("a request that is not the background's shape opens nothing", () => {
+    fake.connected.length = 0;
+    for (const nonce of [null, 7, "x", `${NONCE}0`, "../decide:1"]) expect(askToConnect(nonce), String(nonce)).toBe(false);
+    expect(fake.connected).toEqual([]);
   });
 });
 

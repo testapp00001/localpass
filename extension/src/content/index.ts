@@ -4,11 +4,12 @@
 // script's own `decide` request), never learns the titles or user names of saved logins, and the
 // service worker decides which site a request is for.
 
-import type { ChooseOutcome, DecisionRequest, PendingSaveRef, SiteStatus, ToContent } from "../shared/messages";
+import { type ChooseOutcome, type DecisionRequest, FILL_PORT, type FillDelivery, type PendingSaveRef, type SiteStatus, type ToContent } from "../shared/messages";
 import type { LoginFill } from "../shared/protocol";
 import { MAX_CAPTURE_CHARS } from "../shared/limits";
 import { ask, askDecision } from "./ask";
 import { type LoginForm, findLoginForms, setValue } from "./detect";
+import { opaqueOrigin } from "./origin";
 import { conditionalPending, conditionalRequest, installPasskeyBridge, resolveConditional } from "./passkeys";
 import { hideBadge, showBadge } from "./ui";
 
@@ -54,6 +55,8 @@ function bestForm(): LoginForm | undefined {
  * passkey answers the page's pending passkey request (Chrome, conditional mediation).
  */
 async function chooseInPicker(form: LoginForm): Promise<void> {
+  // A sandboxed document (opaque origin) is never served, whatever its address says (M-2).
+  if (opaqueOrigin()) return;
   const ref = crypto.randomUUID();
   const origin = location.origin;
   const withdraw = () => void ask({ kind: "decideCancel", ref }).catch(() => {});
@@ -69,7 +72,7 @@ async function chooseInPicker(form: LoginForm): Promise<void> {
       if (pendingPasskey) resolveConditional(pendingPasskey.id, outcome.passkey);
       return;
     }
-    if (location.origin !== origin || !form.root.isConnected) return;
+    if (location.origin !== origin || opaqueOrigin() || !form.root.isConnected) return;
     if ("fill" in outcome) applyFill(form, outcome.fill);
     else if ("generated" in outcome) for (const box of [form.password, ...form.extraPasswords]) if (box) setValue(box, outcome.generated);
   } catch {
@@ -80,6 +83,7 @@ async function chooseInPicker(form: LoginForm): Promise<void> {
 }
 
 function onFocus(field: HTMLInputElement, form: LoginForm): void {
+  if (opaqueOrigin()) return; // nothing to offer in a sandboxed document
   void ask<SiteStatus>({ kind: "findLogins", interactive: false })
     .then((reply) => {
       if (document.activeElement !== field) return;
@@ -211,14 +215,40 @@ function offerSave(pending: PendingSaveRef): void {
 
 // ---- wiring ----
 
-chrome.runtime.onMessage.addListener((message: ToContent) => {
-  if (message.kind === "doFill") {
-    // The service worker checked the tab, but the page may have changed since: fill only the site
-    // the password was fetched for, and only in the top page.
-    if (window !== window.top || message.origin !== location.origin) return false;
+/** How often an open fill port says it is still there (keeps an idle worker or event page awake during the unlock). */
+const FILL_PING_MS = 10_000;
+
+/**
+ * The popup's Fill (M-2, 9.4a): the background asks this top document to open a port of its own, and the password comes
+ * only through it. The port belongs to this document, so a navigation ends it and nothing reaches the next page.
+ * Refused in a frame and in a sandboxed document. Only the background's request opens it: this script never asks for
+ * a fill by itself.
+ */
+function openFillPort(nonce: unknown): boolean {
+  if (window !== window.top || opaqueOrigin() || typeof nonce !== "string" || !/^[0-9a-f-]{36}$/.test(nonce)) return false;
+  const origin = location.origin;
+  const port = chrome.runtime.connect({ name: `${FILL_PORT}${nonce}` });
+  const ping = setInterval(() => {
+    try {
+      port.postMessage({ kind: "ping" });
+    } catch {
+      clearInterval(ping);
+    }
+  }, FILL_PING_MS);
+  port.onDisconnect.addListener(() => clearInterval(ping));
+  port.onMessage.addListener((message: FillDelivery) => {
+    clearInterval(ping);
+    port.disconnect();
+    // The worker checked the port's document; check again here: only the site it was fetched for, never opaque.
+    if (message?.kind !== "doFill" || message.origin !== origin || location.origin !== origin || opaqueOrigin()) return;
     const form = bestForm();
     if (form) applyFill(form, message.fill);
-  }
+  });
+  return true;
+}
+
+chrome.runtime.onMessage.addListener((message: ToContent, _sender, sendResponse) => {
+  if (message?.kind === "fillConnect") sendResponse(openFillPort(message.nonce));
   return false;
 });
 

@@ -6,6 +6,9 @@ export type Json = Record<string, unknown>;
 
 export class FakePort {
   sent: Json[] = [];
+  /** For a port a page or extension page opened (`runtime.connect`): its name and what the browser says about its sender. */
+  name = "";
+  sender: unknown = undefined;
   disconnected = false;
   /** Called with every message the extension posts (the fake server's brain). */
   onSend: ((message: Json, port: FakePort) => void) | null = null;
@@ -90,6 +93,12 @@ export interface FakeChrome {
   sentToTabs: { tabId: number; message: unknown; options: unknown }[];
   /** Runs before the next tabs.get answers (to change the tab mid-flight). */
   beforeTabGet: (() => void) | null;
+  /** The listener the service worker registered with chrome.runtime.onConnect. */
+  onConnect: ((port: FakePort) => void) | null;
+  /** Ports this context opened with `runtime.connect` (a content script's fill port). */
+  connected: FakePort[];
+  /** The content script's side of `tabs.sendMessage`: its answer is the reply (none set: no reply). */
+  answerTab: ((tabId: number, message: unknown, options: unknown) => unknown) | null;
   /** What `runtime.getPlatformInfo` reports as the OS ("win" unless a test changes it). */
   os: string;
 }
@@ -104,6 +113,9 @@ export function installChrome(): FakeChrome {
     onMessage: null,
     sentToTabs: [],
     beforeTabGet: null,
+    onConnect: null,
+    connected: [],
+    answerTab: null,
     os: "win",
   };
   const noEvent = { addListener() {} };
@@ -119,6 +131,12 @@ export function installChrome(): FakeChrome {
         return port;
       },
       sendMessage: async () => undefined,
+      connect(info: { name?: string }) {
+        const port = new FakePort();
+        port.name = info?.name ?? "";
+        fake.connected.push(port);
+        return port;
+      },
       getPlatformInfo: async () => ({ os: fake.os, arch: "x86-64", nacl_arch: "x86-64" }),
       onMessage: {
         addListener(f: FakeChrome["onMessage"]) {
@@ -127,7 +145,11 @@ export function installChrome(): FakeChrome {
       },
       onStartup: noEvent,
       onInstalled: noEvent,
-      onConnect: noEvent,
+      onConnect: {
+        addListener(f: FakeChrome["onConnect"]) {
+          fake.onConnect = f;
+        },
+      },
     },
     storage: { local: fake.local, session: fake.session },
     tabs: {
@@ -143,6 +165,7 @@ export function installChrome(): FakeChrome {
       },
       async sendMessage(tabId: number, message: unknown, options: unknown) {
         fake.sentToTabs.push({ tabId, message, options });
+        return fake.answerTab?.(tabId, message, options);
       },
       onRemoved: noEvent,
       onUpdated: noEvent,

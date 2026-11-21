@@ -2,8 +2,9 @@
 //
 // Rules that keep this safe:
 // * The site a request is for comes from the browser (`sender`), never from what a page's
-//   script says. Secrets are only given to the frame they belong to, or to the top frame of a
-//   tab the user picked in the popup.
+//   script says. Secrets are only given to the frame they belong to, or to the top document of a
+//   tab the user picked in the popup, through a port that document opened when asked (`fillTab`).
+//   A document whose real origin is opaque (a sandbox CSP) is never served, whatever its address.
 // * A content script runs next to an untrusted page, so nothing it can send by itself yields a
 //   password, a signature or a save. Those happen only as the outcome of a decision the user took in
 //   LocalPass's own panel or window (`decide`, see decide.ts), and the outcome is the reply to that
@@ -25,16 +26,18 @@
 
 import { sha256Hex } from "../shared/crypto";
 import { MAX_CAPTURE_CHARS } from "../shared/limits";
-import type {
-  FindLoginsReply,
-  PendingSave,
-  PendingSaveRef,
-  PopupState,
-  PrivacyState,
-  Reply,
-  SiteStatus,
-  ToBackground,
-  ToContent,
+import {
+  FILL_PORT,
+  type FillDelivery,
+  type FindLoginsReply,
+  type PendingSave,
+  type PendingSaveRef,
+  type PopupState,
+  type PrivacyState,
+  type Reply,
+  type SiteStatus,
+  type ToBackground,
+  type ToContent,
 } from "../shared/messages";
 import { BrokerError, type ItemSummary, type LoginFill, type LoginMatch, type SaveOutcome, type VaultStatus } from "../shared/protocol";
 import { BrokerClient } from "./broker";
@@ -64,6 +67,8 @@ const LOGIN_LIST_TTL_MS = 2 * 60_000;
 const LOGIN_LIST_KEY = "logins:all";
 /** The most logins one request for the full list returns (the app's own limit). */
 const LOGIN_LIST_LIMIT = 200;
+/** How long the popup's Fill waits for the tab's top document to open its fill port. */
+const FILL_CONNECT_MS = 5_000;
 
 interface Pending extends PendingSave {
   password: string;
@@ -112,6 +117,19 @@ function frameOrigin(sender: chrome.runtime.MessageSender): string {
 function fromContentScript(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & { tab: chrome.tabs.Tab } {
   // The extension's own pages (popup, decision panel or window) are chrome-extension:// or moz-extension://.
   return !!sender.tab && sender.id === chrome.runtime.id && !sender.url?.startsWith(chrome.runtime.getURL(""));
+}
+
+/**
+ * The popup page (L-17): the manifest's popup, or the popup a decision panel turned into (`?from=panel`), at exactly
+ * that address, either as a toolbar popup (no tab, no frame) or as the top document of its own tab (the e2e
+ * harnesses, or a user who opened it in a tab). Never another extension page, and never one inside a frame.
+ */
+function fromPopup(sender: chrome.runtime.MessageSender): boolean {
+  if (sender.id !== chrome.runtime.id || !sender.url) return false;
+  const popup = chrome.runtime.getURL("popup.html");
+  if (sender.url !== popup && sender.url !== `${popup}?from=panel`) return false;
+  if (!sender.tab) return sender.frameId === undefined;
+  return (sender.frameId ?? 0) === 0;
 }
 
 // ---- helpers ----
@@ -414,19 +432,80 @@ async function popupState(): Promise<PopupState> {
   return info;
 }
 
+/** Fill ports asked for and not yet opened, by their one-time nonce. */
+const fillWaits = new Map<string, { tabId: number; origin: string; resolve: (port: FillPort) => void; reject: (e: BrokerError) => void }>();
+/** A document's fill port, and whether it has ended (its document went, or the tab closed). */
+interface FillPort {
+  port: chrome.runtime.Port;
+  gone: () => boolean;
+}
+
+const cannotFill = () => new BrokerError("invalid", "this page can't be filled");
+const pageChanged = () => new BrokerError("changed", "The page changed while LocalPass was asking. Nothing was filled.");
+
+/**
+ * Asks the tab's top document for a port of its own (M-2): the site is the one the browser reports for that port's
+ * document (`sender.origin`; a sandboxed document's is "null"), it must be the tab's site, and the port ends when that
+ * document goes. Only `fillTab` asks, so no content script can start this by itself.
+ */
+function documentPort(tabId: number, origin: string): Promise<FillPort> {
+  const nonce = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const end = () => {
+      clearTimeout(timer);
+      fillWaits.delete(nonce);
+    };
+    const timer = setTimeout(() => (end(), reject(cannotFill())), FILL_CONNECT_MS);
+    fillWaits.set(nonce, { tabId, origin, resolve: (port) => (end(), resolve(port)), reject: (e) => (end(), reject(e)) });
+    const message: ToContent = { kind: "fillConnect", nonce };
+    // The reply says whether the document opened the port; no content script there (or one that refused) fails at once.
+    chrome.tabs.sendMessage(tabId, message, { frameId: 0 }).then(
+      (opened) => void (opened !== true && fillWaits.get(nonce)?.reject(cannotFill())),
+      () => fillWaits.get(nonce)?.reject(cannotFill()),
+    );
+  });
+}
+
+/** A port a top document opened for the popup's Fill: only the one asked for, from that tab's top frame and site. */
+function attachFillPort(port: chrome.runtime.Port) {
+  const wait = fillWaits.get(port.name.slice(FILL_PORT.length));
+  if (!wait) return port.disconnect();
+  const sender = port.sender;
+  // `sender.origin` is the document's real origin ("null" when sandboxed); where a browser leaves it out, the address.
+  const origin = sender && fromContentScript(sender) ? originOf(sender.origin ?? sender.url) : null;
+  if (!sender || !origin || sender.tab?.id !== wait.tabId || sender.frameId !== 0 || origin !== wait.origin) {
+    port.disconnect();
+    return wait.reject(cannotFill());
+  }
+  let gone = false;
+  port.onDisconnect.addListener(() => void (gone = true));
+  wait.resolve({ port, gone: () => gone });
+}
+
 async function fillTab(tabId: number, itemId: string, force: boolean) {
   const tab = await chrome.tabs.get(tabId);
   const origin = originOf(tab.url);
-  if (!origin) throw new BrokerError("invalid", "this page can't be filled");
-  const fill = await request<LoginFill>("fillLogin", { itemId, origin, force });
-  // The request can wait minutes (unlock, Windows Hello) and the user may have gone elsewhere:
-  // only hand the password to a tab that still shows the site it was fetched for. The page repeats
-  // this check against its own address, which closes the last gap before delivery.
-  const now = await chrome.tabs.get(tabId).catch(() => null);
-  if (!now || originOf(now.url) !== origin) throw new BrokerError("changed", "The page changed while LocalPass was asking. Nothing was filled.");
-  await rememberFill(tabId, fill);
-  const message: ToContent = { kind: "doFill", fill, origin };
-  await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+  if (!origin) throw cannotFill();
+  const { port, gone } = await documentPort(tabId, origin);
+  try {
+    const fill = await request<LoginFill>("fillLogin", { itemId, origin, force });
+    // The request can wait minutes (unlock, Windows Hello) and the user may have gone elsewhere: the password goes
+    // only to the document that asked, while it is still there (a navigation or a closed tab ends its port) and its
+    // tab still shows the site. The page checks its own origin again before it fills.
+    const now = await chrome.tabs.get(tabId).catch(() => null);
+    if (gone() || !now || originOf(now.url) !== origin) throw pageChanged();
+    await rememberFill(tabId, fill);
+    if (gone()) throw pageChanged();
+    const message: FillDelivery = { kind: "doFill", fill, origin };
+    try {
+      port.postMessage(message);
+    } catch {
+      throw pageChanged();
+    }
+  } catch (e) {
+    port.disconnect();
+    throw e;
+  }
 }
 
 /** All live logins, for the popup's "search everything" (one Windows Hello prompt per call). */
@@ -486,9 +565,9 @@ function asker(sender: chrome.runtime.MessageSender, fromPage: boolean) {
 async function handle(message: ToBackground, sender: chrome.runtime.MessageSender): Promise<unknown> {
   if (sender.id !== chrome.runtime.id) throw new BrokerError("forbidden", "unknown sender");
   const fromPage = fromContentScript(sender);
-  // Only extension pages (the popup) may use these.
+  // Only the popup page may use these (L-17: its exact address and context, see `fromPopup`).
   const popupOnly = () => {
-    if (fromPage) throw new BrokerError("forbidden", "not available to pages");
+    if (fromPage || !fromPopup(sender)) throw new BrokerError("forbidden", "not available here");
   };
   switch (message.kind) {
     // ---- a page's content script ----
@@ -578,7 +657,8 @@ chrome.windows.onFocusChanged.addListener((windowId) => decisions.onFocusChanged
 chrome.tabs.onUpdated.addListener((tabId, change) => decisions.onTabUpdated(tabId, change));
 chrome.tabs.onActivated.addListener((info) => decisions.onTabActivated(info));
 // The decision UI's port reports dismissal; its periodic messages keep the worker (or event page) alive.
-chrome.runtime.onConnect.addListener((port) => void decisions.attach(port));
+// The popup's Fill port (fillTab) is told apart by its name; anything else is the decisions'.
+chrome.runtime.onConnect.addListener((port) => (port.name.startsWith(FILL_PORT) ? attachFillPort(port) : void decisions.attach(port)));
 // The worker may have been stopped while a decision was open (Chrome stops an idle service worker, Firefox
 // suspends an idle event page): no tab keeps a panel of a forgotten decision, and a save that was offered and is
 // still valid waits again.

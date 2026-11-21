@@ -5,7 +5,7 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
-import { type FakeChrome, type Json, installChrome, installToolbar, installWindows, sleep, until } from "./chrome";
+import { type FakeChrome, FakePort, type Json, installChrome, installToolbar, installWindows, sleep, until } from "./chrome";
 import { AppError, type SavedLogin, checkLoginAnswer, honestApp, seedCredentials } from "./fakeapp";
 
 const EXT = "khlgdnhadbjfghhonaohnhdmedgnenlc";
@@ -14,10 +14,36 @@ const FILL = { id: "i1", username: "alice", password: "pw", totpCode: null };
 let fake: FakeChrome;
 let loads = 0;
 let requests: Json[] = [];
+/** The fill ports the tabs' top documents opened when the popup's Fill asked (`fillConnect`, 9.4a). */
+let fillPorts: FakePort[] = [];
+
+/**
+ * The content script of a tab's top document answering `fillConnect`: it opens the fill port, which the browser
+ * reports with `sender` (by default that tab's top frame at its address), or refuses (`opened: false`).
+ */
+function documents(sender?: (tab: { id: number; url: string }) => unknown, opened = true) {
+  fake.answerTab = (tabId, message) => {
+    const m = message as { kind?: string; nonce?: string };
+    if (m.kind !== "fillConnect") return undefined;
+    const tab = fake.tabs.find((t) => t.id === tabId);
+    if (!tab || !opened) return false;
+    const port = new FakePort();
+    port.name = `fill:${m.nonce}`;
+    port.sender = sender ? sender(tab) : page(tab.url, tabId);
+    fillPorts.push(port);
+    fake.onConnect!(port);
+    return true;
+  };
+}
+
+/** The doFill messages the documents got through their fill ports. */
+const delivered = () => fillPorts.flatMap((p) => p.sent);
 
 async function boot(answer?: (request: Json) => unknown, before?: () => void) {
   fake = installChrome();
   requests = [];
+  fillPorts = [];
+  documents();
   seedCredentials(fake);
   before?.();
   fake.server = honestApp({
@@ -244,7 +270,7 @@ describe("fillTab (V6)", () => {
     fake.tabs = [{ id: 5, url: "https://a.example/login" }];
     const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
     expect(reply).toMatchObject({ ok: false, code: "changed" });
-    expect(fake.sentToTabs).toEqual([]);
+    expect(delivered()).toEqual([]);
     expect(fake.session.data["filled:5"]).toBeUndefined();
   });
 
@@ -257,20 +283,23 @@ describe("fillTab (V6)", () => {
     fake.tabs = [{ id: 5, url: "https://a.example/login" }];
     const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
     expect(reply.ok).toBe(false);
-    expect(fake.sentToTabs).toEqual([]);
+    expect(delivered()).toEqual([]);
   });
 
   test("the fill goes to the top frame of the same site, with the site it was checked for", async () => {
     await boot((request) => {
       if (request.op !== "fillLogin") return {};
-      fake.tabs[0]!.url = "https://a.example/next"; // same site, another page: still fine
+      fake.tabs[0]!.url = "https://a.example/next"; // same site, another address of the same document (history.pushState): still fine
       return FILL;
     });
     fake.tabs = [{ id: 5, url: "https://a.example/login" }];
     const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: true }, popup);
     expect(reply.ok).toBe(true);
+    // The tab's top frame is only asked to open its port; the password goes through that port.
     expect(fake.sentToTabs).toHaveLength(1);
-    expect(fake.sentToTabs[0]).toMatchObject({ tabId: 5, options: { frameId: 0 }, message: { kind: "doFill", origin: "https://a.example", fill: { password: "pw" } } });
+    expect(fake.sentToTabs[0]).toMatchObject({ tabId: 5, options: { frameId: 0 }, message: { kind: "fillConnect" } });
+    expect(JSON.stringify(fake.sentToTabs)).not.toContain("pw");
+    expect(delivered()).toEqual([{ kind: "doFill", origin: "https://a.example", fill: FILL }]);
     expect(requests.find((r) => r.op === "fillLogin")).toMatchObject({ origin: "https://a.example", force: true });
   });
 
@@ -280,6 +309,124 @@ describe("fillTab (V6)", () => {
     const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
     expect(reply).toMatchObject({ ok: false, code: "invalid" });
     expect(requests).toEqual([]);
+  });
+});
+
+describe("the popup's Fill goes only to the document that asked (M-2, 9.4a)", () => {
+  const fillLogin = () => requests.filter((r) => r.op === "fillLogin");
+
+  test("a sandboxed top document (sender.origin \"null\", its address the site's) is refused before the app is asked", async () => {
+    await boot((request) => (request.op === "fillLogin" ? FILL : {}));
+    documents((tab) => ({ ...page(tab.url, tab.id), origin: "null" }));
+    fake.tabs = [{ id: 5, url: "https://a.example/upload/1" }];
+    const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
+    expect(reply).toMatchObject({ ok: false, code: "invalid" });
+    expect(fillLogin()).toEqual([]);
+    expect(delivered()).toEqual([]);
+    expect(fillPorts[0]!.disconnected).toBe(true);
+  });
+
+  test("a port from another frame, another tab, another site or an extension page is refused", async () => {
+    const senders: Array<(tab: { id: number; url: string }) => unknown> = [
+      (tab) => ({ ...page(tab.url, tab.id), frameId: 3 }),
+      (tab) => page(tab.url, tab.id + 1),
+      (tab) => page("https://evil.example/", tab.id),
+      (tab) => ({ id: EXT, url: `chrome-extension://${EXT}/popup.html`, origin: `chrome-extension://${EXT}`, frameId: 0, tab: { id: tab.id, url: tab.url } }),
+      (tab) => ({ ...page(tab.url, tab.id), id: "someotherextension" }),
+    ];
+    for (const sender of senders) {
+      await boot((request) => (request.op === "fillLogin" ? FILL : {}));
+      documents(sender);
+      fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+      const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
+      expect(reply, String(sender)).toMatchObject({ ok: false, code: "invalid" });
+      expect(fillLogin()).toEqual([]);
+      expect(delivered()).toEqual([]);
+    }
+  });
+
+  test("a document that refuses (a frame, a sandboxed page) or has no content script is not waited for", async () => {
+    for (const refuse of [() => documents(undefined, false), () => (fake.answerTab = () => Promise.reject(new Error("Receiving end does not exist.")))]) {
+      await boot((request) => (request.op === "fillLogin" ? FILL : {}));
+      refuse();
+      fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+      const start = Date.now();
+      const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
+      expect(reply).toMatchObject({ ok: false, code: "invalid" });
+      expect(Date.now() - start).toBeLessThan(1000);
+      expect(fillLogin()).toEqual([]);
+    }
+  });
+
+  test("a navigation or a closed tab during the wait for the app (its document's port ends) delivers nothing", async () => {
+    await boot((request) => {
+      if (request.op !== "fillLogin") return {};
+      fillPorts[0]!.serverClose(); // the document went: same site, same address shown, but another document
+      return FILL;
+    });
+    fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+    const reply = await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup);
+    expect(reply).toMatchObject({ ok: false, code: "changed" });
+    expect(fillLogin()).toHaveLength(1);
+    expect(delivered()).toEqual([]);
+    expect(fake.session.data["filled:5"]).toBeUndefined();
+  });
+
+  test("only the port asked for is heard: an unknown or used nonce gets nothing", async () => {
+    await boot((request) => (request.op === "fillLogin" ? FILL : {}));
+    fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+    expect((await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup)).ok).toBe(true);
+    for (const name of [fillPorts[0]!.name, "fill:00000000-0000-4000-8000-000000000000"]) {
+      const port = new FakePort();
+      port.name = name;
+      port.sender = page("https://a.example/login", 5);
+      fake.onConnect!(port);
+      expect(port.disconnected).toBe(true);
+      expect(port.sent).toEqual([]);
+    }
+    expect(fillLogin()).toHaveLength(1);
+  });
+
+  test("the normal popup fill still fills: one port, one delivery, remembered for the sign-in after it", async () => {
+    await boot((request) => (request.op === "fillLogin" ? FILL : {}));
+    fake.tabs = [{ id: 5, url: "https://a.example/login" }];
+    expect((await call({ kind: "fillTab", tabId: 5, itemId: "i1", force: false }, popup)).ok).toBe(true);
+    expect(fillPorts).toHaveLength(1);
+    expect(delivered()).toEqual([{ kind: "doFill", origin: "https://a.example", fill: FILL }]);
+    expect(fake.session.data["filled:5"]).toBeDefined();
+  });
+});
+
+describe("popup-only messages need the popup page itself (L-17, 9.4a)", () => {
+  const base = `chrome-extension://${EXT}/`;
+  test("another extension page, a lookalike address, or the popup in a frame is refused", async () => {
+    await boot();
+    const senders = [
+      { id: EXT, url: `${base}decide.html?id=x` },
+      { id: EXT, url: `${base}popup.html#x` },
+      { id: EXT, url: `${base}popup.html?from=panelx` },
+      { id: EXT, url: `${base}popup.htmlx` },
+      { id: EXT, url: `${base}sub/popup.html` },
+      { id: EXT },
+      // The popup page inside a frame (of a tab, or of no tab at all).
+      { id: EXT, url: `${base}popup.html`, frameId: 2, tab: { id: 3, url: "https://a.example/" } },
+      { id: EXT, url: `${base}popup.html`, frameId: 0 },
+    ];
+    for (const sender of senders) {
+      expect(await call({ kind: "cachedLogins" }, sender), JSON.stringify(sender)).toMatchObject({ ok: false, code: "forbidden" });
+    }
+    expect(requests).toEqual([]);
+  });
+
+  test("the toolbar popup, the popup a panel turned into, and the popup page as its own tab's page are answered", async () => {
+    await boot();
+    for (const sender of [
+      popup,
+      { id: EXT, url: `${base}popup.html?from=panel` },
+      { id: EXT, url: `${base}popup.html`, frameId: 0, tab: { id: 3, url: `${base}popup.html` } },
+    ]) {
+      expect((await call({ kind: "cachedLogins" }, sender)).ok, JSON.stringify(sender)).toBe(true);
+    }
   });
 });
 

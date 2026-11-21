@@ -115,9 +115,18 @@ export interface DecisionDone {
   message?: string;
 }
 
-export type ToContent =
-  /** `origin`: the site the password was fetched for; the page drops the fill if it is not that. */
-  { kind: "doFill"; fill: LoginFill; origin: string };
+/**
+ * The popup's Fill (9.4a): the background asks the tab's top document to open a port named `FILL_PORT` + `nonce`
+ * (one-time); the reply says whether it did. The fill goes only through that port (`FillDelivery`), never by a
+ * message to the tab: the port belongs to that one document, so a navigation or a closed tab ends it.
+ */
+export type ToContent = { kind: "fillConnect"; nonce: string };
+
+/** The name prefix of the port a top document opens for the popup's Fill. */
+export const FILL_PORT = "fill:";
+
+/** On the fill port, from the background. `origin`: the site the password was fetched for; the page drops it if it is not its own. */
+export type FillDelivery = { kind: "doFill"; fill: LoginFill; origin: string };
 
 export type Reply<T> = { ok: true; data: T } | { ok: false; code: string; message: string };
 

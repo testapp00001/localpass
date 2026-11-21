@@ -228,6 +228,23 @@ describe("the decision is made in LocalPass's panel (8.3b)", () => {
   });
 });
 
+describe("a sandboxed document (M-2, 9.4a)", () => {
+  test("its create and get go back to the browser at once (its real origin is opaque, its address the site's); nobody is asked", async () => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, "origin");
+    Object.defineProperty(globalThis, "origin", { value: "null", configurable: true });
+    try {
+      const ids = [post("create", createPayload()), post("get", getPayload()), post("get", getPayload({ conditional: true }))];
+      await until(() => ids.every((id) => !!reply(id)));
+      for (const id of ids) expect(reply(id)).toMatchObject({ fallback: true });
+      expect(asked).toEqual([]);
+      expect(passkeys.conditionalPending()).toBe(false);
+    } finally {
+      if (before) Object.defineProperty(globalThis, "origin", before);
+      else delete (globalThis as { origin?: string }).origin;
+    }
+  });
+});
+
 describe("a passkey sign-in from a field (conditional mediation)", () => {
   const flag = globalThis as unknown as { __FIREFOX__: boolean };
 

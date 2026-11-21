@@ -73,6 +73,12 @@ const server = Bun.serve({
         new MutationObserver(place).observe(document.documentElement, { childList: true });</script>`;
       return new Response(loginPage("Covered") + script, { headers: { "content-type": "text/html" } });
     }
+    // M-2 (9.4a): a page on the login's own host whose content the site does not trust, isolated only by a sandbox
+    // CSP (its real origin is opaque; its address is still the host's). `?scripts=1` lets its scripts run.
+    if (url.pathname === "/sandboxed") {
+      const csp = url.searchParams.get("scripts") === "1" ? "sandbox allow-scripts allow-forms" : "sandbox";
+      return new Response(loginPage("Sandboxed"), { headers: { "content-type": "text/html", "content-security-policy": csp } });
+    }
     if (url.pathname === "/two-step") return new Response(accountStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/two-step/password") return new Response(passwordStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/signup") return new Response(signupPage, { headers: { "content-type": "text/html" } });
@@ -482,6 +488,47 @@ try {
       }
       await covered.close();
     }
+  }
+
+  // 7. M-2 (9.4a): a top-level page served with `Content-Security-Policy: sandbox` on the login's own host. Its address
+  // is the host's, its real origin is opaque. Before 9.4a the popup's Fill filled it in Chrome (content script injected,
+  // `self.origin` "null" in its isolated world, `location.origin` the host's). The popup's Fill is what the popup page
+  // sends for the tab in front (`state`, then `fillTab`); the plain login page first, as the control.
+  for (const kind of ["plain", "sandbox", "sandbox allow-scripts allow-forms"] as const) {
+    const boxed = await chrome.newPage();
+    const cdp = await boxed.createCDPSession();
+    const contexts: { id: number; origin: string }[] = [];
+    cdp.on("Runtime.executionContextCreated", (e) => contexts.push({ id: e.context.id, origin: e.context.origin }));
+    await cdp.send("Runtime.enable");
+    await boxed.goto(`http://localhost:${port}/${kind === "plain" ? "login" : kind === "sandbox" ? "sandboxed" : "sandboxed?scripts=1"}`);
+    await sleep(800);
+    await boxed.bringToFront();
+    const script = contexts.find((c) => c.origin === `chrome-extension://${EXTENSION_ID}`);
+    const seen = script
+      ? String((await cdp.send("Runtime.evaluate", { contextId: script.id, returnByValue: true, expression: "JSON.stringify([self.origin, location.origin])" })).result.value)
+      : "no content script";
+    const own = `http://localhost:${port}`;
+    const expected = JSON.stringify([kind === "plain" ? own : "null", own]);
+    check(`${kind}: the content script's self.origin is ${kind === "plain" ? "the page's" : '"null"'} and location.origin the host's`, seen === expected, seen);
+    if (kind !== "plain") {
+      await boxed.focus('input[name="username"]');
+      await sleep(1500);
+      check(`${kind}: no badge in the field`, (await boxed.$("pierce/.badge")) === null);
+    }
+    const asked = await popup.evaluate(async () => {
+      const state = (await chrome.runtime.sendMessage({ kind: "state" })) as { data?: { logins?: { id: string }[]; tab?: { id: number } } };
+      const tab = state.data?.tab;
+      const item = state.data?.logins?.[0];
+      if (!tab || !item) return "no login listed";
+      const reply = (await chrome.runtime.sendMessage({ kind: "fillTab", tabId: tab.id, itemId: item.id, force: false })) as { ok: boolean; code?: string };
+      return reply.ok ? "ok" : reply.code ?? "refused";
+    });
+    await sleep(800);
+    const filled = (await value(boxed, "username")) !== "" || (await value(boxed, "password")) !== "";
+    if (kind === "plain") check("plain: the popup's Fill fills the login page", asked === "ok" && (await value(boxed, "password")) === "alice-secret", asked);
+    else check(`${kind}: the popup's Fill is refused and fills nothing`, asked === "invalid" && !filled, `${asked}, filled=${filled}`);
+    await cdp.detach();
+    await boxed.close();
   }
 } catch (e) {
   console.error(e);
