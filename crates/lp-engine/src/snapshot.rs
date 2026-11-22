@@ -173,7 +173,7 @@ impl Engine {
     /// only as provenance. Needs an unlocked, current format 2 vault. Everything is written in
     /// one transaction: on any error nothing is.
     pub fn restore_snapshot(&self, snapshot: &VaultSnapshot) -> Result<ReplayReport> {
-        self.restore_snapshot_inner(snapshot, None)
+        self.restore_snapshot_inner(snapshot, None, None)
     }
 
     /// `fail_at`: tests make signing the op at that index fail, after earlier ones were signed.
@@ -181,6 +181,7 @@ impl Engine {
         &self,
         snapshot: &VaultSnapshot,
         fail_at: Option<usize>,
+        generation: Option<u64>,
     ) -> Result<ReplayReport> {
         self.ensure_writable()?;
         if self.ctx()?.op_version != OpVersion::V2 {
@@ -190,6 +191,7 @@ impl Engine {
         }
         snapshot.validate()?;
         let report = self.with_session(|s, ctx| {
+            self.check_import_session(generation)?;
             let plan = plan_replay(snapshot, &ReplayTarget::of(&s.state))?;
             let report = plan.report.clone();
             if plan.is_empty() {

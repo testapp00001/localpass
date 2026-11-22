@@ -108,23 +108,16 @@ export interface ItemInput {
   custom: CustomField[];
 }
 
-export interface HistoryEntry {
-  value: string;
-  setMs: number;
-  device: string;
-}
-
-export interface ConflictValue {
+export interface ValueVersion {
   op: string;
-  value: string;
   setMs: number;
   device: string;
 }
 
 export interface ConflictView {
   field: string;
-  current: ConflictValue;
-  alternatives: ConflictValue[];
+  current: ValueVersion;
+  alternatives: ValueVersion[];
 }
 
 export interface PasskeyInfo {
@@ -135,16 +128,42 @@ export interface PasskeyInfo {
   createdMs: number;
 }
 
-export interface ItemView extends Omit<ItemInput, "id"> {
+export interface ItemDetail extends Omit<ItemInput, "id" | "password" | "totp" | "notes" | "card" | "custom"> {
   id: string;
+  hasPassword: boolean;
+  hasNotes: boolean;
+  hasTotp: boolean;
+  card: (Omit<CardFields, "number" | "cvv"> & { hasNumber: boolean; hasCvv: boolean }) | null;
+  custom: (Omit<CustomField, "id" | "value"> & { id: string; value?: string; hasValue: boolean })[];
   passkey: PasskeyInfo | null;
   trashed: boolean;
   createdMs: number;
   updatedMs: number;
   updatedBy: string;
-  passwordHistory: HistoryEntry[];
+  passwordHistory: ValueVersion[];
   conflicts: ConflictView[];
 }
+
+export type ItemSecret =
+  | { kind: "password" | "notes" | "totp" | "cardNumber" | "cardCvv" }
+  | { kind: "custom"; id: string }
+  | { kind: "passwordHistory"; op: string }
+  | { kind: "conflict"; field: string; op: string };
+
+export type FieldPatch<T> = { action: "unchanged" | "clear" } | { action: "set"; value: T };
+
+export type CustomFieldPatch =
+  | { action: "remove"; id: string }
+  | ({ action: "upsert"; id: string | null } & {
+    [K in "label" | "value" | "hidden"]?: FieldPatch<CustomField[K]>;
+  });
+
+export type ItemPatch = {
+  [K in "title" | "username" | "password" | "notes" | "totp" | "urls" | "folder" | "favorite"]?: FieldPatch<NonNullable<ItemInput[K]>>;
+} & {
+  card?: { [K in keyof CardFields]?: FieldPatch<CardFields[K]> };
+  custom?: CustomFieldPatch[];
+};
 
 /** A 2FA setup QR code found in a picture. `clipboardCleared`: the copied picture was removed from the clipboard. */
 export interface TotpQr {
@@ -226,6 +245,14 @@ export interface ImportReport {
   imported: number;
   duplicates: number;
   warnings: string[];
+}
+
+export type FilePurpose = "import" | "keepassKey" | "jsonExport" | "backupExport" | "totpQr";
+
+export interface FileSelection {
+  token: string;
+  name: string;
+  importKind: "plain" | "keepass" | "backup" | null;
 }
 
 export interface PasswordOptions {
@@ -561,8 +588,10 @@ export const api = {
 
   listItems: (query: ItemQuery) => invoke<ItemSummary[]>("list_items", { query }),
   findDuplicates: (includeSubdomains: boolean) => invoke<DuplicateGroup[]>("find_duplicates", { includeSubdomains }),
-  getItem: (id: string) => invoke<ItemView>("get_item", { id }),
+  getItem: (id: string) => invoke<ItemDetail>("get_item", { id }),
+  revealItemSecret: (id: string, secret: ItemSecret) => invoke<string>("reveal_item_secret", { id, secret }),
   saveItem: (input: ItemInput) => invoke<string>("save_item", { input }),
+  patchItem: (id: string, patch: ItemPatch) => invoke<void>("patch_item", { id, patch }),
   trashItem: (id: string) => invoke<void>("trash_item", { id }),
   restoreItem: (id: string) => invoke<void>("restore_item", { id }),
   purgeItem: (id: string) => invoke<void>("purge_item", { id }),
@@ -574,7 +603,7 @@ export const api = {
   totpCode: (id: string) => invoke<TotpCode>("totp_code", { id }),
   // Desktop only: a 2FA setup QR code read from a copied picture, a picture file or the screen.
   totpQrFromClipboard: () => invoke<TotpQr>("totp_qr_from_clipboard"),
-  totpQrFromFile: (path: string) => invoke<TotpQr>("totp_qr_from_file", { path }),
+  totpQrFromFile: (selection: string) => invoke<TotpQr>("totp_qr_from_file", { selection }),
   totpQrFromScreen: () => invoke<TotpQr | null>("totp_qr_from_screen"),
   generatePassword: (options: PasswordOptions) =>
     invoke<{ password: string; entropyBits: number }>("generate_password", { options }),
@@ -593,11 +622,13 @@ export const api = {
   syncNow: () => invoke<number>("sync_now"),
   addPeer: (addr: string) => invoke<void>("add_peer", { addr }),
 
-  importFile: (path: string, password: string | null, keyfile: string | null) =>
-    invoke<ImportReport>("import_file", { path, password, keyfile }),
-  exportBackup: (path: string, password: string) => invoke<void>("export_backup", { path, password }),
+  selectFile: (purpose: FilePurpose) => invoke<FileSelection | null>("select_file", { purpose }),
+  discardFileSelection: (selection: string) => invoke<void>("discard_file_selection", { selection }),
+  importFile: (selection: string, password: string | null, keyfile: string | null) =>
+    invoke<ImportReport>("import_file", { selection, password, keyfile }),
+  exportBackup: (selection: string, password: string) => invoke<void>("export_backup", { selection, password }),
   /** Resolves to how many passkeys the plain file leaves out (only the encrypted backup carries them). */
-  exportJson: (path: string) => invoke<number>("export_json", { path }),
+  exportJson: (selection: string) => invoke<number>("export_json", { selection }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),

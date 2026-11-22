@@ -6,14 +6,19 @@ use std::time::Duration;
 use lp_core::passgen::PasswordOptions;
 use lp_engine::{
     DeviceInfo, DuplicateGroup, Engine, FolderView, FormatState, ImportReport, InviteInfo,
-    ItemInput, ItemQuery, ItemSummary, ItemView, RecoveryPreview, RecoveryReport, RecoveryStatus,
-    SurvivorPreview, SurvivorReport, SyncStatus, TotpCode, VaultStatus,
+    ItemDetail, ItemInput, ItemPatch, ItemQuery, ItemSecret, ItemSummary, RecoveryPreview,
+    RecoveryReport, RecoveryStatus, SurvivorPreview, SurvivorReport, SyncStatus, TotpCode,
+    VaultStatus,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 
-use crate::{AppState, Settings, clipboard, settings};
+use crate::{
+    AppState, Settings, clipboard,
+    file_selections::{self, FilePurpose, FileSelection, FileSelections},
+    settings,
+};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -416,15 +421,34 @@ pub fn find_duplicates(
 }
 
 #[tauri::command]
-pub fn get_item(state: State<'_, AppState>, id: String) -> CmdResult<ItemView> {
+pub fn get_item(state: State<'_, AppState>, id: String) -> CmdResult<ItemDetail> {
     state.touch();
-    state.engine.get_item(&id).map_err(err)
+    state.engine.item_detail(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn reveal_item_secret(
+    state: State<'_, AppState>,
+    id: String,
+    secret: ItemSecret,
+) -> CmdResult<String> {
+    state.touch();
+    state.engine.reveal_item_secret(&id, &secret).map_err(err)
 }
 
 #[tauri::command]
 pub fn save_item(state: State<'_, AppState>, input: ItemInput) -> CmdResult<String> {
     state.touch();
+    if input.id.is_some() {
+        return Err("Use an item patch when editing an existing item".into());
+    }
     state.engine.save_item(&input).map_err(err)
+}
+
+#[tauri::command]
+pub fn patch_item(state: State<'_, AppState>, id: String, patch: ItemPatch) -> CmdResult<()> {
+    state.touch();
+    state.engine.patch_item(&id, &patch).map_err(err)
 }
 
 #[tauri::command]
@@ -538,12 +562,21 @@ pub async fn totp_qr_from_clipboard(state: State<'_, AppState>) -> CmdResult<Tot
 /// A picture file chosen in the open dialog or dropped on the window.
 #[cfg(desktop)]
 #[tauri::command]
-pub async fn totp_qr_from_file(state: State<'_, AppState>, path: String) -> CmdResult<TotpQr> {
+pub async fn totp_qr_from_file(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    selections: State<'_, FileSelections>,
+    selection: String,
+) -> CmdResult<TotpQr> {
+    let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    let path = selections.take(window.label(), generation, &selection, FilePurpose::TotpQr)?;
     state.touch();
+    let engine = state.engine.clone();
     blocking(move || {
-        crate::qr::from_file(std::path::Path::new(&path))
-            .map(TotpQr::from)
-            .map_err(err)
+        file_selections::check_session(&engine, generation)?;
+        let found = crate::qr::from_file(&file_selections::qr_path(path)?).map_err(err)?;
+        file_selections::check_session(&engine, generation)?;
+        Ok(TotpQr::from(found))
     })
     .await
 }
@@ -660,26 +693,124 @@ pub async fn add_peer(state: State<'_, AppState>, addr: String) -> CmdResult<()>
 }
 
 #[tauri::command]
-pub async fn import_file(
+pub async fn select_file(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
-    path: String,
+    selections: State<'_, FileSelections>,
+    purpose: FilePurpose,
+) -> CmdResult<Option<FileSelection>> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    state.touch();
+    let dialog = app.dialog().file();
+    #[cfg(desktop)]
+    let dialog = dialog.set_parent(&window);
+    let reader_app = app.clone();
+    let selected = blocking(move || {
+        let path = match purpose {
+            FilePurpose::Import => {
+                let dialog = dialog.set_title("Import passwords");
+                // Android's MIME filters omit .lpbackup and .kdbx. The bounded Rust
+                // reader and parser validate the file the customer selected.
+                #[cfg(not(target_os = "android"))]
+                let dialog =
+                    dialog.add_filter("Password exports", &["json", "csv", "kdbx", "lpbackup"]);
+                dialog.blocking_pick_file()
+            }
+            FilePurpose::KeepassKey => dialog
+                .set_title("Choose a KeePass key file")
+                .blocking_pick_file(),
+            FilePurpose::JsonExport => dialog
+                .set_title("Export unencrypted")
+                .set_file_name("localpass-export.json")
+                .add_filter("JSON", &["json"])
+                .blocking_save_file(),
+            FilePurpose::BackupExport => dialog
+                .set_title("Save encrypted backup")
+                .set_file_name(format!("localpass-{}.lpbackup", lp_core::hlc::now_ms()))
+                .add_filter("LocalPass backup", &["lpbackup"])
+                .blocking_save_file(),
+            #[cfg(desktop)]
+            FilePurpose::TotpQr => dialog
+                .set_title("Choose a two-factor QR image")
+                .add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "webp"])
+                .blocking_pick_file(),
+        };
+        let Some(path) = path else { return Ok(None) };
+        let import_kind = if purpose == FilePurpose::Import {
+            let file = file_selections::open(&reader_app, path.clone())?;
+            Some(lp_engine::import_export::selected_import_kind(file).map_err(err)?)
+        } else {
+            None
+        };
+        let name = file_selections::name(&reader_app, &path);
+        Ok(Some((path, name, import_kind)))
+    })
+    .await?;
+    let Some((path, name, import_kind)) = selected else {
+        return Ok(None);
+    };
+    file_selections::check_session(&state.engine, generation)?;
+    let token = selections.issue(window.label(), generation, purpose, path)?;
+    state.touch();
+    Ok(Some(FileSelection {
+        token,
+        name,
+        import_kind,
+    }))
+}
+
+#[tauri::command]
+pub fn discard_file_selection(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    selections: State<'_, FileSelections>,
+    selection: String,
+) {
+    selections.discard(
+        window.label(),
+        state.engine.session_generation(),
+        &selection,
+    );
+}
+
+#[tauri::command]
+pub async fn import_file(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    selections: State<'_, FileSelections>,
+    selection: String,
     password: Option<String>,
     keyfile: Option<String>,
 ) -> CmdResult<ImportReport> {
+    let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    let path = selections.take(window.label(), generation, &selection, FilePurpose::Import);
+    let keyfile = keyfile
+        .map(|token| selections.take(window.label(), generation, &token, FilePurpose::KeepassKey))
+        .transpose();
+    let path = path?;
+    let keyfile = keyfile?;
     let engine = state.engine.clone();
     let password = password.map(Zeroizing::new);
+    state.touch();
     blocking(move || {
-        let bytes = lp_engine::import_export::read_import_file(&path).map_err(err)?;
-        let keyfile = keyfile
-            .map(lp_engine::import_export::read_import_keyfile)
-            .transpose()
-            .map_err(err)?;
+        file_selections::check_session(&engine, generation)?;
+        let read = |path, allow_backup| {
+            let file = file_selections::open(&app, path)?;
+            let size = file.metadata().map_err(err)?.len();
+            lp_engine::import_export::read_import_stream(file, size, allow_backup).map_err(err)
+        };
+        let bytes = read(path, true)?;
+        let keyfile = keyfile.map(|path| read(path, false)).transpose()?;
         engine
-            .import_file(
+            .import_file_in_session(
                 &bytes,
                 password.as_ref().map(|p| p.as_str()),
                 keyfile.as_ref().map(|k| k.as_slice()),
-                true,
+                generation,
             )
             .map_err(err)
     })
@@ -688,28 +819,58 @@ pub async fn import_file(
 
 #[tauri::command]
 pub async fn export_backup(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
-    path: String,
+    selections: State<'_, FileSelections>,
+    selection: String,
     password: String,
 ) -> CmdResult<()> {
+    let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    let path = selections.take(
+        window.label(),
+        generation,
+        &selection,
+        FilePurpose::BackupExport,
+    )?;
     let engine = state.engine.clone();
     let password = Zeroizing::new(password);
+    state.touch();
     blocking(move || {
+        file_selections::check_session(&engine, generation)?;
         let bytes = engine.export_backup(&password).map_err(err)?;
-        lp_files::write(path.as_ref(), &bytes).map_err(err)
+        file_selections::check_session(&engine, generation)?;
+        file_selections::write(&app, path, &bytes)
     })
     .await
 }
 
 #[tauri::command]
-pub fn export_json(state: State<'_, AppState>, path: String) -> CmdResult<usize> {
-    let json = Zeroizing::new(state.engine.export_json().map_err(err)?);
-    lp_files::write(path.as_ref(), json.as_bytes()).map_err(err)?;
-    // Passkeys stay out of a plain file; the screen tells the user how many.
-    state
-        .engine
-        .passkeys_left_out_of_plain_export()
-        .map_err(err)
+pub async fn export_json(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    selections: State<'_, FileSelections>,
+    selection: String,
+) -> CmdResult<usize> {
+    let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    let path = selections.take(
+        window.label(),
+        generation,
+        &selection,
+        FilePurpose::JsonExport,
+    )?;
+    let engine = state.engine.clone();
+    state.touch();
+    blocking(move || {
+        file_selections::check_session(&engine, generation)?;
+        let json = Zeroizing::new(engine.export_json().map_err(err)?);
+        let left_out = engine.passkeys_left_out_of_plain_export().map_err(err)?;
+        file_selections::check_session(&engine, generation)?;
+        file_selections::write(&app, path, json.as_bytes())?;
+        Ok(left_out)
+    })
+    .await
 }
 
 #[tauri::command]

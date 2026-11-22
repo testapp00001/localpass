@@ -30,11 +30,20 @@ pub fn read_import_keyfile(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>>
 }
 
 fn read_import(path: &Path, allow_backup: bool) -> Result<Zeroizing<Vec<u8>>> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(EngineError::Invalid("choose a regular import file".into()));
     }
+    read_import_stream(file, metadata.len(), allow_backup)
+}
+
+/// Reads a file selected by the OS, which on Android may be a provider-owned stream.
+pub fn read_import_stream(
+    mut file: impl Read,
+    size: u64,
+    allow_backup: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
     (&mut file)
         .take(backup::PREFIX_LEN as u64)
@@ -50,10 +59,10 @@ fn read_import(path: &Path, allow_backup: bool) -> Result<Zeroizing<Vec<u8>>> {
             "Import limit exceeded: input files and KeePass key files must be at most 64 MiB".into()
         })
     };
-    if metadata.len() > limit as u64 {
+    if size > limit as u64 {
         return Err(too_large());
     }
-    let additional = (metadata.len() as usize + 1).saturating_sub(bytes.len());
+    let additional = (size as usize + 1).saturating_sub(bytes.len());
     bytes.reserve_exact(additional);
     file.take((limit + 1 - bytes.len()) as u64)
         .read_to_end(&mut bytes)?;
@@ -61,6 +70,28 @@ fn read_import(path: &Path, allow_backup: bool) -> Result<Zeroizing<Vec<u8>>> {
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportKind {
+    Plain,
+    Keepass,
+    Backup,
+}
+
+/// Inspects only enough of a selected import to choose the password prompt.
+pub fn selected_import_kind(file: impl Read) -> Result<ImportKind> {
+    let mut prefix = Zeroizing::new(Vec::new());
+    file.take(backup::PREFIX_LEN as u64)
+        .read_to_end(&mut prefix)?;
+    Ok(if backup::is_backup(&prefix) {
+        ImportKind::Backup
+    } else if lp_import::detect(&prefix) == Some(lp_import::Format::Keepass) {
+        ImportKind::Keepass
+    } else {
+        ImportKind::Plain
+    })
 }
 
 /// The `passkey.*` fields of a passkey, in the order a backup carries them. Bitwarden's JSON has no
@@ -195,8 +226,31 @@ impl Engine {
         keyfile: Option<&[u8]>,
         skip_duplicates: bool,
     ) -> Result<ImportReport> {
+        self.import_file_inner(bytes, password, keyfile, skip_duplicates, None)
+    }
+
+    /// Imports a native file selection only into the session that selected it.
+    pub fn import_file_in_session(
+        &self,
+        bytes: &[u8],
+        password: Option<&str>,
+        keyfile: Option<&[u8]>,
+        generation: u64,
+    ) -> Result<ImportReport> {
+        self.import_file_inner(bytes, password, keyfile, true, Some(generation))
+    }
+
+    fn import_file_inner(
+        &self,
+        bytes: &[u8],
+        password: Option<&str>,
+        keyfile: Option<&[u8]>,
+        skip_duplicates: bool,
+        generation: Option<u64>,
+    ) -> Result<ImportReport> {
         // Before any parsing or key derivation.
         self.ensure_writable()?;
+        self.check_import_session(generation)?;
         let mut notes = Vec::new();
         let encrypted_backup = backup::is_backup(bytes);
         let (format, mut parsed) = if encrypted_backup {
@@ -206,7 +260,7 @@ impl Engine {
             if version == backup::VERSION_SNAPSHOT {
                 let snapshot = VaultSnapshot::decode(&plain)?;
                 drop(plain);
-                let replay = self.restore_snapshot(&snapshot)?;
+                let replay = self.restore_snapshot_inner(&snapshot, None, generation)?;
                 return Ok(restore_report(&replay, &snapshot));
             }
             notes.push(OLD_BACKUP_NOTE.to_string());
@@ -252,14 +306,29 @@ impl Engine {
                 notes.push("Reserved LocalPass passkey fields were skipped. Restore a LocalPass encrypted backup to import those passkeys.".into());
             }
         }
-        let mut report = self.import_items(&mut parsed.items, skip_duplicates)?;
+        let mut report = self.import_items(&mut parsed.items, skip_duplicates, generation)?;
         report.format = format;
         report.warnings.splice(0..0, parsed.warnings);
         report.warnings.splice(0..0, notes);
         Ok(report)
     }
 
-    fn import_items(&self, list: &mut [ImportItem], skip_duplicates: bool) -> Result<ImportReport> {
+    // For a selected file, call again while holding the session lock before committing any changes.
+    pub(crate) fn check_import_session(&self, generation: Option<u64>) -> Result<()> {
+        if generation.is_some_and(|g| self.session_generation() != g) {
+            return Err(EngineError::Invalid(
+                "This file selection is unavailable. Choose the file again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn import_items(
+        &self,
+        list: &mut [ImportItem],
+        skip_duplicates: bool,
+        generation: Option<u64>,
+    ) -> Result<ImportReport> {
         let mut report = ImportReport {
             format: String::new(),
             imported: 0,
@@ -268,6 +337,7 @@ impl Engine {
         };
         let mut ops = Vec::new();
         let result = self.with_session(|s, ctx| {
+            self.check_import_session(generation)?;
             ctx.check_writable()?;
             let mut clock = s.clock.clone();
             let mut tick = || {
@@ -671,6 +741,50 @@ fn import_err(e: lp_import::ImportError) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_imports_choose_a_password_prompt_from_the_contents() {
+        assert!(matches!(
+            selected_import_kind(&b"LPBACKUP\x02"[..]).unwrap(),
+            ImportKind::Backup
+        ));
+        assert!(matches!(
+            selected_import_kind(&b"\x03\xd9\xa2\x9a"[..]).unwrap(),
+            ImportKind::Keepass
+        ));
+        assert!(matches!(
+            selected_import_kind(&b"name,url,username,password\n"[..]).unwrap(),
+            ImportKind::Plain
+        ));
+    }
+
+    #[test]
+    fn selected_import_does_not_cross_a_lock_and_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::EngineConfig::new(dir.path(), "test");
+        config.kdf = lp_core::crypto::KdfParams::insecure_for_tests();
+        let secrets =
+            std::sync::Arc::new(crate::FileSecretStore::new(dir.path().join("device.key")));
+        let engine = Engine::open(config, secrets).unwrap();
+        engine
+            .create_vault("a test master password", "Test")
+            .unwrap();
+        let old_session = engine.session_generation();
+        engine.lock();
+        engine.unlock("a test master password").unwrap();
+
+        let csv = b"name,url,username,password\nTest,https://example.com,user,dummy-password\n";
+        let result = engine.import_file_in_session(csv, None, None, old_session);
+        assert!(matches!(result, Err(EngineError::Invalid(_))));
+        assert!(
+            engine
+                .list_items(&crate::ItemQuery::default())
+                .unwrap()
+                .is_empty()
+        );
+        let result = engine.import_file_in_session(csv, None, None, engine.session_generation());
+        assert_eq!(result.unwrap().imported, 1);
+    }
 
     #[test]
     fn oversized_external_imports_and_keyfiles_are_refused() {

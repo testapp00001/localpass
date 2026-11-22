@@ -115,9 +115,16 @@ try {
       const found: Saved[] = [];
       for (const item of all) {
         if (item.kind !== "login") continue;
-        const v = (await app!.invoke("get_item", { id: item.id })) as any;
+        const v = (await app!.invoke("get_item", { id: item.id })) as Omit<Saved, "password" | "history"> & {
+          hasPassword: boolean;
+          passwordHistory: { op: string }[];
+        };
         if (v.username === name) {
-          found.push({ id: v.id, title: v.title, username: v.username, password: v.password, urls: v.urls, updatedMs: v.updatedMs, history: (v.passwordHistory ?? []).map((h: any) => h.value) });
+          const reveal = (secret: { kind: "password" } | { kind: "passwordHistory"; op: string }) =>
+            app!.invoke("reveal_item_secret", { id: item.id, secret }) as Promise<string>;
+          const password = v.hasPassword ? await reveal({ kind: "password" }) : "";
+          const history = await Promise.all(v.passwordHistory.map(({ op }) => reveal({ kind: "passwordHistory", op })));
+          found.push({ id: v.id, title: v.title, username: v.username, password, urls: v.urls, updatedMs: v.updatedMs, history });
         }
       }
       return found;

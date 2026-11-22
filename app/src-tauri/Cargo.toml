@@ -52,6 +52,8 @@ lp-engine = { workspace = true, features = ["keyring"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+# Native access to Android document-provider selections. No webview filesystem permissions.
+tauri-plugin-fs = "2"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"

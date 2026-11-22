@@ -36,6 +36,7 @@ use lp_core::clock::{LamportClock, OpClock, OpTime};
 use lp_core::crypto::{KdfParams, Key32, NoiseKeypair, SigningKey, derive_kek, random_bytes};
 use lp_core::hlc::{Hlc, HlcClock, now_ms};
 use lp_core::ids::{DeviceId, FolderId, ItemId, VaultId};
+use lp_core::materialize::{ItemState, VaultState};
 use lp_core::model::{DataOp, DeviceKeys, FieldSet, FieldValue, RosterOp, keys as fkeys};
 use lp_core::op::{OpVersion, SignedOp, create_versioned_data_op, create_versioned_roster_op};
 use lp_core::passgen::{self, PasswordOptions};
@@ -59,7 +60,10 @@ pub use duplicates::{DuplicateGroup, DuplicateItem};
 pub use error::{EngineError, Result};
 pub use format::{CURRENT_VAULT_FORMAT, FormatState, LEGACY_VAULT_FORMAT, LOGICAL_VAULT_FORMAT};
 pub use import_export::ImportReport;
-pub use items::{FolderView, ItemInput, ItemQuery, ItemSummary, ItemView, PasskeyView, TotpCode};
+pub use items::{
+    CardPatch, CustomFieldPatch, FieldPatch, FolderView, ItemDetail, ItemInput, ItemPatch,
+    ItemQuery, ItemSecret, ItemSummary, ItemView, PasskeyView, TotpCode,
+};
 pub use recovery::{
     RecoveredFrom, RecoveryArchive, RecoveryCounts, RecoveryDevice, RecoveryEffects,
     RecoveryPreview, RecoveryReport, RecoveryReview, RecoverySource, RecoveryStatus,
@@ -884,6 +888,15 @@ impl Engine {
     }
 
     fn write_data(s: &mut Unlocked, ctx: &VaultCtx, op: DataOp<OpTime>) -> Result<()> {
+        Self::write_data_with_meta(s, ctx, op, &[])
+    }
+
+    fn write_data_with_meta(
+        s: &mut Unlocked,
+        ctx: &VaultCtx,
+        op: DataOp<OpTime>,
+        local_meta: &[(&str, &[u8])],
+    ) -> Result<()> {
         // Every public write checks first; this is the backstop before any op is signed.
         ctx.check_writable()?;
         // Format 2: the Lamport value is stored before the op that uses it, so after a crash
@@ -893,11 +906,18 @@ impl Engine {
                 .store()
                 .meta_set(meta::CLOCK_LAMPORT, &t.lamport.to_be_bytes())?;
         }
-        let signed = ctx.replica.append_local(|seq| {
-            create_versioned_data_op(ctx.op_version, ctx.vault_id, &s.vk, &s.sk, seq, &op)
-        })?;
-        s.state.apply(ctx.me, signed.seq(), &op);
-        s.applied.insert(ctx.me, signed.seq());
+        let build =
+            |seq| create_versioned_data_op(ctx.op_version, ctx.vault_id, &s.vk, &s.sk, seq, &op);
+        let seq = if local_meta.is_empty() {
+            ctx.replica.append_local(build)?.seq()
+        } else {
+            let signed = ctx
+                .replica
+                .append_local_data_batch(local_meta, |seq| Ok(vec![build(seq)?]))?;
+            signed[0].seq()
+        };
+        s.state.apply(ctx.me, seq, &op);
+        s.applied.insert(ctx.me, seq);
         Ok(())
     }
 
@@ -922,7 +942,7 @@ impl Engine {
         let platform = self.inner.config.platform.clone();
         self.with_session(|s, ctx| {
             let hlc = s.tick()?;
-            Self::write_data(
+            Self::write_data_with_meta(
                 s,
                 ctx,
                 DataOp::DeviceMetaSet {
@@ -931,6 +951,7 @@ impl Engine {
                     name: name.to_string(),
                     platform,
                 },
+                &[(meta::DEVICE_NAME, name.as_bytes())],
             )
         })?;
         self.after_local_write();
@@ -967,7 +988,11 @@ impl Engine {
         })
     }
 
-    pub fn get_item(&self, id: &str) -> Result<ItemView> {
+    fn with_item<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&VaultState, &ItemState) -> Result<T>,
+    ) -> Result<T> {
         let id = ItemId::parse(id)?;
         self.with_session(|s, _| {
             let item = s
@@ -980,8 +1005,57 @@ impl Engine {
                     "this item type is no longer supported".into(),
                 ));
             }
-            Ok(items::view(&s.state, item))
+            f(&s.state, item)
         })
+    }
+
+    pub fn get_item(&self, id: &str) -> Result<ItemView> {
+        self.with_item(id, |state, item| Ok(items::view(state, item)))
+    }
+
+    pub fn item_detail(&self, id: &str) -> Result<ItemDetail> {
+        self.with_item(id, |state, item| Ok(items::detail(state, item)))
+    }
+
+    pub fn reveal_item_secret(&self, id: &str, secret: &ItemSecret) -> Result<String> {
+        self.with_item(id, |_, item| items::reveal(item, secret))
+    }
+
+    /// Writes only requested fields, using the current state under the session lock.
+    pub fn patch_item(&self, id: &str, patch: &ItemPatch) -> Result<()> {
+        self.ensure_writable()?;
+        let id = ItemId::parse(id)?;
+        let changed = self.with_session(|s, ctx| {
+            let item = s
+                .state
+                .items
+                .get(&id)
+                .ok_or_else(|| EngineError::NotFound("item".into()))?;
+            if item.text(fkeys::KIND) == Some("file") {
+                return Err(EngineError::Invalid(
+                    "this item type is no longer supported".into(),
+                ));
+            }
+            let fields = items::patch_fields(item, patch)?;
+            if fields.is_empty() {
+                return Ok(false);
+            }
+            let hlc = s.tick()?;
+            Self::write_data(
+                s,
+                ctx,
+                DataOp::ItemSet {
+                    item: id,
+                    hlc,
+                    fields,
+                },
+            )?;
+            Ok(true)
+        })?;
+        if changed {
+            self.after_local_write();
+        }
+        Ok(())
     }
 
     /// Creates (no id) or updates an item. Only changed fields are written.
@@ -1352,13 +1426,10 @@ impl Engine {
     }
 
     pub fn rename_this_device(&self, name: &str) -> Result<()> {
-        // Before the local name is stored: a refused rename changes nothing.
-        self.ensure_writable()?;
         let name = name.trim();
         if name.is_empty() {
             return Err(EngineError::Invalid("device name is required".into()));
         }
-        self.with_store(|s| s.meta_set(meta::DEVICE_NAME, name.as_bytes()))?;
         self.write_device_meta(name)
     }
 

@@ -9,6 +9,7 @@ mod autolock;
 mod broker;
 mod clipboard;
 mod commands;
+mod file_selections;
 #[cfg(windows)]
 mod focus;
 #[cfg(windows)]
@@ -528,7 +529,9 @@ pub fn run() {
     let _ = &profile;
     #[cfg(target_os = "android")]
     {
-        builder = builder.plugin(mobile::init());
+        builder = builder
+            .plugin(mobile::init())
+            .plugin(tauri_plugin_fs::init());
     }
     #[cfg(mobile)]
     {
@@ -538,6 +541,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(file_selections::FileSelections::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
@@ -614,6 +618,30 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .state::<file_selections::FileSelections>()
+                    .discard_window(window.label());
+            }
+            #[cfg(desktop)]
+            if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event
+                && let Some(path) = paths.first()
+                && let Some(state) = window.try_state::<AppState>()
+                && let Ok(generation) =
+                    file_selections::unlocked_session(&state.engine, window.label())
+                && let Ok(token) = window.state::<file_selections::FileSelections>().issue(
+                    window.label(),
+                    generation,
+                    file_selections::FilePurpose::TotpQr,
+                    tauri_plugin_dialog::FilePath::Path(path.clone()),
+                )
+            {
+                let _ = window.emit_to(
+                    tauri::EventTarget::webview_window(window.label()),
+                    "lp-qr-file-drop",
+                    serde_json::json!({ "token": token, "position": position }),
+                );
+            }
             // The focus log for the measurement of browser prompts (prompt_window.rs).
             #[cfg(target_os = "linux")]
             if let WindowEvent::Focused(focused) = event
@@ -645,7 +673,9 @@ pub fn run() {
             commands::list_items,
             commands::find_duplicates,
             commands::get_item,
+            commands::reveal_item_secret,
             commands::save_item,
+            commands::patch_item,
             commands::trash_item,
             commands::restore_item,
             commands::purge_item,
@@ -674,6 +704,8 @@ pub fn run() {
             commands::sync_status,
             commands::sync_now,
             commands::add_peer,
+            commands::select_file,
+            commands::discard_file_selection,
             commands::import_file,
             commands::export_backup,
             commands::export_json,

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.autofill.AutofillManager
 import android.os.Handler
@@ -55,6 +56,16 @@ class TargetArgs {
 /** Android-only helpers called from Rust (src-tauri/src/mobile.rs). */
 @TauriPlugin
 class LpMobilePlugin(private val activity: Activity) : Plugin(activity) {
+    @Command
+    fun fileDisplayName(invoke: Invoke) {
+        val uri = Uri.parse(invoke.parseArgs(TargetArgs::class.java).target)
+        val name = if (uri.scheme == "content") runCatching {
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull() else null
+        invoke.resolve(JSObject().apply { put("name", name) })
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val clipboard get() = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val clipChanged = ClipboardManager.OnPrimaryClipChangedListener { onClipChanged() }

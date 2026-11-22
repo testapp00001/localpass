@@ -101,10 +101,6 @@ async function waitForVault(ui: AppUi) {
 
 type Summary = { id: string; title: string };
 const items = (ui: AppUi) => ui.invoke<Summary[]>("list_items", { query: {} });
-async function itemInput(ui: AppUi, id: string, patch: object) {
-  const v: any = await ui.invoke("get_item", { id });
-  return { id, kind: v.kind, title: v.title, username: v.username, password: v.password, urls: v.urls, notes: v.notes, totp: v.totp, folder: v.folder, favorite: v.favorite, card: v.card, custom: v.custom, ...patch };
-}
 
 // ---- scenario A ----
 
@@ -233,7 +229,12 @@ async function scenarioB() {
     // A change that never reaches lp before the recovery.
     const cliItem = (await items(ui)).find((i) => i.title === "CLI item");
     if (!cliItem) throw new Error("the item is not in the app's list");
-    await ui.invoke("save_item", { input: await itemInput(ui, cliItem.id, { username: "app-user-changed" }) });
+    const before = await ui.invoke<{ hasPassword: boolean; password?: string }>("get_item", { id: cliItem.id });
+    check("B: app detail reports password presence without the value", before.hasPassword && !("password" in before));
+    await ui.invoke("patch_item", { id: cliItem.id, patch: { username: { action: "set", value: "app-user-changed" } } });
+    const after = await ui.invoke<{ username: string; hasPassword: boolean }>("get_item", { id: cliItem.id });
+    const password = await ui.invoke<string>("reveal_item_secret", { id: cliItem.id, secret: { kind: "password" } });
+    check("B: a username patch preserves the saved password", after.username === "app-user-changed" && after.hasPassword && password === "cli-secret");
     await ui.invoke("save_item", { input: { title: "App only item", username: "bob", password: "bob-secret", urls: ["https://app.example.com"] } });
     await ui.waitForText("App only item");
     check("B: the app changed an item's user name and added an item while lp is offline", true);

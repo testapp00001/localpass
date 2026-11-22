@@ -38,6 +38,11 @@ struct Target<'a> {
     target: &'a str,
 }
 
+#[derive(Deserialize)]
+struct FileDisplayName {
+    name: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Blob {
     blob: String,
@@ -49,6 +54,13 @@ struct Secret {
 }
 
 impl<R: Runtime> MobileBridge<R> {
+    pub fn file_display_name(&self, uri: &str) -> Option<String> {
+        self.0
+            .run_mobile_plugin::<FileDisplayName>("fileDisplayName", Target { target: uri })
+            .ok()?
+            .name
+    }
+
     pub fn copy_sensitive(&self, text: &str, clear_after_ms: u64) -> Result<(), String> {
         self.0
             .run_mobile_plugin::<serde_json::Value>(

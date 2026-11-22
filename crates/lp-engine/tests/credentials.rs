@@ -9,8 +9,8 @@ use std::time::Duration;
 use lp_core::crypto::{KdfParams, sha256};
 use lp_core::passkey::{self, FLAG_BE, FLAG_BS, FLAG_UP, FLAG_UV, b64u, parse_authenticator_data};
 use lp_engine::{
-    Engine, EngineConfig, EngineError, FileSecretStore, ItemInput, ItemQuery, PasskeyAssertRequest,
-    PasskeyCreateRequest, SaveStatus,
+    Engine, EngineConfig, EngineError, FieldPatch, FileSecretStore, ItemInput, ItemPatch,
+    ItemQuery, PasskeyAssertRequest, PasskeyCreateRequest, SavePlan, SaveStatus,
 };
 use lp_sync::service::SyncConfig;
 
@@ -824,7 +824,6 @@ fn a_login_for_another_subdomain_is_never_overwritten_silently() {
 
 #[test]
 fn the_engine_says_what_a_save_would_change_without_changing_it() {
-    use lp_engine::SavePlan;
     let dir = tempfile::tempdir().unwrap();
     let e = unlocked(dir.path());
     let parent = e
@@ -904,6 +903,55 @@ fn the_engine_says_what_a_save_would_change_without_changing_it() {
 }
 
 #[test]
+fn saving_prefers_a_matching_password_before_considering_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = unlocked(dir.path());
+    let origin = "https://login.example.com";
+    let mut exact = ["First", "Second"].map(|title| {
+        e.save_item(&login(title, origin, "Alice", "old-password"))
+            .unwrap()
+    });
+    exact.sort();
+    let [lower, higher] = exact;
+    e.update_login_password(&lower, "submitted-password")
+        .unwrap();
+    let sibling = e
+        .save_item(&login(
+            "Sibling",
+            "https://example.com",
+            "alice",
+            "submitted-password",
+        ))
+        .unwrap();
+
+    assert_eq!(
+        e.plan_save_login(origin, " ALICE ", "submitted-password")
+            .unwrap(),
+        SavePlan::Unchanged { id: lower.clone() },
+        "the same-host password match wins, even with a lower item id"
+    );
+    e.update_login_password(&lower, "old-password").unwrap();
+    let outcome = e
+        .save_login(origin, "alice", "submitted-password", None)
+        .unwrap();
+    assert_eq!(
+        (outcome.id, outcome.status),
+        (sibling, SaveStatus::Unchanged)
+    );
+    assert_eq!(e.get_item(&higher).unwrap().password, "old-password");
+    assert_eq!(e.get_item(&lower).unwrap().password, "old-password");
+
+    let SavePlan::Update(change) = e
+        .plan_save_login(origin, "alice", "different-password")
+        .unwrap()
+    else {
+        panic!("a password not already saved should produce an overwrite candidate")
+    };
+    assert_eq!(change.id, higher);
+    assert!(change.same_host);
+}
+
+#[test]
 fn the_engine_says_when_a_passkey_would_be_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let e = unlocked(dir.path());
@@ -950,6 +998,49 @@ fn the_engine_says_when_a_passkey_would_be_replaced() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn replacing_a_passkey_updates_and_clears_the_username_displayed_in_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = unlocked(dir.path());
+    let request = |user| create_request("https://example.com", "example.com", user, b"account");
+    let first = e.passkey_create(&request("old-name")).unwrap();
+    e.patch_item(
+        &first.item_id,
+        &ItemPatch {
+            title: FieldPatch::Set("My passkey".into()),
+            notes: FieldPatch::Set("Personal note".into()),
+            favorite: FieldPatch::Set(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listed = || e.list_items(&ItemQuery::default()).unwrap().remove(0);
+    assert_eq!(listed().subtitle, "old-name");
+
+    let replacement = e.passkey_create(&request("new-name")).unwrap();
+    assert_eq!(replacement.item_id, first.item_id);
+    assert_ne!(replacement.credential_id, first.credential_id);
+    assert_eq!(listed().subtitle, "new-name");
+    assert_eq!(
+        e.item_detail(&first.item_id)
+            .unwrap()
+            .passkey
+            .unwrap()
+            .user_name,
+        "new-name"
+    );
+
+    let replacement = e.passkey_create(&request("")).unwrap();
+    assert_eq!(replacement.item_id, first.item_id);
+    let summary = listed();
+    assert!(summary.subtitle.is_empty());
+    assert_eq!(summary.title, "My passkey");
+    assert!(summary.favorite);
+    let item = e.get_item(&first.item_id).unwrap();
+    assert_eq!(item.notes, "Personal note");
+    assert!(item.passkey.unwrap().user_name.is_empty());
 }
 
 /// 9.3b: the session generation changes on every unlock and lock (and on leaving the vault), and

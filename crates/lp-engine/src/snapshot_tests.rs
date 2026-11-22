@@ -620,7 +620,11 @@ fn a_failed_restore_writes_nothing() {
     };
     let before = state(&restored);
     // Signing fails at the fifth op, after four were signed.
-    assert!(restored.restore_snapshot_inner(&snapshot, Some(4)).is_err());
+    assert!(
+        restored
+            .restore_snapshot_inner(&snapshot, Some(4), None)
+            .is_err()
+    );
     assert_eq!(state(&restored), before);
     assert!(
         restored

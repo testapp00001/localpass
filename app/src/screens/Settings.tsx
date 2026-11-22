@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Download, FileUp, Fingerprint, KeyRound, LogOut, Upload } from "lucide-react";
-import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, errorText, type AppInfo, type ImportReport, type Settings as AppSettings } from "../lib/api";
+import { api, errorText, type AppInfo, type FileSelection, type ImportReport, type Settings as AppSettings } from "../lib/api";
 import { Button, Card, ErrorText, Modal, PasswordInput, Select, TextInput, Toggle } from "../components/ui";
 import { StrengthMeter } from "../components/StrengthMeter";
 import { useToast } from "../components/Toaster";
@@ -28,7 +28,8 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
   const [s, setS] = useState<AppSettings>(info.settings);
   const [deviceName, setDeviceName] = useState(info.deviceName ?? "");
   const [pwOpen, setPwOpen] = useState(false);
-  const [importState, setImportState] = useState<{ path: string; needsPassword: boolean; isKeepass: boolean } | null>(null);
+  const [importState, setImportState] = useState<FileSelection | null>(null);
+  const [pickingImport, setPickingImport] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
   const desktop = info.platform !== "android";
 
@@ -62,14 +63,15 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
   };
 
   const pickImport = async () => {
-    const path = await openDialog({
-      multiple: false,
-      filters: [{ name: "Password exports", extensions: ["json", "csv", "kdbx", "lpbackup"] }],
-    });
-    if (typeof path !== "string") return;
-    const lower = path.toLowerCase();
-    const isKeepass = lower.endsWith(".kdbx");
-    setImportState({ path, isKeepass, needsPassword: isKeepass || lower.endsWith(".lpbackup") });
+    setPickingImport(true);
+    try {
+      const selection = await api.selectFile("import");
+      if (selection) setImportState(selection);
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setPickingImport(false);
+    }
   };
 
   const exportJson = async () => {
@@ -78,10 +80,10 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
       { title: "Export unencrypted", kind: "warning" },
     );
     if (!ok) return;
-    const path = await saveDialog({ defaultPath: "localpass-export.json", filters: [{ name: "JSON", extensions: ["json"] }] });
-    if (!path) return;
     try {
-      const leftOut = await api.exportJson(path);
+      const selection = await api.selectFile("jsonExport");
+      if (!selection) return;
+      const leftOut = await api.exportJson(selection.token);
       toast(
         leftOut > 0
           ? `Exported. ${leftOut} passkey${leftOut === 1 ? " is" : "s are"} not in this file (a passkey's private key stays in LocalPass and in the encrypted backup). Delete the file when you're done with it.`
@@ -222,7 +224,7 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
             <div className="text-sm font-medium">Import</div>
             <div className="text-xs text-slate-500">Bitwarden (.json/.csv), KeePass (.kdbx), browser .csv, or a LocalPass backup</div>
           </div>
-          <Button onClick={pickImport}>
+          <Button onClick={pickImport} busy={pickingImport}>
             <FileUp className="size-4" /> Import…
           </Button>
         </div>
@@ -273,7 +275,7 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
       </p>
 
       <ChangePasswordModal open={pwOpen} onClose={() => setPwOpen(false)} />
-      <ImportModal state={importState} onClose={() => setImportState(null)} />
+      {importState && <ImportModal initial={importState} onClose={() => setImportState(null)} />}
       <BackupModal open={backupOpen} onClose={() => setBackupOpen(false)} />
     </div>
   );
@@ -331,29 +333,41 @@ function ChangePasswordModal({ open, onClose }: { open: boolean; onClose: () => 
   );
 }
 
-function ImportModal({ state, onClose }: { state: { path: string; needsPassword: boolean; isKeepass: boolean } | null; onClose: () => void }) {
+function ImportModal({ initial, onClose }: { initial: FileSelection; onClose: () => void }) {
   const toast = useToast();
+  const [selection, setSelection] = useState<FileSelection | null>(initial);
+  const [lastSelection, setLastSelection] = useState(initial);
   const [password, setPassword] = useState("");
-  const [keyfile, setKeyfile] = useState<string | null>(null);
+  const [keyfile, setKeyfile] = useState<FileSelection | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
+  const started = useRef(false);
+
+  const discard = (file: FileSelection | null) => {
+    if (file) void api.discardFileSelection(file.token).catch(() => {});
+  };
+  const close = () => {
+    discard(selection);
+    discard(keyfile);
+    onClose();
+  };
 
   useEffect(() => {
-    setPassword("");
-    setKeyfile(null);
-    setError(null);
-    setReport(null);
-    setBusy(false);
-    if (state && !state.needsPassword) run(state.path, null, null);
+    if (initial.importKind === "plain" && !started.current) {
+      started.current = true;
+      void run(initial, null, null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state]);
+  }, [initial]);
 
-  const run = async (path: string, pw: string | null, kf: string | null) => {
+  const run = async (file: FileSelection, pw: string | null, kf: FileSelection | null) => {
     setBusy(true);
     setError(null);
+    setSelection(null);
+    setKeyfile(null);
     try {
-      const r = await api.importFile(path, pw, kf);
+      const r = await api.importFile(file.token, pw, kf?.token ?? null);
       setReport(r);
       window.dispatchEvent(new Event("lp-vault-changed"));
       toast(`Imported ${r.imported} item${r.imported === 1 ? "" : "s"}`);
@@ -364,25 +378,60 @@ function ImportModal({ state, onClose }: { state: { path: string; needsPassword:
     }
   };
 
-  if (!state) return null;
-  const name = state.path.split(/[\\/]/).pop();
+  const chooseAgain = async () => {
+    setBusy(true);
+    try {
+      const file = await api.selectFile("import");
+      if (!file) return;
+      setError(null);
+      if (file.importKind !== lastSelection.importKind) setPassword("");
+      setLastSelection(file);
+      if (file.importKind === "plain") await run(file, null, null);
+      else setSelection(file);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const chooseKeyfile = async () => {
+    setBusy(true);
+    try {
+      const file = await api.selectFile("keepassKey");
+      if (file) {
+        discard(keyfile);
+        setKeyfile(file);
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const isKeepass = lastSelection.importKind === "keepass";
+  const needsPassword = isKeepass || lastSelection.importKind === "backup";
   return (
     <Modal
       open
-      onClose={onClose}
+      locked={busy}
+      onClose={close}
       title="Import"
       footer={
         report ? (
-          <Button variant="primary" onClick={onClose}>
+          <Button variant="primary" onClick={close}>
             Done
           </Button>
         ) : (
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" disabled={busy} onClick={close}>
               Cancel
             </Button>
-            {state.needsPassword && (
-              <Button variant="primary" busy={busy} disabled={!password && !keyfile} onClick={() => run(state.path, password || null, keyfile)}>
+            {!selection && !busy && (
+              <Button variant="primary" onClick={chooseAgain}>Choose file again…</Button>
+            )}
+            {selection && needsPassword && (
+              <Button variant="primary" busy={busy} disabled={(!password && !keyfile) || busy} onClick={() => run(selection, password || null, keyfile)}>
                 Import
               </Button>
             )}
@@ -391,7 +440,7 @@ function ImportModal({ state, onClose }: { state: { path: string; needsPassword:
       }
     >
       <div className="space-y-4">
-        <p className="truncate text-sm text-slate-600 dark:text-slate-400">{name}</p>
+        <p className="truncate text-sm text-slate-600 dark:text-slate-400">{lastSelection.name}</p>
         {report ? (
           <div className="space-y-2 text-sm">
             <p>
@@ -405,31 +454,26 @@ function ImportModal({ state, onClose }: { state: { path: string; needsPassword:
                 ))}
               </ul>
             )}
-            {!name?.toLowerCase().endsWith(".lpbackup") && !name?.toLowerCase().endsWith(".kdbx") && (
+            {!needsPassword && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
                 The file you imported isn't encrypted. Delete it now so nobody else can read your passwords.
               </p>
             )}
           </div>
-        ) : state.needsPassword ? (
+        ) : selection && needsPassword ? (
           <>
             <PasswordInput
-              label={state.isKeepass ? "KeePass master password" : "Backup password"}
+              label={isKeepass ? "KeePass master password" : "Backup password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoFocus
             />
-            {state.isKeepass && (
+            {isKeepass && (
               <div className="flex items-center gap-2 text-sm">
-                <Button
-                  onClick={async () => {
-                    const p = await openDialog({ multiple: false });
-                    if (typeof p === "string") setKeyfile(p);
-                  }}
-                >
+                <Button disabled={busy} onClick={chooseKeyfile}>
                   Key file…
                 </Button>
-                <span className="truncate text-slate-500">{keyfile ? keyfile.split(/[\\/]/).pop() : "optional"}</span>
+                <span className="truncate text-slate-500">{keyfile?.name ?? "optional"}</span>
               </div>
             )}
           </>
@@ -450,15 +494,12 @@ function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
   const [error, setError] = useState<string | null>(null);
   const close = () => (setPassword(""), setConfirm(""), setError(null), onClose());
   const submit = async () => {
-    const path = await saveDialog({
-      defaultPath: `localpass-${new Date().toISOString().slice(0, 10)}.lpbackup`,
-      filters: [{ name: "LocalPass backup", extensions: ["lpbackup"] }],
-    });
-    if (!path) return;
     setBusy(true);
     setError(null);
     try {
-      await api.exportBackup(path, password);
+      const selection = await api.selectFile("backupExport");
+      if (!selection) return;
+      await api.exportBackup(selection.token, password);
       toast("Backup saved");
       close();
     } catch (e) {
@@ -470,11 +511,12 @@ function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
   return (
     <Modal
       open={open}
+      locked={busy}
       onClose={close}
       title="Encrypted backup"
       footer={
         <>
-          <Button variant="ghost" onClick={close}>
+          <Button variant="ghost" disabled={busy} onClick={close}>
             Cancel
           </Button>
           <Button variant="primary" busy={busy} disabled={password.length < 8 || password !== confirm} onClick={submit}>
