@@ -41,6 +41,12 @@ const MAX_INBOUND: usize = 16;
 /// Inbound connections one address may hold at once, so a host that opens sockets and sends nothing
 /// cannot use up every slot and lock out the user's other devices (a peer needs one or two).
 const MAX_INBOUND_PER_IP: usize = 4;
+const MAX_OUTBOUND: usize = 8;
+/// Discovery-only dials leave room for manual and previously learned addresses.
+const MAX_DISCOVERY_OUTBOUND: usize = 2;
+const MAX_DISCOVERIES: usize = 64;
+/// Leave room for advertisements whose device tag matches the vault's roster.
+const MAX_UNKNOWN_DISCOVERIES: usize = 32;
 const LOCAL_CHANGE_DEBOUNCE: Duration = Duration::from_millis(1500);
 const BASE_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -127,6 +133,13 @@ enum PeerKey {
     Addr(SocketAddr),
 }
 
+#[derive(Clone, Debug)]
+struct Advertisement {
+    fullname: String,
+    addrs: Vec<SocketAddr>,
+    seen: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerSource {
     Mdns,
@@ -141,7 +154,7 @@ struct PeerEntry {
     addrs: Vec<SocketAddr>,
     allow_public: bool,
     source: PeerSource,
-    seen: Option<Instant>,
+    advertisement: Option<Advertisement>,
     attempt: Option<Instant>,
     ok: Option<Instant>,
     failures: u32,
@@ -163,7 +176,7 @@ impl PeerEntry {
             addrs,
             allow_public,
             source,
-            seen: None,
+            advertisement: None,
             attempt: None,
             ok: None,
             failures: 0,
@@ -175,8 +188,14 @@ impl PeerEntry {
     }
 
     fn visible(&self, now: Instant) -> bool {
-        self.seen
-            .is_some_and(|t| now.duration_since(t) < VISIBLE_FOR)
+        !self.discovered_addrs(now).is_empty()
+    }
+
+    fn discovered_addrs(&self, now: Instant) -> &[SocketAddr] {
+        self.advertisement
+            .as_ref()
+            .filter(|ad| now.duration_since(ad.seen) < VISIBLE_FOR)
+            .map_or(&[], |ad| ad.addrs.as_slice())
     }
 
     fn merge_addrs(&mut self, fresh: &[SocketAddr]) {
@@ -217,11 +236,41 @@ struct Invite {
 
 struct State {
     peers: BTreeMap<PeerKey, PeerEntry>,
-    mdns_names: BTreeMap<String, PeerKey>,
     invite: Option<Invite>,
     ips: Vec<IpAddr>,
     addrbook_at: Option<Instant>,
     epoch: u64,
+}
+
+impl State {
+    fn prune_discovery(&mut self, now: Instant) {
+        self.peers.retain(|_, entry| {
+            let visible = entry.visible(now);
+            if !visible {
+                entry.advertisement = None;
+            }
+            visible || entry.busy || entry.source != PeerSource::Mdns
+        });
+    }
+
+    fn discovery_has_room(&self, key: PeerKey) -> bool {
+        let mut total = 0;
+        let mut unknown = 0;
+        for (other, entry) in &self.peers {
+            if entry.advertisement.is_none() && entry.source != PeerSource::Mdns {
+                continue;
+            }
+            if *other == key {
+                return true; // Refresh an existing slot.
+            }
+            total += 1;
+            if matches!(other, PeerKey::Addr(_)) {
+                unknown += 1;
+            }
+        }
+        total < MAX_DISCOVERIES
+            && (matches!(key, PeerKey::Device(_)) || unknown < MAX_UNKNOWN_DISCOVERIES)
+    }
 }
 
 struct Inner {
@@ -236,6 +285,8 @@ struct Inner {
     inbound: Arc<Semaphore>,
     /// Inbound connections now open, by remote address (see `IpSlot`).
     inbound_by_ip: Arc<PerIp>,
+    outbound: Semaphore,
+    discovery_outbound: Semaphore,
     pairing: tokio::sync::Mutex<()>,
     discovery: Option<Discovery>,
     shutdown: watch::Sender<bool>,
@@ -302,7 +353,6 @@ impl SyncService {
             events,
             state: Mutex::new(State {
                 peers,
-                mdns_names: BTreeMap::new(),
                 invite: None,
                 ips: netutil::local_ips(),
                 addrbook_at: None,
@@ -312,6 +362,8 @@ impl SyncService {
             counter: AtomicU64::new(0),
             inbound: Arc::new(Semaphore::new(MAX_INBOUND)),
             inbound_by_ip: Arc::new(PerIp::default()),
+            outbound: Semaphore::new(MAX_OUTBOUND),
+            discovery_outbound: Semaphore::new(MAX_DISCOVERY_OUTBOUND),
             pairing: tokio::sync::Mutex::new(()),
             discovery,
             shutdown,
@@ -380,13 +432,11 @@ impl SyncService {
                 .iter_mut()
                 .filter(|(_, e)| {
                     !e.busy
-                        && !e.addrs.is_empty()
+                        && (!e.addrs.is_empty() || e.visible(now))
                         && (e.visible(now) || e.source == PeerSource::Manual || e.addrbook_due)
                 })
                 .map(|(k, e)| {
                     e.busy = true;
-                    e.attempt = Some(now);
-                    e.addrbook_due = false;
                     *k
                 })
                 .collect()
@@ -417,6 +467,12 @@ impl SyncService {
         let Some(_session) = self.inner.enter_session() else {
             return Err(SyncError::Protocol("sync is stopping".into()));
         };
+        let _outbound = self
+            .inner
+            .outbound
+            .acquire()
+            .await
+            .map_err(|_| SyncError::Protocol("sync is stopping".into()))?;
         let counter = self.inner.counter.load(Ordering::SeqCst);
         let res = self.inner.connect_and_sync(&[addr], allow_public).await;
         let (addr, res) = match res {
@@ -490,15 +546,28 @@ impl SyncService {
         let st = self.inner.state.lock().expect("state");
         st.peers
             .values()
-            .map(|e| PeerSnapshot {
-                device: e.device,
-                addrs: e.addrs.clone(),
-                source: e.source,
-                visible: e.visible(now),
-                busy: e.busy,
-                last_ok_secs_ago: e.ok.map(|t| now.duration_since(t).as_secs()),
-                failures: e.failures,
-                last_error: e.last_error.clone(),
+            .map(|e| {
+                let visible = e.visible(now);
+                let mut addrs = e.addrs.clone();
+                addrs.extend(
+                    e.discovered_addrs(now)
+                        .iter()
+                        .filter(|a| !e.addrs.contains(a)),
+                );
+                PeerSnapshot {
+                    device: e.device,
+                    addrs,
+                    source: if visible && e.source != PeerSource::Manual {
+                        PeerSource::Mdns
+                    } else {
+                        e.source
+                    },
+                    visible,
+                    busy: e.busy,
+                    last_ok_secs_ago: e.ok.map(|t| now.duration_since(t).as_secs()),
+                    failures: e.failures,
+                    last_error: e.last_error.clone(),
+                }
             })
             .collect()
     }
@@ -540,6 +609,8 @@ impl SyncService {
 
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown.send(true);
+        self.inner.outbound.close();
+        self.inner.discovery_outbound.close();
         for t in self.tasks.lock().expect("tasks").drain(..) {
             t.abort();
         }
@@ -666,7 +737,7 @@ async fn scheduler_loop(inner: Arc<Inner>) {
     }
 }
 
-async fn mdns_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<DiscoveryEvent>) {
+async fn mdns_loop(inner: Arc<Inner>, mut rx: mpsc::Receiver<DiscoveryEvent>) {
     let mut stop = inner.shutdown.subscribe();
     loop {
         let ev = tokio::select! {
@@ -758,7 +829,6 @@ impl Inner {
     }
 
     fn on_found(&self, mut f: Found) {
-        netutil::rank_dial_addrs(&mut f.addrs);
         if f.addrs.is_empty() {
             return;
         }
@@ -785,26 +855,29 @@ impl Inner {
         {
             return;
         }
+        netutil::rank_dial_addrs(&mut f.addrs);
         let key = device
             .map(PeerKey::Device)
             .unwrap_or(PeerKey::Addr(f.addrs[0]));
         let now = Instant::now();
         let news = {
             let mut st = self.state.lock().expect("state");
+            if !st.discovery_has_room(key) {
+                st.prune_discovery(now);
+                if !st.discovery_has_room(key) {
+                    return;
+                }
+            }
             let entry = st
                 .peers
                 .entry(key)
                 .or_insert_with(|| PeerEntry::new(device, Vec::new(), PeerSource::Mdns, false));
-            let was_visible = entry.visible(now);
-            let before = entry.addrs.clone();
-            entry.merge_addrs(&f.addrs);
-            netutil::rank_dial_addrs(&mut entry.addrs);
-            entry.seen = Some(now);
-            if entry.source != PeerSource::Manual {
-                entry.source = PeerSource::Mdns;
-            }
-            let news = !was_visible || entry.addrs != before;
-            st.mdns_names.insert(f.fullname, key);
+            let news = entry.discovered_addrs(now) != f.addrs;
+            entry.advertisement = Some(Advertisement {
+                fullname: f.fullname,
+                addrs: f.addrs.clone(),
+                seen: now,
+            });
             news
         };
         if news {
@@ -819,11 +892,16 @@ impl Inner {
 
     fn on_removed(&self, fullname: &str) {
         let mut st = self.state.lock().expect("state");
-        if let Some(key) = st.mdns_names.remove(fullname)
-            && let Some(e) = st.peers.get_mut(&key)
-        {
-            e.seen = None;
+        for entry in st.peers.values_mut() {
+            if entry
+                .advertisement
+                .as_ref()
+                .is_some_and(|ad| ad.fullname == fullname)
+            {
+                entry.advertisement = None;
+            }
         }
+        st.prune_discovery(Instant::now());
     }
 
     /// Periodic upkeep: network changes, tag rotation, invite expiry, address book.
@@ -832,6 +910,7 @@ impl Inner {
         let ips = netutil::local_ips();
         let (changed, epoch_stale, expired, addrbook_due) = {
             let mut st = self.state.lock().expect("state");
+            st.prune_discovery(now);
             let changed = ips != st.ips;
             if changed {
                 st.ips = ips.clone();
@@ -885,10 +964,14 @@ impl Inner {
                 .or_insert_with(|| {
                     PeerEntry::new(Some(row.device), Vec::new(), PeerSource::AddressBook, false)
                 });
+            let mut merged = entry.addrs.clone();
+            merged.extend(addrs.into_iter().filter(|a| !entry.addrs.contains(a)));
+            merged.truncate(8);
+            entry.addrs = merged;
+            if entry.source == PeerSource::Mdns {
+                entry.source = PeerSource::AddressBook;
+            }
             if !entry.visible(now) {
-                let mut merged = entry.addrs.clone();
-                merged.extend(addrs.into_iter().filter(|a| !entry.addrs.contains(a)));
-                entry.addrs = merged;
                 entry.addrbook_due = true;
             }
         }
@@ -904,7 +987,7 @@ impl Inner {
         let mut st = self.state.lock().expect("state");
         let mut due = Vec::new();
         for (key, e) in st.peers.iter_mut() {
-            if e.busy || e.addrs.is_empty() {
+            if e.busy || (e.addrs.is_empty() && !e.visible(now)) {
                 continue;
             }
             if !(e.visible(now) || e.source == PeerSource::Manual || e.addrbook_due) {
@@ -923,8 +1006,6 @@ impl Inner {
                 e.ok.is_none_or(|t| now.duration_since(t) >= self.config.resync_every);
             if dirty || stale || e.addrbook_due {
                 e.busy = true;
-                e.attempt = Some(now);
-                e.addrbook_due = false;
                 due.push(*key);
             }
         }
@@ -932,24 +1013,60 @@ impl Inner {
     }
 
     async fn dial(self: &Arc<Self>, key: PeerKey) -> Option<SyncAttempt> {
-        if self.is_shutdown() {
-            return None;
-        }
         let _session = self.enter_session()?;
-        let (addrs, allow_public, source) = {
-            let st = self.state.lock().expect("state");
-            let e = st.peers.get(&key)?;
-            (e.addrs.clone(), e.allow_public, e.source)
+        let attempt = self.dial_peer(key).await;
+        let mut st = self.state.lock().expect("state");
+        if let Some(e) = st.peers.get_mut(&key) {
+            e.busy = false;
+        }
+        attempt
+    }
+
+    async fn dial_peer(self: &Arc<Self>, key: PeerKey) -> Option<SyncAttempt> {
+        let discovery_only = self
+            .state
+            .lock()
+            .expect("state")
+            .peers
+            .get(&key)?
+            .addrs
+            .is_empty();
+        let _discovery = if discovery_only {
+            Some(self.discovery_outbound.acquire().await.ok()?)
+        } else {
+            None
+        };
+        let _outbound = self.outbound.acquire().await.ok()?;
+        let (trusted, fallback, allow_public, source) = {
+            let mut st = self.state.lock().expect("state");
+            let e = st.peers.get_mut(&key)?;
+            let now = Instant::now();
+            let fallback = e
+                .discovered_addrs(now)
+                .iter()
+                .copied()
+                .filter(|a| !e.addrs.contains(a))
+                .collect::<Vec<_>>();
+            if e.addrs.is_empty() && fallback.is_empty() {
+                return None;
+            }
+            e.attempt = Some(now);
+            e.addrbook_due = false;
+            (e.addrs.clone(), fallback, e.allow_public, e.source)
         };
         let counter = self.counter.load(Ordering::SeqCst);
-        let res = self.connect_and_sync(&addrs, allow_public).await;
+        let res = if trusted.is_empty() {
+            self.connect_and_sync(&fallback, false).await
+        } else {
+            match self.connect_and_sync(&trusted, allow_public).await {
+                Err(_) if !fallback.is_empty() => self.connect_and_sync(&fallback, false).await,
+                result => result,
+            }
+        };
         let (addr, res) = match res {
             Ok((a, o)) => (a, Ok(o)),
             Err((a, e)) => (a, Err(e)),
         };
-        if let Some(e) = self.state.lock().expect("state").peers.get_mut(&key) {
-            e.busy = false;
-        }
         Some(self.finish_session(Some(key), addr, counter, &res, source))
     }
 
@@ -1080,6 +1197,9 @@ impl Inner {
                         .entry(PeerKey::Device(peer))
                         .or_insert_with(|| PeerEntry::new(Some(peer), Vec::new(), source, false));
                     entry.merge_addrs(&dialable);
+                    if entry.source == PeerSource::Mdns {
+                        entry.source = PeerSource::AddressBook;
+                    }
                     entry.ok = Some(now);
                     entry.failures = 0;
                     entry.last_error = None;
@@ -1350,6 +1470,76 @@ mod tests {
         .await
         .unwrap();
         (svc, nk, vec![genesis, add_b], v, b)
+    }
+
+    #[tokio::test]
+    async fn discovery_expires_without_losing_verified_addresses() {
+        let (svc, nk, _, _, b) = service_of_a().await;
+        let device = b.sk.device_id();
+        let key = PeerKey::Device(device);
+        let trusted = SocketAddr::from(([192, 168, 1, 1], DEFAULT_PORT));
+        svc.replica()
+            .store()
+            .peer_seen(&device, &[trusted.to_string()], now_ms())
+            .unwrap();
+        svc.inner.load_address_book(Instant::now());
+
+        let epoch = epoch_of(now_ms());
+        let vault_tag = Some(vault_tag(&nk, epoch));
+        for n in 0..=MAX_UNKNOWN_DISCOVERIES {
+            svc.inner.on_found(Found {
+                fullname: format!("lp-{n}.{SYNC_SERVICE}"),
+                addrs: vec![SocketAddr::from(([192, 168, 2, n as u8 + 1], DEFAULT_PORT))],
+                vault_tag: vault_tag.clone(),
+                device_tag: None,
+            });
+        }
+        let mut ad = Found {
+            fullname: format!("lp-old.{SYNC_SERVICE}"),
+            addrs: vec![SocketAddr::from(([192, 168, 3, 1], DEFAULT_PORT))],
+            vault_tag,
+            device_tag: Some(device_tag(&nk, &device, epoch)),
+        };
+        svc.inner.on_found(ad.clone());
+        let old_name = ad.fullname.clone();
+        ad.fullname = format!("lp-current.{SYNC_SERVICE}");
+        svc.inner.on_found(ad.clone());
+        svc.inner.on_removed(&old_name);
+
+        let mut state = svc.inner.state.lock().unwrap();
+        assert_eq!(state.peers.len(), MAX_UNKNOWN_DISCOVERIES + 1);
+        let entry = &state.peers[&key];
+        assert_eq!(entry.addrs, [trusted]);
+        assert_eq!(entry.discovered_addrs(Instant::now()), ad.addrs);
+        state.prune_discovery(Instant::now() + VISIBLE_FOR);
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[&key].addrs, [trusted]);
+        assert!(state.peers[&key].advertisement.is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_discovery_dials_leave_outbound_capacity_and_stop_on_shutdown() {
+        let (svc, _, _, _, _) = service_of_a().await;
+        let _discovery = svc
+            .inner
+            .discovery_outbound
+            .acquire_many(MAX_DISCOVERY_OUTBOUND as u32)
+            .await
+            .unwrap();
+        let key = PeerKey::Addr(SocketAddr::from(([192, 168, 1, 1], DEFAULT_PORT)));
+        let mut entry = PeerEntry::new(None, Vec::new(), PeerSource::Mdns, false);
+        entry.busy = true;
+        svc.inner.state.lock().unwrap().peers.insert(key, entry);
+        let inner = svc.inner.clone();
+        let pending = tokio::spawn(async move { inner.dial(key).await });
+
+        until(|| svc.sessions_running() == 1).await;
+        assert_eq!(svc.inner.outbound.available_permits(), MAX_OUTBOUND);
+        assert!(svc.shutdown_and_wait(Duration::from_secs(1)).await);
+        assert!(pending.await.unwrap().is_none());
+        let state = svc.inner.state.lock().unwrap();
+        assert!(!state.peers[&key].busy);
+        assert!(state.peers[&key].attempt.is_none());
     }
 
     fn pushy_state() -> SyncMsg {

@@ -48,6 +48,7 @@ pub const MAX_FAILED_ATTEMPTS: u32 = 3;
 pub const INVITE_TTL: Duration = Duration::from_secs(300);
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_DISCOVERED_INVITE_ADDRS: usize = 16;
 
 const PAIR_PROLOGUE: &[u8] = b"localpass/pair/2\0";
 const JOIN_SIG_DOMAIN: &[u8] = b"lp/pair/join/v2\0";
@@ -323,6 +324,9 @@ pub async fn discover_inviters(wait: Duration) -> Result<Vec<SocketAddr>> {
                 for a in f.addrs {
                     if !found.contains(&a) {
                         found.push(a);
+                        if found.len() == MAX_DISCOVERED_INVITE_ADDRS {
+                            return Ok(found);
+                        }
                     }
                 }
                 if !found.is_empty() {
