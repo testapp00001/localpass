@@ -316,27 +316,30 @@ impl FileSecretStore {
 
 impl DeviceSecretStore for FileSecretStore {
     fn load_or_create(&self) -> Result<Key32> {
-        match std::fs::read(&self.path) {
-            Ok(blob) => {
-                let plain = Zeroizing::new(self.protector.unprotect(DEVICE_SECRET_PURPOSE, &blob)?);
-                Key32::from_slice(&plain)
-                    .map_err(|_| EngineError::Secret("device secret file is corrupt".into()))
-            }
+        let blob = match lp_files::read_secret(&self.path) {
+            Ok(blob) => Zeroizing::new(blob),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let key = Key32::random()?;
-                let blob = self
-                    .protector
-                    .protect(DEVICE_SECRET_PURPOSE, key.as_bytes())?;
+                let blob = Zeroizing::new(
+                    self.protector
+                        .protect(DEVICE_SECRET_PURPOSE, key.as_bytes())?,
+                );
                 if let Some(dir) = self.path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                let tmp = self.path.with_extension("tmp");
-                std::fs::write(&tmp, blob)?;
-                std::fs::rename(&tmp, &self.path)?;
-                Ok(key)
+                match lp_files::write_new(&self.path, &blob) {
+                    Ok(()) => return Ok(key),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Zeroizing::new(lp_files::read_secret(&self.path)?)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => return Err(e.into()),
+        };
+        let plain = Zeroizing::new(self.protector.unprotect(DEVICE_SECRET_PURPOSE, &blob)?);
+        Key32::from_slice(&plain)
+            .map_err(|_| EngineError::Secret("device secret file is corrupt".into()))
     }
 
     fn delete(&self) -> Result<()> {

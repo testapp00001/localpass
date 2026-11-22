@@ -479,6 +479,27 @@ async fn import_export_and_backup_round_trip() {
     assert!(json.contains("\"encrypted\": false") && json.contains("jira-pw"));
 }
 
+#[test]
+fn a_rejected_import_does_not_commit_earlier_items_or_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    e.create_vault("first master pw", "Laptop").unwrap();
+    let csv = format!(
+        "folder,name,username,password,note\nWork,First,me,pw,ok\nWork,Second,me,pw,{}\n",
+        "x".repeat(lp_core::model::MAX_DATA_OP_LEN)
+    );
+    let err = e
+        .import_file(csv.as_bytes(), None, None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("item is too large"), "{err}");
+    assert!(e.folders().unwrap().is_empty());
+    assert!(titles(&e).is_empty());
+    e.lock();
+    e.unlock("first master pw").unwrap();
+    assert!(e.folders().unwrap().is_empty());
+    assert!(titles(&e).is_empty());
+}
+
 /// UI threads (Tauri commands, the Android bridge) call the engine from outside any async
 /// runtime. A local write must still wake the sync service instead of panicking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -62,11 +62,38 @@ pub enum ImportError {
     Keepass(String),
     #[error("wrong KeePass password or key file")]
     WrongKey,
+    #[error("Import limit exceeded: {0}")]
+    Limit(&'static str),
     #[error("{0}")]
     Unsupported(String),
 }
 
 pub type Result<T, E = ImportError> = std::result::Result<T, E>;
+
+pub const MAX_INPUT_BYTES: usize = keepass::MAX_DATABASE_BYTES;
+const MAX_RECORDS: usize = 100_000;
+const MAX_FOLDER_BYTES: usize = MAX_INPUT_BYTES;
+
+fn check_input(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ImportError::Limit("input exceeds 64 MiB"));
+    }
+    Ok(())
+}
+
+fn check_records(count: usize) -> Result<()> {
+    if count > MAX_RECORDS {
+        return Err(ImportError::Limit("more than 100,000 records"));
+    }
+    Ok(())
+}
+
+fn account_folder(remaining: &mut usize, len: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(len)
+        .ok_or(ImportError::Limit("expanded folder paths exceed 64 MiB"))?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -107,6 +134,7 @@ pub fn parse(
     password: Option<&str>,
     keyfile: Option<&[u8]>,
 ) -> Result<(Format, Parsed)> {
+    check_input(bytes)?;
     let format = detect(bytes).ok_or_else(|| {
         ImportError::Unsupported(
             "unrecognized file: expected a Bitwarden .json, a .csv or a KeePass .kdbx".into(),

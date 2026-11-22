@@ -422,6 +422,10 @@ notification.
   0.3.0 and earlier still restore, but they only ever held the current values
   of the items outside the trash, so that history cannot be reconstructed from
   them.
+- LocalPass creates exports, backups and device-key files with permissions for
+  the current user. Choose a destination on a filesystem that supports private
+  permissions. Use its direct path if the selected path contains a symbolic link
+  or a Windows junction.
 - A thief who knows a device's master password can act as that device until
   you remove it (Devices → Remove). Other devices learn about the removal the
   next time they sync. Removing a device doesn't rotate the vault keys yet.
@@ -461,10 +465,13 @@ notification.
   can keep one pairing attempt waiting for up to about 15 seconds at a time. That
   is a nuisance, not a way around the code (see Pairing above). If pairing hangs,
   cancel and try again, or pair over a phone hotspot.
-- Import only files you trust. A KeePass `.kdbx` file states how much
-  key-derivation work opening it needs, and LocalPass does not cap that yet, so a
-  hostile file can make an import run for a very long time or use a lot of
-  memory. If an import hangs, close LocalPass and do not open that file again.
+- External imports and KeePass key files are limited to 64 MiB each. KeePass
+  databases can expand to at most 256 MiB, including compressed attachments.
+  LocalPass allows up to 256 MiB of Argon2 memory, 10 Argon2 iterations, 8 Argon2
+  lanes or 10 million AES-KDF rounds. Imports also have limits on nesting,
+  record counts and expanded folder paths. A rejected import leaves your vault
+  unchanged. Only LocalPass encrypted backups can restore passkeys. The import
+  report lists unsupported data found in the file.
 - Matching logins to websites uses the registrable domain: a login saved for
   `example.com` is also offered on `login.example.com` and `shop.example.com`,
   never on `example.org` or `example.com.evil.test`. The match is https only

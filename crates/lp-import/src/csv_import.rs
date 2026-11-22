@@ -60,15 +60,15 @@ fn find(headers: &[String], names: &[&str]) -> Option<usize> {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Parsed> {
+    crate::check_input(bytes)?;
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(strip_bom(bytes));
-    let headers: Vec<String> = reader
+    let header = reader
         .headers()
-        .map_err(|e| ImportError::Csv(e.to_string()))?
-        .iter()
-        .map(|h| h.trim().to_lowercase())
-        .collect();
+        .map_err(|e| ImportError::Csv(e.to_string()))?;
+    crate::check_records(header.len())?;
+    let headers: Vec<String> = header.iter().map(|h| h.trim().to_lowercase()).collect();
     let cols = Columns {
         title: find(&headers, TITLE),
         url: find(&headers, URL),
@@ -90,6 +90,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed> {
 
     let mut parsed = Parsed::default();
     for (n, record) in reader.records().enumerate() {
+        crate::check_records(n + 1)?;
         let record = match record {
             Ok(r) => r,
             Err(e) => {
@@ -97,6 +98,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed> {
                 continue;
             }
         };
+        crate::check_records(record.len())?;
         let get = |c: Option<usize>| {
             c.and_then(|i| record.get(i))
                 .map(str::trim)

@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use lp_core::passgen::PasswordOptions;
+use lp_engine::import_export::{read_import_file, read_import_keyfile};
 use lp_engine::{
     Engine, EngineConfig, EngineEvent, FileSecretStore, ItemInput, ItemQuery, VaultStatus,
 };
@@ -804,8 +805,8 @@ async fn main() -> Result<()> {
         } => {
             unlock(&cli, &engine)?;
             let bytes =
-                std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-            let keyfile = keyfile.as_ref().map(std::fs::read).transpose()?;
+                read_import_file(file).with_context(|| format!("reading {}", file.display()))?;
+            let keyfile = keyfile.as_ref().map(read_import_keyfile).transpose()?;
             let needs_pw = bytes.starts_with(b"LPBACKUP") || lp_import_kind(&bytes) == Some("kdbx");
             let file_pw = match (file_password_env, needs_pw) {
                 (Some(var), _) => Some(Zeroizing::new(
@@ -819,7 +820,7 @@ async fn main() -> Result<()> {
             let r = engine.import_file(
                 &bytes,
                 file_pw.as_deref().map(|s| s.as_str()),
-                keyfile.as_deref(),
+                keyfile.as_ref().map(|k| k.as_slice()),
                 true,
             )?;
             println!(
@@ -841,7 +842,8 @@ async fn main() -> Result<()> {
         } => {
             unlock(&cli, &engine)?;
             if *plain {
-                std::fs::write(file, engine.export_json()?)?;
+                let json = Zeroizing::new(engine.export_json()?);
+                lp_files::write(file, json.as_bytes())?;
                 println!(
                     "wrote UNENCRYPTED export to {} — keep it safe and delete it when done",
                     file.display()
@@ -859,7 +861,7 @@ async fn main() -> Result<()> {
                     ),
                     None => Zeroizing::new(rpassword::prompt_password("Backup password: ")?),
                 };
-                std::fs::write(file, engine.export_backup(&pw)?)?;
+                lp_files::write(file, &engine.export_backup(&pw)?)?;
                 println!("wrote encrypted backup to {}", file.display());
             }
         }

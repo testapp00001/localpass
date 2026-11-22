@@ -1,0 +1,19 @@
+[package]
+name = "lp-files"
+description = "Private, atomic file I/O for LocalPass secrets and exports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+tempfile.workspace = true

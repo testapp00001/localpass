@@ -102,7 +102,7 @@ impl Store {
 
     /// The saved pairing, `None` if this provider never paired (or was unpaired).
     pub fn load_credentials(&self) -> Result<Option<Credentials>, StoreError> {
-        let blob = match std::fs::read(self.credentials_path()) {
+        let blob = match lp_files::read_secret(&self.credentials_path()) {
             Ok(blob) => blob,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -116,10 +116,7 @@ impl Store {
         std::fs::create_dir_all(&self.dir)?;
         let plain = encode(credentials)?;
         let blob = protect(CLIENT_PURPOSE, &plain).map_err(StoreError::Dpapi)?;
-        let target = self.credentials_path();
-        let tmp = target.with_extension("tmp");
-        std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, &target)?;
+        lp_files::write(&self.credentials_path(), &blob)?;
         Ok(())
     }
 

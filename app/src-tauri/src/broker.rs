@@ -41,34 +41,10 @@ pub struct ClientFile {
 
 type WriteFile = dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync;
 
-/// Replaces `path` with `bytes` as one step: a temporary file in the same folder is written and
-/// flushed to disk, then renamed over the old file. On any error the old file is untouched.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        // The rename itself reaches the disk with the folder (best effort).
-        #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
 impl ClientFile {
     pub fn load(path: PathBuf, protector: Arc<dyn LocalProtect>) -> Self {
         let mut unreadable = false;
-        let clients = match std::fs::read(&path) {
+        let clients = match lp_files::read_secret(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {
                 warn!(error = %e, "could not read the paired clients; starting empty");
@@ -98,7 +74,7 @@ impl ClientFile {
             protector,
             clients: Mutex::new(clients),
             unreadable: AtomicBool::new(unreadable),
-            write: Box::new(write_atomically),
+            write: Box::new(lp_files::write),
         }
     }
 
@@ -117,10 +93,11 @@ impl ClientFile {
             .protector
             .protect(CLIENTS_PURPOSE, &plain)
             .map_err(io::Error::other)?;
-        if self.unreadable.load(Ordering::SeqCst) {
-            // A file we could not read is about to be replaced (the next pairing). A later start, or a
-            // person, may still be able to use it, so keep the bytes.
-            let _ = std::fs::copy(&self.path, self.path.with_extension("unreadable"));
+        // Keep the old bytes before replacing a file we could not interpret (the next pairing).
+        if self.unreadable.load(Ordering::SeqCst)
+            && let Ok(bytes) = lp_files::read_secret(&self.path)
+        {
+            let _ = lp_files::write(&self.path.with_extension("unreadable"), &bytes);
         }
         (self.write)(&self.path, &blob)?;
         self.unreadable.store(false, Ordering::SeqCst);
@@ -1037,7 +1014,7 @@ mod tests {
                 if failing.load(Ordering::SeqCst) {
                     return Err(io::Error::other("disk full"));
                 }
-                write_atomically(path, bytes)
+                lp_files::write(path, bytes)
             })
         };
         let file = ClientFile::load(path.clone(), protector.clone()).with_writer(writer);

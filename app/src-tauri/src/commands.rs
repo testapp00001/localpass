@@ -358,7 +358,11 @@ pub async fn quick_unlock_enable(app: AppHandle, state: State<'_, AppState>) -> 
             let blob = app
                 .state::<crate::mobile::MobileBridge<tauri::Wry>>()
                 .biometric_enroll(b64.to_string())?;
-            std::fs::write(&path, blob).map_err(err)?;
+            // filesDir is assigned by Android and can include a system-owned alias.
+            let parent = path.parent().expect("biometric blob has a parent");
+            let dir = std::fs::canonicalize(parent).map_err(err)?;
+            let name = path.file_name().expect("biometric blob has a filename");
+            lp_files::write(&dir.join(name), blob.as_bytes()).map_err(err)?;
             engine.quick_unlock_enable(&key).map_err(err)
         })
         .await
@@ -665,13 +669,16 @@ pub async fn import_file(
     let engine = state.engine.clone();
     let password = password.map(Zeroizing::new);
     blocking(move || {
-        let bytes = Zeroizing::new(std::fs::read(&path).map_err(err)?);
-        let keyfile = keyfile.map(std::fs::read).transpose().map_err(err)?;
+        let bytes = lp_engine::import_export::read_import_file(&path).map_err(err)?;
+        let keyfile = keyfile
+            .map(lp_engine::import_export::read_import_keyfile)
+            .transpose()
+            .map_err(err)?;
         engine
             .import_file(
                 &bytes,
                 password.as_ref().map(|p| p.as_str()),
-                keyfile.as_deref(),
+                keyfile.as_ref().map(|k| k.as_slice()),
                 true,
             )
             .map_err(err)
@@ -689,7 +696,7 @@ pub async fn export_backup(
     let password = Zeroizing::new(password);
     blocking(move || {
         let bytes = engine.export_backup(&password).map_err(err)?;
-        std::fs::write(&path, bytes).map_err(err)
+        lp_files::write(path.as_ref(), &bytes).map_err(err)
     })
     .await
 }
@@ -697,7 +704,7 @@ pub async fn export_backup(
 #[tauri::command]
 pub fn export_json(state: State<'_, AppState>, path: String) -> CmdResult<usize> {
     let json = Zeroizing::new(state.engine.export_json().map_err(err)?);
-    std::fs::write(&path, json.as_bytes()).map_err(err)?;
+    lp_files::write(path.as_ref(), json.as_bytes()).map_err(err)?;
     // Passkeys stay out of a plain file; the screen tells the user how many.
     state
         .engine

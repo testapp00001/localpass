@@ -23,6 +23,21 @@ use zeroize::Zeroizing;
 use crate::{EngineError, Result};
 
 const MAGIC: &[u8; 8] = b"LPBACKUP";
+const MAX_LEGACY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const PREFIX_LEN: usize = MAGIC.len() + 1;
+const MAX_OVERHEAD: usize =
+    MAGIC.len() + 3 + u16::MAX as usize + crypto::NONCE_LEN + crypto::TAG_LEN;
+
+pub(crate) fn file_size_limit(prefix: &[u8]) -> Option<usize> {
+    if !is_backup(prefix) {
+        return None;
+    }
+    let max_plain = match prefix.get(MAGIC.len()) {
+        Some(&VERSION_JSON) => MAX_LEGACY_BYTES,
+        _ => MAX_SNAPSHOT_BYTES,
+    };
+    Some(MAX_OVERHEAD + max_plain)
+}
 /// Bitwarden-compatible JSON (read only).
 pub const VERSION_JSON: u8 = 1;
 /// A vault snapshot.
@@ -101,9 +116,12 @@ pub fn open_versioned(bytes: &[u8], password: &str) -> Result<(u8, Zeroizing<Vec
     if bytes.len() < body_at {
         return Err(bad());
     }
-    if version == VERSION_SNAPSHOT
-        && bytes.len() - body_at > crypto::NONCE_LEN + crypto::TAG_LEN + MAX_SNAPSHOT_BYTES
-    {
+    let max_plain = if version == VERSION_SNAPSHOT {
+        MAX_SNAPSHOT_BYTES
+    } else {
+        MAX_LEGACY_BYTES
+    };
+    if bytes.len() - body_at > crypto::NONCE_LEN + crypto::TAG_LEN + max_plain {
         return Err(EngineError::Invalid(
             "this backup is larger than LocalPass accepts".into(),
         ));

@@ -1,6 +1,10 @@
 [workspace]
 members = ["crates/*", "app/src-tauri"]
+exclude = ["vendor/keepass-0.15.2"]
 resolver = "3"
+
+[patch.crates-io]
+keepass = { path = "vendor/keepass-0.15.2" }
 
 [workspace.package]
 version = "0.3.0"
@@ -61,6 +65,7 @@ rpassword = "7"
 
 # Platform
 libc = "0.2"
+rustix = "1.1"
 # The desktop keyring on Linux (GNOME Keyring, KWallet); pure Rust, blocking API used on a thread of its own
 secret-service = { version = "5.2", default-features = false, features = ["rt-async-io-crypto-rust"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
@@ -79,6 +84,7 @@ lp-core = { path = "crates/lp-core" }
 lp-store = { path = "crates/lp-store" }
 lp-sync = { path = "crates/lp-sync" }
 lp-engine = { path = "crates/lp-engine" }
+lp-files = { path = "crates/lp-files" }
 lp-import = { path = "crates/lp-import" }
 # Default features off: the Windows passkey provider takes only `client`; the app asks for `server` + `client`.
 lp-broker = { path = "crates/lp-broker", default-features = false }

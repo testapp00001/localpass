@@ -2962,8 +2962,6 @@ dependencies = [
 [[package]]
 name = "keepass"
 version = "0.15.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83630a8882d1f2a8c03ee00911b67904c1b878daf1d51efe3fed133d20fc9b87"
 dependencies = [
  "aes 0.9.3",
  "base64 0.23.1",
@@ -3102,6 +3100,7 @@ dependencies = [
  "lp-broker",
  "lp-core",
  "lp-engine",
+ "lp-files",
  "lp-sync",
  "qrcode",
  "rqrr",
@@ -3167,6 +3166,7 @@ dependencies = [
  "clap",
  "lp-core",
  "lp-engine",
+ "lp-files",
  "lp-sync",
  "rpassword",
  "tokio",
@@ -3210,6 +3210,7 @@ version = "0.3.0"
 dependencies = [
  "data-encoding",
  "lp-core",
+ "lp-files",
  "lp-import",
  "lp-store",
  "lp-sync",
@@ -3226,6 +3227,16 @@ dependencies = [
  "tracing-subscriber",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "lp-files"
+version = "0.3.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3283,6 +3294,7 @@ dependencies = [
  "data-encoding",
  "lp-broker",
  "lp-core",
+ "lp-files",
  "p256",
  "proptest",
  "serde_json",

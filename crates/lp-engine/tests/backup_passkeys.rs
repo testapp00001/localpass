@@ -129,8 +129,7 @@ fn an_encrypted_backup_restores_passkeys_that_still_sign() {
 }
 
 /// The JSON a version 1 backup (0.3.0 and earlier) carried: the Bitwarden-compatible export of the
-/// live items, passkeys as custom fields. Backups are snapshots since Phase 9.2, but such files
-/// and plain JSON with these fields still import.
+/// live items, passkeys as custom fields. A legacy backup must authenticate before they are read.
 fn backup_json(e: &Engine) -> serde_json::Value {
     let items = e.export_items(true).unwrap();
     serde_json::from_str(&lp_import::bitwarden::to_json(&items)).unwrap()
@@ -229,8 +228,14 @@ fn a_damaged_passkey_in_a_file_is_skipped_with_a_warning_not_turned_into_a_login
     }
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
+    let encrypted = lp_engine::backup::seal(
+        &value.to_string(),
+        "backup password",
+        KdfParams::insecure_for_tests(),
+    )
+    .unwrap();
     let report = b
-        .import_file(value.to_string().as_bytes(), None, None, true)
+        .import_file(&encrypted, Some("backup password"), None, true)
         .unwrap();
     assert_eq!(report.imported, 1, "only the shop login: {report:?}");
     assert!(
@@ -245,6 +250,22 @@ fn a_damaged_passkey_in_a_file_is_skipped_with_a_warning_not_turned_into_a_login
             .iter()
             .all(|i| i.title != "Example"),
         "no stub login named for the site"
+    );
+}
+
+#[test]
+fn plain_json_cannot_restore_reserved_passkeys() {
+    let (_dir, a, _created) = vault_with_passkeys();
+    let encoded = backup_json(&a).to_string();
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = unlocked(dir_b.path());
+    let report = b.import_file(encoded.as_bytes(), None, None, true).unwrap();
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert!(report.warnings.iter().any(|w| w.contains("passkey")));
+    assert!(b.passkey_list_all().unwrap().is_empty());
+    assert_eq!(
+        b.list_items(&ItemQuery::default()).unwrap()[0].title,
+        "Shop"
     );
 }
 
