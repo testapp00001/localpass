@@ -571,7 +571,7 @@ pub fn run() {
                     ));
                 Engine::open(config, secrets)?
             };
-            info!(data_dir = %dir.display(), status = ?engine.status(), "LocalPass starting");
+            info!(status = ?engine.status(), "LocalPass starting");
             let loaded = settings::load(&dir);
             #[cfg(target_os = "android")]
             android::set_lock_when_away(loaded.auto_lock_minutes != 0);

@@ -875,12 +875,7 @@ fn the_app_path_is_left_alone_for_a_development_copy_and_when_never_set_up() {
 fn the_cache_sync_runs_only_when_registered_enabled_and_paired() {
     let layout = layout();
     let fake = Fake::ready();
-    assert_eq!(
-        flows::sync_cache(&fake.ctx(&layout)),
-        Ok(CacheSync::Done(
-            "cache synced: 1 added, 0 removed, 2 unchanged, 0 failed".into()
-        ))
-    );
+    assert_eq!(flows::sync_cache(&fake.ctx(&layout)), Ok(CacheSync::Done));
     assert!(fake.position("alias:status") < fake.position("alias:sync-cache"));
 
     let mut fake = Fake::ready();

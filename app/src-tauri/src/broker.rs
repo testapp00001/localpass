@@ -47,22 +47,22 @@ impl ClientFile {
         let clients = match lp_files::read_secret(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {
-                warn!(error = %e, "could not read the paired clients; starting empty");
+                warn!(kind = ?e.kind(), "could not read the paired clients; starting empty");
                 unreadable = true;
                 BTreeMap::new()
             }
             Ok(blob) => {
                 let list = protector
                     .unprotect(CLIENTS_PURPOSE, &blob)
-                    .map_err(|e| e.to_string())
+                    .map_err(|_| "could not decrypt the paired clients")
                     .and_then(|plain| {
                         serde_json::from_slice::<Vec<ClientRecord>>(&plain)
-                            .map_err(|e| e.to_string())
+                            .map_err(|_| "could not parse the paired clients")
                     });
                 match list {
                     Ok(list) => list.into_iter().map(|c| (c.id.clone(), c)).collect(),
                     Err(e) => {
-                        warn!(error = %e, "could not read the paired clients; starting empty");
+                        warn!(error = e, "starting with no paired clients");
                         unreadable = true;
                         BTreeMap::new()
                     }
@@ -634,9 +634,10 @@ impl Host for AppHost {
     }
 
     fn verify_user<'a>(&'a self, check: &'a UserCheck, reason: &'a str) -> BoxFuture<'a, bool> {
+        #[cfg(windows)]
+        let _ = reason;
         Box::pin(async move {
-            // The reason can name a login and a site: debug level only (L-7, L-9).
-            debug!(reason, request = check.request, "asking the user to verify");
+            debug!(action = ?check.action, request = check.request, "asking the user to verify");
             #[cfg(windows)]
             {
                 // Windows Hello's key-signing API has no text field for what the check is about:
@@ -888,7 +889,7 @@ fn forget(store: &dyn ClientStore, id: &str, revoke: impl FnOnce(&str)) -> io::R
     let removed = store.remove(id);
     revoke(id);
     if let Err(e) = &removed {
-        warn!(error = %e, "could not save that a browser or provider was forgotten");
+        warn!(kind = ?e.kind(), "could not save that a browser or provider was forgotten");
     }
     removed
 }

@@ -2,8 +2,8 @@
 //! (DebugView), and standard output in the command-line modes.
 //!
 //! Every line has the time, process id, thread id and the package family name, so a COM-started server
-//! can be told apart from a `status` run. Nothing secret is ever logged: the pairing secret and request
-//! bodies stay out; credential ids are shortened with [`short_id`]; user names and ids are not logged.
+//! can be told apart from a `status` run. Passkey operations log the operation, transaction ID and
+//! outcome code. Keep request bodies, relying-party IDs and credential or user details out of the log.
 //!
 //! Nothing is written until [`init`] is called (the binary does; tests do not, so they never touch the
 //! real log).
@@ -112,22 +112,9 @@ pub fn hr(h: HRESULT) -> String {
     format!("0x{:08X}", h.0 as u32)
 }
 
-/// The first 4 bytes of a credential id in hex, enough to correlate log lines without recording the id.
-pub fn short_id(id: &[u8]) -> String {
-    let head: String = id.iter().take(4).map(|b| format!("{b:02x}")).collect();
-    format!("{head}..({}b)", id.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn credential_ids_are_shortened() {
-        assert_eq!(short_id(&[0xAB; 32]), "abababab..(32b)");
-        assert_eq!(short_id(&[1]), "01..(1b)");
-        assert_eq!(short_id(&[]), "..(0b)");
-    }
 
     #[test]
     fn hresults_print_as_hex() {

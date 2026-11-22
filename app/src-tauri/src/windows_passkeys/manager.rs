@@ -200,7 +200,7 @@ pub fn start(app: &AppHandle, engine: Engine) {
                 info!("windows passkeys: updated the app path for the passkey provider")
             }
             Ok(Refresh::Unchanged | Refresh::NotOurs) => {}
-            Err(why) => warn!(%why, "windows passkeys: could not refresh the app path"),
+            Err(_) => warn!("windows passkeys: could not refresh the app path"),
         }
     });
     sync::spawn(manager.clone(), engine, manager.nudge.clone());

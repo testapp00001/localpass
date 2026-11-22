@@ -81,10 +81,7 @@ impl CacheSink for OsCacheSink {
             clsid: self.clsid,
         };
         match cache::add_one(&cache, row) {
-            Ok(()) => plog!(
-                "credential cache: added {}",
-                crate::log::short_id(&row.credential_id)
-            ),
+            Ok(()) => plog!("credential cache: added a credential"),
             Err(code) => plog!("credential cache: add failed hr={}", hr(code)),
         }
     }

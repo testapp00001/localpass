@@ -114,9 +114,9 @@ pub fn spawn(manager: Arc<Manager>, engine: Engine, nudge: Nudge) {
                         let manager = manager.clone();
                         let result = tauri::async_runtime::spawn_blocking(move || manager.with_ctx(run_once)).await;
                         match result {
-                            Ok(Ok(CacheSync::Done(summary))) => info!(%summary, "windows passkeys: credential cache synced"),
+                            Ok(Ok(CacheSync::Done)) => info!("windows passkeys: credential cache synced"),
                             Ok(Ok(CacheSync::Skipped(why))) => debug!(why, "windows passkeys: credential cache not synced"),
-                            Ok(Err(why)) => warn!(%why, "windows passkeys: credential cache sync failed"),
+                            Ok(Err(_)) => warn!("windows passkeys: credential cache sync failed"),
                             Err(e) => warn!(error = %e, "windows passkeys: credential cache sync task failed"),
                         }
                     } else {

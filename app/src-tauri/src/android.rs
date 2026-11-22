@@ -193,12 +193,12 @@ fn run_sync_once(dir: PathBuf, secret: Key32, timeout: Duration) -> String {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => return format!("no runtime: {e}"),
+        Err(_) => return "could not start the sync runtime".to_string(),
     };
     runtime.block_on(async move {
         let engine = match open_engine(&dir, secret) {
             Ok(e) => e,
-            Err(e) => return format!("could not open vault: {e}"),
+            Err(_) => return "could not open vault".to_string(),
         };
         if engine.status() == lp_engine::VaultStatus::NoVault {
             return "no vault yet".to_string();
@@ -224,7 +224,7 @@ fn run_sync_once(dir: PathBuf, secret: Key32, timeout: Duration) -> String {
             Ok(Err(lp_engine::EngineError::SyncStillRunning)) => {
                 "sync off: another sync is finishing".to_string()
             }
-            Ok(Err(e)) => format!("sync failed: {e}"),
+            Ok(Err(_)) => "sync failed".to_string(),
             Err(_) => "timed out".to_string(),
         }
     })

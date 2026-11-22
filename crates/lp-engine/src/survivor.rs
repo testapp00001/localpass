@@ -628,7 +628,7 @@ impl Engine {
                     break;
                 }
                 Err(e) => {
-                    warn!(%addr, error = %e, "survivor's first sync attempt failed");
+                    warn!("survivor's first sync attempt failed");
                     synced = Err(e.into());
                 }
             }

@@ -570,7 +570,7 @@ impl Engine {
             None,
         )?;
         self.write_device_meta(device_name)?;
-        info!(device = %me.fingerprint(), "vault created");
+        info!("vault created");
         Ok(())
     }
 
@@ -1608,7 +1608,7 @@ impl Engine {
         .await
         .map_err(|e| EngineError::Invalid(e.to_string()))??;
         self.write_device_meta(device_name)?;
-        info!(inviter = %accept.inviter.fingerprint(), "joined vault");
+        info!("joined vault");
 
         self.start_sync().await?;
         let mut synced = false;
@@ -1618,7 +1618,7 @@ impl Engine {
                     synced = true;
                     break;
                 }
-                Err(e) => warn!(%addr, error = %e, "first sync attempt failed"),
+                Err(_) => warn!("first sync attempt failed"),
             }
         }
         if !synced {

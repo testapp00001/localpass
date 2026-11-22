@@ -674,7 +674,7 @@ impl<H: Host> Broker<H> {
             let read = tokio::select! {
                 read = read_message_timed(&mut reader, IDLE_TIMEOUT, HANDSHAKE_STEP) => read,
                 () = self.wait_revoked(&mut revoked, &client) => {
-                    info!(client = %client.id, "closing a broker connection (client removed or all closed)");
+                    info!("closing a broker connection (client removed or all closed)");
                     break;
                 }
             };
@@ -824,7 +824,7 @@ impl<H: Host> Broker<H> {
             return None;
         }
         if self.backing_off(&id) {
-            debug!(client = %id, "a broker client failed too often; it has to wait");
+            debug!("a broker client failed too often; it has to wait");
             let _ = send_plain(
                 writer,
                 &ServerMessage::Error {
@@ -843,14 +843,14 @@ impl<H: Host> Broker<H> {
         // A hello that names another kind than the one this client was paired as is not this
         // client: the same refusal as a wrong secret (and counted the same way).
         if record.kind != kind {
-            warn!(client = %record.id, "broker client named another kind than it was paired as");
+            warn!("broker client named another kind than it was paired as");
             self.note_failure(&record.id);
             let _ = send_plain(writer, &ServerMessage::AuthFailed).await;
             return None;
         }
         let mut hs = psk_handshake(false, kind, &record.id, &record.secret).ok()?;
         if read_handshake_frame(&mut hs, first_message).is_err() {
-            warn!(client = %record.id, "broker client failed authentication");
+            warn!("broker client failed authentication");
             self.note_failure(&record.id);
             let _ = send_plain(writer, &ServerMessage::AuthFailed).await;
             return None;
@@ -988,7 +988,7 @@ impl<H: Host> Broker<H> {
             last_used_ms: now,
         };
         self.host.clients().insert(record.clone()).ok()?;
-        info!(client = %record.id, name = %record.name, "paired a new broker client");
+        info!(kind = ?record.kind, "paired a new broker client");
         let secret = Zeroizing::new(b64u::encode(&record.secret));
         send_sealed(
             writer,

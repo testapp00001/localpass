@@ -59,10 +59,6 @@ mod imp {
             return ExitCode::SUCCESS;
         }
         log::init(&data_dir(), false);
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        plog!("start mode={mode} exe={exe}");
         // SAFETY: COM initialisation for the process, multithreaded as the plugin interface needs.
         let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         plog!("CoInitializeEx(MTA) hr={}", hr(init));
@@ -92,11 +88,11 @@ mod imp {
     /// bring its credential cache up to date. It never starts the app and never prompts.
     fn sync_at_start() {
         match com::provider() {
-            Ok(provider) => {
-                let outcome = provider.sync_cache();
-                plog!("cache sync at start: {outcome:?}");
-            }
-            Err(why) => plog!("cache sync at start: provider unavailable: {why}"),
+            Ok(provider) => match provider.sync_cache() {
+                SyncOutcome::Done { failed, .. } => plog!("cache sync at start: {failed} failed"),
+                SyncOutcome::Skipped(_) => plog!("cache sync at start: skipped"),
+            },
+            Err(_) => plog!("cache sync at start: provider unavailable"),
         }
     }
 
@@ -384,7 +380,7 @@ mod imp {
     }
 
     fn fail(message: &str) -> ExitCode {
-        plog!("error: {message}");
+        plog!("command failed");
         println!("error: {message}");
         ExitCode::FAILURE
     }

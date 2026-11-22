@@ -274,8 +274,8 @@ impl SyncService {
         let discovery = if config.mdns {
             match Discovery::start() {
                 Ok(d) => Some(d),
-                Err(e) => {
-                    warn!(error = %e, "mDNS unavailable; only known and manual addresses will be used");
+                Err(_) => {
+                    warn!("mDNS unavailable; only known and manual addresses will be used");
                     None
                 }
             }
@@ -327,7 +327,7 @@ impl SyncService {
             inner.advertise();
             match d.browse(SYNC_SERVICE) {
                 Ok(rx) => tasks.push(tokio::spawn(mdns_loop(inner.clone(), rx))),
-                Err(e) => warn!(error = %e, "mDNS browse failed"),
+                Err(_) => warn!("mDNS browse failed"),
             }
         }
         info!(port, "sync service listening");
@@ -458,9 +458,9 @@ impl SyncService {
     /// Opens an invite for `code` (see [`pairing`]). Replaces any open invite.
     pub fn start_invite(&self, code: String, handler: Arc<dyn InviteHandler>) -> Result<()> {
         if let Some(d) = &self.inner.discovery
-            && let Err(e) = d.advertise_pairing(self.inner.port)
+            && d.advertise_pairing(self.inner.port).is_err()
         {
-            warn!(error = %e, "could not advertise the invite; joiner must use the address or QR code");
+            warn!("could not advertise the invite; joiner must use the address or QR code");
         }
         self.inner.state.lock().expect("state").invite = Some(Invite {
             code,
@@ -617,12 +617,12 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                     // A refused connection is told so (best effort), so the dialer does not
                     // take the closed socket for a version mismatch.
                     let Some(slot) = inner.inbound_by_ip.take(remote.ip()) else {
-                        debug!(%remote, "too many inbound sessions from this address; dropping");
+                        debug!("too many inbound sessions from one address; dropping");
                         let _ = stream.try_write(PREAMBLE_BUSY);
                         continue;
                     };
                     let Ok(permit) = inner.inbound.clone().try_acquire_owned() else {
-                        debug!(%remote, "too many inbound sessions; dropping");
+                        debug!("too many inbound sessions; dropping");
                         let _ = stream.try_write(PREAMBLE_BUSY);
                         continue;
                     };
@@ -753,7 +753,7 @@ impl Inner {
         let dt = device_tag(&self.keys.nk, &self.replica.me(), epoch);
         match d.advertise_sync(self.port, &vt, &dt) {
             Ok(()) => self.state.lock().expect("state").epoch = epoch,
-            Err(e) => warn!(error = %e, "mDNS advertise failed"),
+            Err(_) => warn!("mDNS advertise failed"),
         }
     }
 
@@ -808,7 +808,7 @@ impl Inner {
             news
         };
         if news {
-            debug!(?device, addrs = ?f.addrs, "peer discovered");
+            debug!("peer discovered");
             self.emit(SyncEvent::PeerDiscovered {
                 device,
                 addrs: f.addrs,
@@ -848,7 +848,7 @@ impl Inner {
             (changed, epoch_stale, expired, addrbook_due)
         };
         if changed {
-            info!(?ips, "network changed");
+            info!("network changed");
             self.emit(SyncEvent::NetworkChanged { ips });
         }
         if epoch_stale || changed {
@@ -1012,7 +1012,7 @@ impl Inner {
         let kind = match answer_preamble(&mut stream, &pre).await {
             Ok(kind) => kind,
             Err(e) => {
-                debug!(%remote, error = %e, "could not answer the preamble");
+                debug!(error = %e, "could not answer the preamble");
                 return;
             }
         };
@@ -1026,14 +1026,10 @@ impl Inner {
             }
             Inbound::Pair => self.handle_pairing(stream).await,
             Inbound::Legacy => {
-                info!(
-                    %remote,
-                    preamble = %String::from_utf8_lossy(&pre),
-                    "refused a peer that runs an older LocalPass (protocol 1); update it"
-                );
+                info!("refused a peer that runs an older LocalPass (protocol 1); update it");
             }
             Inbound::Unknown => {
-                info!(%remote, "refused a connection with an unknown LocalPass protocol version");
+                info!("refused a connection with an unknown LocalPass protocol version");
             }
         }
     }
@@ -1104,16 +1100,16 @@ impl Inner {
                     self.wake.notify_one();
                 }
                 for op in &out.forks {
-                    warn!(?op, "fork detected");
+                    warn!("fork detected");
                     self.emit(SyncEvent::ForkDetected {
                         op: *op,
                         reported_by: peer,
                     });
                 }
                 if out.clock_skew_ms.abs() > SKEW_WARN_MS {
-                    warn!(?peer, skew_ms = out.clock_skew_ms, "peer clock differs");
+                    warn!(skew_ms = out.clock_skew_ms, "peer clock differs");
                 }
-                info!(?peer, %addr, received = out.received, sent = out.sent, "sync completed");
+                info!(received = out.received, sent = out.sent, "sync completed");
                 self.emit(SyncEvent::SyncCompleted {
                     peer,
                     addr,
@@ -1149,7 +1145,7 @@ impl Inner {
                         .store()
                         .peer_sync_result(&d, Some(&msg), now_ms());
                 }
-                debug!(%addr, error = %msg, "sync failed");
+                debug!("sync failed");
                 self.emit(SyncEvent::SyncFailed {
                     addr,
                     device,
@@ -1195,7 +1191,7 @@ impl Inner {
         match pairing::run_inviter(stream, &params).await {
             Ok(device) => {
                 self.close_invite();
-                info!(?device, "device joined");
+                info!("device joined");
                 self.emit(SyncEvent::InviteFinished {
                     device: Some(device),
                     error: None,
@@ -1233,8 +1229,8 @@ impl Inner {
                     error: Some("declined".into()),
                 });
             }
-            Err(InviteFailure::Other(e)) => {
-                debug!(error = %e, "pairing attempt failed");
+            Err(InviteFailure::Other(_)) => {
+                debug!("pairing attempt failed");
             }
         }
     }

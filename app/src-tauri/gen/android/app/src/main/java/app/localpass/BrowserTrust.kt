@@ -104,7 +104,7 @@ internal object BrowserTrust {
             // Not installed, not visible, or the list is unreadable: no trust.
             false
         }
-        if (!trusted) Log.i(TAG, "not a trusted browser: $packageName")
+        if (!trusted) Log.i(TAG, "not a trusted browser")
         return trusted
     }
 
