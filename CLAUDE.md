@@ -6,7 +6,7 @@ LocalPass is a fully local password manager. The vault lives only on the user's 
 
 ## Current work
 
-**Phase 9 is the active approved work.** Start at “Resume here” in `docs/handoff-phase9.md` and use the approved plan in `docs/plans/2026-11-16-phase9-audit-remediation.md`. The next code task is 9.6, beginning with bounded KeePass imports. The 9.5 checkpoint records the Android results and open device checks.
+**Phase 9 is the active approved work.** Start at “Resume here” in `docs/handoff-phase9.md` and use the approved plan in `docs/plans/2026-11-16-phase9-audit-remediation.md`. Phase 9.8 covers integration, release preparation and the remaining device checks. v0.4.0 is not tagged or published until the owner has run the device checks (owner's decision of 2026-11-27, list in the handoff).
 
 Phases 0-4 (shared core, browser extension, passkeys, Android provider, Windows system passkey
 provider) are done. Phase 5 (hardening and release builds) is in progress: 5.1 (property tests),
@@ -55,7 +55,7 @@ bun run test             # all extension tests, isolated per file so browser moc
 bunx tsc --noEmit
 # Real browser end to end with the installed Chrome (BROWSER=edge for Edge; on Linux also chromium|brave|vivaldi). run.ts and passkeys.ts run on Windows and on Linux (headless, throwaway HOME/profile/runtime dir, LP_CHROME_HEADED=1 shows the window); app.ts, host.ts and windows-*.ts are Windows only:
 cargo build -p lp-broker --examples && cd extension && bun run build --e2e && bun run e2e/run.ts
-bun run e2e/app.ts       # the real debug app (own profile + WebView2 folder) with Settings, pairing approval, fill and a passkey; needs `cargo build -p localpass --features custom-protocol`
+bun run e2e/app.ts       # the real debug app (own profile + WebView2 folder) with Settings, pairing approval, fill and a passkey; saves and restores the real Chrome/Edge native-messaging keys (`e2e/regkeys.ts`) and removes them for the run; needs `cargo build -p localpass --features custom-protocol`
 bun run e2e/app-recovery.ts  # Windows: the recovery screens in the real debug app against `lp` as the other device (replace a vault, archive delete, survivor join with review); needs `cargo build -p localpass --features custom-protocol` and `cargo build -p lp-cli`, no browser
 bun run e2e/app-pairing.ts   # Windows: browser pairing in the real debug app with localpass.exe as the helper on the stdio protocol (Pair a browser window, countdown, Cancel, closed window, Approve with matching code, Deny, lock); needs `cd app && bun run build` then `cargo build -p localpass --features custom-protocol`, no browser, no registry keys
 bun run e2e/passkeys.ts  # passkeys against a local relying party (SimpleWebAuthn): register, sign in, conditional UI, locked vault, wrong site, fallback

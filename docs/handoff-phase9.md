@@ -5,7 +5,7 @@ Historical evidence: [original audit report](../audit/REPORT.md), commit `742c89
 
 ## Resume here
 
-**Continue with 9.8.** The 9.7 implementation and verification are recorded below. The 9.6 import and file-writing changes are committed in `cb80bfd`, routine log redaction is in `41056bc`, and the discovery limits are in `3139cd2`. Carry forward the outstanding platform verification listed below.
+**Continue with 9.8.** Release preparation and the source review are recorded under [9.8 integration and release preparation](#98-integration-and-release-preparation-2026-11-22). As of 2026-11-27 the Fedora RPM is built and the four-file checksum manifest is complete; the decisions (a), (b) and (c) were made on 2026-11-27 (see "Owner decisions (2026-11-27)" below) and only the device checks remain open. Carry forward the outstanding platform verification listed below.
 
 This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9/audit-remediation`. **9.0–9.7 are complete in code.** The device matrix remains open.
 
@@ -15,8 +15,8 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 - 9.4a committed as `a9aa535` (M-2 and the extension part of L-17).
 - 9.4b-1 committed as `31f8ce4` (L-13 and the login part of L-14).
 - 9.4b-2 committed as `e5020bd` (B-8 and B-9).
-- 9.4c committed as `473ccbf` (the passkey part of L-14 and L-15). **9.4 is complete in code on Windows.** Firefox, Linux Chromium and Edge runs are pending.
-- Last commits (`git log --oneline`): `1014163` 9.3c-2, `436d628` 9.3c-1, `c74736f` 9.3b, `b5f565b` 9.3a, `3812893` 9.2.3d, `c1bf87a` 9.2.3c-2, `7137257` 9.2.3c-1, `cb3e7ad` 9.2.3b, `3704f2a` 9.2.3a, `7df8e59` 9.2.1a/1b/2, `e8a5bcc` JS dev tooling, `b9e914a` initial audit checkpoint, `742c89a` v0.3.0 release record.
+- 9.4c committed as `473ccbf` (the passkey part of L-14 and L-15). **9.4 is complete in code on Windows.** Its Firefox, Linux Chromium and Edge runs were done in 9.8 (see the results table in the 9.8 section).
+- Last commits (`git log --oneline`): `0e508ac` security: minimize app secret exposure and bind file selections (9.7), `3139cd2` security: bound LAN discovery and outbound sync (9.6), `41056bc` security: redact routine logs (9.6), `cb80bfd` security: bound imports and protect sensitive file writes (9.6), `b654400` security: harden Android clipboard, screen lock and backup (9.5), `26c8682` security: isolate Android autofill forms (9.5a), `473ccbf` security: no early passkey fallback, hosts keep their right end (9.4c), `e5020bd` security: keep waiting saves in a queue, capture real submits only (9.4b-2), `31f8ce4` security: remembered fills per site, no save check before consent (9.4b-1), `a9aa535` security: bind the popup's fill to the page's own document (9.4a), `148b7eb` test(e2e): wait for the closed panel in passkeys.ts step 2, `256bfa6` test(e2e): close the panel reliably in run.ts 5b; handoff for a new session
 
 **`e2e/passkeys.ts` step 3 timeout, fixed in the harness (2026-11-21).** Cause: step 2 clicked the error panel's "Close" and went straight on. Close cancels the decision, so the page hears the refusal first and the panel closes only after its own answer comes back; step 3 clicked "Sign in" while the step 2 panel was still open (seen: `isClosed()` false, 1 panel target), Chrome refused that `action.openPopup` ("Failed to open popup.", logged in the service worker 2 ms after the request) and the request waited behind the badge (badge "1") as designed, so `Panels.next()` timed out in `waitForTarget` (no new panel target), not in the loading-text wait. Not a product bug: with a wait for the close the suite passes. Fix: `e2e/passkeys.ts` step 2 checks "Close closes the panel" (`panelClosed`) before going on. Results on Windows: passkeys.ts 29 ok, 0 FAIL twice; run.ts 64 ok, 0 FAIL; extension 473 pass; `tsc --noEmit` and `bun run build` clean. The earlier pass at `1014163` was lucky timing.
 
@@ -32,22 +32,32 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 
 **9.5c-2 includes the Android frame fixture and Back clipboard fix.** The Galaxy A54 passed the Chrome fill and save controls, the clipboard and Back checks, foreground and background screen-off lock, and cold autofill startup. The emulator rejected backup of the audit app. See “9.5c-2 Android frame fixture” below for results and remaining device checks. Use the isolated audit build and dummy credentials for those checks.
 
-**Open user decisions:**
-- (a) Double Windows Hello: since 9.3b a passkey sign-in on a locked vault with Hello quick unlock asks for Hello twice (the Hello unlock shows no text, so it no longer counts as the passkey check). Keep it, or show the site in the app before the Hello unlock so that one Hello counts.
-- (b) `e2e/app.ts` writes the real HKCU native-messaging keys: run it only on a PC without an installed LocalPass, or add a save/restore of those keys first.
+**Owner decisions (2026-11-27):**
+- (a) Double Windows Hello: keep two Hellos, no code change. It stays as built and tested, and the passkey check always follows a screen that names the site.
+- (b) `extension/e2e/app.ts` now saves and restores the real Chrome and Edge native-messaging keys (`extension/e2e/regkeys.ts`: `reg export` of each key, `reg delete /f` plus `reg import` to restore, also on exit, SIGINT, SIGTERM and SIGBREAK; it deletes both keys for the run, so the owner's real browser extensions cannot reach LocalPass until the run ends; the export folder's path is printed at the start and kept if an import fails). Verified only by `extension/test/regkeys.test.ts` (5 cases on throwaway `HKCU` keys; extension suite 523 pass, 0 fail; `tsc --noEmit` clean); `e2e/app.ts` itself has not been run since this change.
+- (c) v0.4.0 is not tagged or published until the owner has run the device checks below. A local commit without a push is allowed.
 
-**Pending platform checks (not run on this Windows host):**
-- Linux: compile and runtime of the 9.3a (logind lock/sleep), 9.3b and 9.3c Linux code (socket listener, helper, verify dialog); never compiled here.
-- Firefox e2e (`e2e/firefox/run.ts`) on protocol 2; its step 4b was rewritten for 9.4b-1 and has not run (since 9.4b-2 captures queue up per tab, at most 3: check that 4b still dismisses or saves between its captures).
-- All of 9.4 (9.4a, 9.4b-1, 9.4b-2, 9.4c) in Firefox (`e2e/firefox/run.ts`, whose `windowText` now drops the 9.4c isolate marks), Linux Chromium (`BROWSER=chromium bun run e2e/run.ts` and `e2e/passkeys.ts`) and Edge (`BROWSER=edge`, the same two). Only headless Chrome on Windows has run.
+**Pending platform checks:**
+- Linux desktop logind lock and sleep, plus the real app's interactive master-password verification dialog. The Linux broker and native helper passed the browser suites in Fedora WSL.
 - 9.4c: the header's left cut of a long host (CSS `direction: rtl` box around a `<bdi dir=ltr>`) has not been looked at on a real screen; a right-to-left label in a real panel neither.
-- Firefox: measure `self.origin` in a content script on a normal page. 9.4a's `opaqueOrigin()` assumes it equals the page's origin. If Firefox reports "null" there, every Firefox fill, badge and passkey call is refused. Run `e2e/firefox/run.ts` first on Linux.
 - Android device verification still open in 9.5c-2: Edge autofill, per-frame structure evidence, screen-off state with only the credential service running, runtime backup on the phone and device transfer, including `<cross-platform-transfer>`. See the Galaxy A54 and emulator results below.
 - Windows manual steps of 9.3a and 9.3b: Win+L, sleep, Hello from the browser, clipboard on quit, pipe squatting by another account.
 - Windows Hello re-enrolment after a recovery; phone-width layout of the recovery screens.
 - A real two-machine LAN sync and recovery (and the 9.2.3d phone walkthrough).
 - The real Windows passkey provider package.
 - Devices on this build do not sync or pair with builds before protocol 2 (0.3.0 and earlier): by design, needs coordinated upgrades.
+
+**Device check list for v0.4.0 (2026-11-27, none of these has run):**
+1. Windows PC: `bun run e2e/app.ts` (needs `cargo build -p localpass --features custom-protocol`; it removes and restores the real Chrome/Edge keys; check that the last step prints "the Chrome and Edge keys are back as they were").
+2. Windows PC: manual steps of 9.3a and 9.3b (Win+L, sleep, Hello from the browser, clipboard on quit, pipe squatting by another account).
+3. Windows PC: Windows Hello re-enrolment after a recovery, and the phone-width layout of the recovery screens.
+4. Windows PC: installer upgrade and the real Windows passkey provider package (plan section 4: Hello, Chrome/Edge, provider integration/cache, cancellation, suspend/session locking); `app/scripts/smoke-installer.ps1` is the installer smoke test.
+5. Windows PC: 9.4c, look at the header's left cut of a long host and a right-to-left label in a real panel.
+6. Linux desktop: logind lock and sleep, and the real app's interactive master-password verification dialog.
+7. Android phone (Galaxy A54 section, "9.5c-2 Android frame fixture"): Edge autofill, per-frame structure evidence, screen-off state with only the credential service running, runtime backup and device transfer (`<cross-platform-transfer>`).
+8. Android phone (plan section 4): same-site forms, cross-site frames, save/fill, passkeys, biometrics and cold start.
+9. Two machines: a real LAN sync and recovery, with the 9.2.3d phone walkthrough.
+Results go into this handoff (a date and pass/fail per item) before v0.4.0 is tagged.
 
 **Working rules:** coding is done by agents (Opus at medium effort or Sonnet at high, at most two at once, one task each; CLAUDE.md "Working with agents"); the main session plans, briefs and verifies every result against the code and re-runs the checks. No commit or push unless the user asks. Never touch the owner's real browser profiles, installed LocalPass, real profile/data dir or registry keys (e2e suites use throwaway profiles; see b above).
 
@@ -775,6 +785,37 @@ The Windows Rust workspace suite passed 698 tests with 0 failures and 5 ignored 
 The app production build and all 55 app tests passed, including 9 isolated uninstaller tests. The extension passed 518 tests, typechecking and production builds for Chrome and Firefox. The offline x86_64 Android Rust cross-check passed. The Android audit Gradle build included native FS, compiled the Kotlin file display-name method and passed all 62 JVM tests.
 
 Desktop QR drag-and-drop and Android file picker runtime checks remain open.
+
+### 9.8 integration and release preparation (2026-11-22)
+
+The source review covered signed membership admission, checked recovery staging and atomic activation, the protocol 2 broker pairing window and encrypted transport, and origin and document checks for browser fills. The pairing review found that a new join could accept a proof that sync would later refuse. `validate_accept` now counts the genesis record toward the existing 16-record proof limit and rejects conflicting signed headers for the same author and sequence, as sync does. The inviter checks that its proof has room for the new device before recording the admission. The new pairing regression passed on Windows.
+
+The working tree uses version 0.4.0. The changelog has an Unreleased section and the README explains coordinated updates, upgrade and device replacement, survivor review, import limits and platform trust boundaries. The independent SimpleWebAuthn fixture now verifies sign-ins before and after vault replacement against the original registration. All 13 checks passed.
+
+| Check | Result |
+|---|---|
+| Rust, Windows | Final workspace Clippy passed. The workspace rerun with `--test-threads=1` had 699 passed, 0 failed and 5 ignored. Earlier runs under build load hit the existing CBOR test's five-second wall-clock limit. |
+| App and extension, Windows | App build and 55 tests passed. Extension typecheck, Chromium and Firefox production builds, and 518 tests passed. |
+| Android Kotlin | 62 JVM tests passed on the x86_64 debug variant. |
+| Android release smoke | 15 checks passed on the read-only Android 17 emulator with the audit application ID. Both native libraries matched the production APK byte for byte. The app installed, prompted for local-network access, created a vault, set up autofill and fingerprint unlock, saved and filled a login, and created a passkey that signed in. The audit harness restores the original provider settings, including choices made through Android's UI. The emulator returned all three provider settings and both port maps to their starting state before shutdown. |
+| Browser end to end, Windows | Chrome and Edge each passed 85 extension checks and 33 passkey checks. The staged E2E copy used a temporary native-messaging key and a throwaway browser profile. Both temporary keys were gone after the run. |
+| Chromium end to end, Fedora 45 in WSL | The extension and passkey suites passed 118 checks with their isolated profiles. |
+| Firefox build and end to end, Fedora 45 in WSL | The locked `web-ext` linter reported zero errors and two warnings. The declared minimum Firefox version predates support for the no-data-collection manifest key on desktop and Android. Firefox 160 passed 174 checks, including protocol 2 pairing, fill on regular and same-origin documents, refusal in opaque frames, save consent and the separate-window fallback with version reporting forced to Firefox 140. The updated harness accommodates native panel dismissal, checks the save queue fields and lets WebDriver return while the passkey approval is pending. |
+| Windows isolated app checks | The release executable's native-messaging helper passed 12 checks. Pairing in the running app passed 22 checks and vault replacement, archive deletion and survivor recovery passed 41. Both app suites verified the autostart key was unchanged. |
+| Advisory gate | The refreshed RustSec report contained zero vulnerability advisories. The strict gate passed with six project exceptions, including an exact, dated entry for the newly reported Chrono maintenance advisory. The four Python checker tests passed. Bun reported zero vulnerabilities across the app, extension and passkey verifier. [RustSec RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) |
+| Local Windows and Android artifacts | Rebuilt the 0.4.0 NSIS installer and verified its product version. The Chromium ZIP matched all 12 staged extension files. The universal Android APK reported version code 4000 and carried both shipped ABIs. APK Signature Scheme v2 verified against the pinned production certificate. The APK and both native libraries passed the 16 KiB alignment checks. The packaged manifest disables Android backup. |
+| Fedora Rust and RPM | Workspace Clippy passed. The initial test and RPM builds exhausted WSL's 3.9 GiB `/tmp` filesystem. From a persistent checkout on the WSL disk, the workspace tests excluding the Windows provider passed with 578 passed, 0 failed and 4 ignored across 41 targets. The retry disabled test debug symbols. The RPM was built on 2026-11-27 (see Release artifacts below). This local RPM is unsigned, so `rpm -K` reports "SIGNATURES NOT OK" while the header and payload SHA-256 digests are OK. Its 12 extension files match the standalone ZIP except for the line endings of `popup.html`. |
+| Formatting and whitespace | On 2026-11-27, `cargo fmt --all -- --check` and `git diff --check` were run on the working tree and are clean. |
+
+Builds and logs are under the ignored `target/phase9-8/` directory on Windows. The local artifact directory contains the verified Windows and Android packages and their SHA-256 manifest. Assisted and physical-device checks remain subject to the platform list above. The release is a local draft.
+
+**Release artifacts (2026-11-27).** The Fedora RPM built on the first attempt in Fedora 45 WSL from the persistent disk checkout, in about 7 minutes with the cached target directory. The 2026-11-22 build had died with SIGHUP; this one was started detached. The file is `target/phase9-8/artifacts/localpass-0.4.0-1.x86_64.rpm` (11,278,342 bytes, SHA-256 `6dee155fc08144f7d9b228db46ab077ad865b6e9a39d9236a250ab655ee0ce8e`). Its metadata reads `localpass 0.4.0-1 x86_64`. It carries the 12 extension files under `/usr/lib/localpass/extension` and no Firefox add-on, because only the release workflow adds the signed XPI.
+
+`rpm -K` on it reports "digests SIGNATURES NOT OK" (exit 1): the header SHA-256 digest and the payload SHA-256 digest are OK, and every OpenPGP signature is NOTFOUND because this local RPM is unsigned. `target/phase9-8/linux-rpm-verify.sh` therefore stops at its first line (`rpm -K`, under `set -e`) and has not passed as written. Its remaining checks were run by hand. Name, version and architecture are correct. The 12 packaged extension files equal the standalone `localpass-extension-0.4.0.zip` except `popup.html`, which has CRLF line endings in the ZIP and LF in the RPM (git has `eol=lf`, this Windows machine has `core.autocrlf=true`, so the local ZIP was made from a CRLF working copy). Ignoring carriage returns, all 12 files are identical. The packaged extension is not byte-identical to the local ZIP.
+
+`SHA256SUMS.txt` lists four files (installer, RPM, universal APK, extension ZIP) and every hash matches its file. `stage-release-artifacts.ps1` writes it with CRLF line endings, so on Linux verify it with `tr -d '\r' < SHA256SUMS.txt | sha256sum -c -`. The Fedora build copy matches the shipping source of the working tree; it lacks only `extension/e2e/adb.ts`, `extension/e2e/android-release.ts` and five lines of this handoff, none of which ship.
+
+The release is still a local draft: nothing is committed, pushed, tagged or published. Commit, push and tag only when the user asks. The device and assisted checks in "Pending platform checks" and open decisions (a) and (b) are unchanged and still open.
 
 ## Checks
 

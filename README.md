@@ -16,7 +16,7 @@ devices, so they all converge.
 | `crates/lp-core` | Crypto, signed op format, CRDT materializer, device roster, password generator, TOTP |
 | `crates/lp-store` | SQLite storage: op-log, metadata, peer address book |
 | `crates/lp-sync` | Noise transport, sync protocol, SPAKE2 pairing, mDNS discovery, background service |
-| `crates/lp-engine` | The API every front end uses: vault, items, pairing, revocation, import/export, sync lifecycle |
+| `crates/lp-engine` | The API every front end uses for vaults, items, pairing, recovery, import/export and sync |
 | `crates/lp-import` | Bitwarden JSON/CSV, KeePass `.kdbx`, browser CSV import; Bitwarden-format export |
 | `crates/lp-broker` | The local pipe between the app and the browser extension or the Windows passkey provider: pairing, requests, the native-messaging helper |
 | `crates/lp-winauth` | Windows passkey provider: the COM server Windows starts, which relays requests to the app through the broker |
@@ -144,6 +144,32 @@ stays offline.
 **Checking where a file came from.** Every release file has a build attestation made by the release workflow:
 `gh attestation verify <file> --repo testapp00001/localpass`.
 
+### Upgrading an existing vault to 0.4.0
+
+Update the app on every device, reload or install the matching browser extension, and update the Windows
+passkey provider with the desktop installer. The new sync and pairing protocols require 0.4.0 on both
+devices. The extension and Windows provider also require the matching app. Earlier releases cannot open
+or sync the replacement vault.
+
+1. Before upgrading, sync your trusted devices and make an encrypted backup from the most complete
+   trusted copy. Work through recovery with a test vault before replacing your personal vault.
+2. On the device with that copy, unlock with your master password and open **Settings → Vault recovery →
+   Upgrade**. The old-format vault is read-only and sync stays paused until you upgrade. Review the
+   preview and confirm. LocalPass creates a new vault with fresh keys and keeps the old copy as a
+   private archive on that device.
+3. On the device with the replacement vault, open **Devices → Add device**. On each other trusted
+   device, open **Settings → Vault recovery → Join a replacement vault** and enter the new pairing code.
+   Review the changes that device has which the replacement lacks, including any conflicts, and choose
+   which ones to bring over. Use the **Vault recovery** status to track devices that still need to rejoin.
+4. Verify your data and each trusted device before deleting any recovery archive. Turn on quick unlock
+   again if you used it before. Previously paired browser and Windows provider credentials can carry
+   over. Reopen their pending requests after vault replacement.
+
+To remove a lost or compromised device after upgrading, use **Settings → Vault recovery → Replace this
+vault** from the best trusted copy, then rejoin only the devices you still trust. The replacement keys
+protect future vault data. Change any passwords and revoke any passkeys the missing device may already
+have copied at the websites where you used them.
+
 ### Making a release (maintainers)
 
 Releases are built by GitHub Actions, not on a laptop. Commit messages follow
@@ -185,7 +211,7 @@ cd app && bun run build
 ```
 
 `crates/lp-engine/tests/scenario.rs` runs the phone → home → work story end to
-end over real TCP. It also covers revocation, wrong pairing codes, sync while
+end over real TCP. It also covers recovery, wrong pairing codes, sync while
 locked, conflicts, and import/backup.
 
 ## Browser extension (Windows: Chrome and Edge; Fedora: Firefox, Chrome, Chromium, Brave, Edge, Vivaldi)
@@ -198,8 +224,9 @@ app on the same computer through the browser's native-messaging mechanism; nothi
    the extension's helper for Chrome and Edge (per user, no administrator rights).
 3. In the browser open `chrome://extensions` (or `edge://extensions`), turn on Developer mode, choose
    **Load unpacked**, and pick the `extension/dist` folder (the Settings page has an Open button).
-4. Click the LocalPass icon in the toolbar and choose **Connect**. Approve the request in the app after
-   checking that both show the same code.
+4. Unlock LocalPass and choose **Pair a browser** in Settings → Browser extension. Click the LocalPass
+   icon in the browser toolbar and choose **Pair**. Approve the request in the app after checking that
+   the browser and app show the same code.
 
 **Chrome and the Chromium browsers on Fedora Linux** (Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi,
 installed from an RPM or the vendor's repository) work the same way with the Fedora app. Start each browser once,
@@ -215,9 +242,10 @@ login field opens it to choose a login to fill (and, for a form that asks for a 
 an offer to save a login or a passkey request opens it by itself. The badge is the only thing LocalPass puts into a
 web page, and clicking it only opens the panel, so a page cannot turn a click on something it hides, covers or
 restyles into a fill, a save or a signature. Esc, clicking outside, changing tabs or navigating closes the login
-picker without filling. Clicking outside a save offer or a passkey request only closes the panel: the request waits,
-with a badge on the LocalPass toolbar icon of that tab (click the icon to see it again), until you answer it, the page
-withdraws it or (for a passkey) leaves, or two minutes pass; Esc, Not now or Cancel end it. If Unlock moves the focus
+picker without filling. Clicking outside a save offer or a passkey request closes the panel and puts a badge on
+that tab's LocalPass toolbar icon. Click the icon to see the pending request. Save offers can wait for up to
+10 minutes, including while a newer request uses the panel. A passkey request can wait for up to two minutes
+and ends if its page leaves or withdraws it. Use Esc, **Not now** or **Cancel** to dismiss a request. If Unlock moves the focus
 to the app, the panel opens again by itself when you are back in that tab. The panel shows the site the browser
 reported, never the password. When a page caused the panel to open (the badge, a save offer, a passkey request), its
 rows and buttons do nothing for a moment after it appears or regains focus, so a key you were already pressing cannot
@@ -243,18 +271,13 @@ filter the list in the popup; reopening the popup within two minutes keeps it), 
 from that list asks again. If you say no, nothing is shown or filled. And when a page asks to save a password that would replace one
 you already have (also one saved for another address of the same site, such as `example.com` and
 `login.example.com`), or to create a passkey for an account that already has one, LocalPass shows a
-**Replace?** question in its window; nothing is changed unless you choose Replace. A brand-new login
-or passkey is saved without asking.
+**Replace?** question in its window. A new login is written after you choose **Save**, and a new passkey
+is written after you approve its creation.
 
-After you sign in, LocalPass offers to save only a login it does not have yet ("Save this login?") or a
-new password for one it has ("Update the saved password?"). A login it has just filled, or one you typed
-that is saved already with the same password, is not offered. LocalPass asks the app about a login only
-when you sent the sign-in yourself (a click or Enter); to check it, the browser then connects to the app (this
-starts LocalPass if it is not running, as starting the browser does); a page loading never does. A sign-in the
-page's own script sends is never checked: it is offered as "Save this login?" even when it is saved already, so a
-page cannot learn from the offer whether a password it guessed is in your vault. While the vault is locked, or when
-the app does not answer within a moment, it cannot check either, so a login that is saved already may still be
-offered (saving it then changes nothing).
+When you submit a sign-in, the extension offers **Save this login?**. A recent fill that you submit
+unchanged on the same site can be skipped. After you choose **Save**, the app reports whether it saved
+a new login, updated one, or already had the submitted password. The extension waits for your choice
+before checking the vault and holds up to three save offers per tab and twelve across the browser.
 
 ### Passkeys in the browser
 
@@ -283,14 +306,15 @@ Fedora see the browser extension section above.)
    `~/.mozilla/native-messaging-hosts/app.localpass.host.json`, which lets Firefox start LocalPass as the
    extension's helper. Firefox reads this folder also when it keeps its profiles in `~/.config/mozilla`.
    **Remove** deletes it again (and the files of the Chromium browsers).
-3. Click the LocalPass icon in the toolbar and choose **Connect**; approve it in the app after comparing the code.
+3. Unlock LocalPass and choose **Pair a browser** in Settings → Browser extension. Click the LocalPass
+   icon in the browser toolbar and choose **Pair**, then compare the codes before approving in the app.
 
 Firefox 149 and newer use the same **LocalPass toolbar panel** for every decision as the other browsers (see the
 browser extension section above); older Firefox versions use separate LocalPass windows for these decisions. What
 Firefox does not get: passkey sign-in from the username field (Firefox's own flow handles those requests). Where
 Windows asks for Windows Hello, LocalPass on Linux asks for your master password in a
 **Confirm it is you** dialog in the app (searching the whole vault, filling a login saved for another site).
-A brand-new login or passkey is saved without asking, as on Windows; replacing one asks **Replace?** first.
+Saving and replacing logins and passkeys follow the same approval steps as on Windows.
 
 When a browser needs the app (Unlock from the panel, **Confirm it is you**, **Replace?**, a pairing request), the
 LocalPass window comes to the front (the unlock screen with the cursor in the master password field, and naming the
@@ -386,7 +410,7 @@ notification.
 
 - **Op-log CRDT.** Each device appends signed ops to its own log. Sync swaps
   version vectors and sends the missing ops. Fields merge last-writer-wins by
-  hybrid logical clock. Older values are kept as history, and concurrent edits
+  a logical counter in the current vault format. Older values are kept as history, and concurrent edits
   are flagged so you can pick a version. Nothing is silently lost.
 - **Keys.**
   - The vault key encrypts item data (XChaCha20-Poly1305). On each device it is
@@ -398,9 +422,9 @@ notification.
 - **Trust.** Every device carries a short signed proof that an existing member
   added it. A device that has never met another member can still prove it
   belongs to the vault.
-- **Transport.** `Noise_XXpsk0` over TCP (default port 47821). Anyone without
-  the vault's network key is rejected at the first message. Only private and
-  link-local addresses are dialed.
+- **Transport.** `Noise_XXpsk0` over TCP (default port 47821). Devices check possession
+  of the vault's network key and an authenticated membership proof before exchanging sync
+  state or items. Outbound sync uses private and link-local addresses.
 - **Discovery.** mDNS with random names and hourly-rotating tags, so devices
   can't be tracked across networks. Remembered addresses and manual addresses
   are fallbacks.
@@ -410,8 +434,9 @@ notification.
 
 ## Security notes and limits
 
-- There is no account and no recovery: if you forget the master password and
-  lose every device, the data is gone. Make encrypted backups (Settings →
+- A working vault copy or an encrypted backup can preserve your data. Recovery
+  from a vault copy requires its master password and recovery from a backup requires its
+  backup password. Make encrypted backups (Settings →
   Encrypted backup). The encrypted backup is also the only export that carries
   your passkeys, private keys included, so keep it as safe as the vault. The
   plain JSON export (for moving to another password manager) leaves passkeys
@@ -426,9 +451,6 @@ notification.
   the current user. Choose a destination on a filesystem that supports private
   permissions. Use its direct path if the selected path contains a symbolic link
   or a Windows junction.
-- A thief who knows a device's master password can act as that device until
-  you remove it (Devices → Remove). Other devices learn about the removal the
-  next time they sync. Removing a device doesn't rotate the vault keys yet.
 - LocalPass does not protect you from malware that already runs as your own
   Windows user. Such a program can read the memory of the unlocked app, log what
   you type, and read the browser extension's pairing secret (kept in the browser's
@@ -459,8 +481,7 @@ notification.
   file (GNOME's PrtSc saves one in Pictures/Screenshots; "Scan QR on screen" on
   Linux deletes the file its own screenshot makes). Delete those copies, or turn
   off clipboard history for the moment.
-- A device with a badly wrong clock can win edits it shouldn't. The app warns
-  when a peer's clock is off by more than a minute.
+- The current vault format orders edits independently of the devices' wall clocks.
 - Pairing can be slowed down by someone else on the same network: a host there
   can keep one pairing attempt waiting for up to about 15 seconds at a time. That
   is a nuisance, not a way around the code (see Pairing above). If pairing hangs,
@@ -468,8 +489,8 @@ notification.
 - External imports and KeePass key files are limited to 64 MiB each. KeePass
   databases can expand to at most 256 MiB, including compressed attachments.
   LocalPass allows up to 256 MiB of Argon2 memory, 10 Argon2 iterations, 8 Argon2
-  lanes or 10 million AES-KDF rounds. Imports also have limits on nesting,
-  record counts and expanded folder paths. A rejected import leaves your vault
+  lanes or 10 million AES-KDF rounds. External imports accept up to 100,000 records
+  and also cap nesting and expanded folder paths. A rejected import leaves your vault
   unchanged. Only LocalPass encrypted backups can restore passkeys. The import
   report lists unsupported data found in the file.
 - Matching logins to websites uses the registrable domain: a login saved for
@@ -489,18 +510,14 @@ notification.
   see-through layer over it to get your click on it. That click only opens the LocalPass toolbar panel (a separate
   window on Firefox below 149), which shows the site the browser reported; nothing is filled, saved or signed until
   you choose there, and the panel is out of the page's reach. A page can also open the panel by itself when it asks
-  for a passkey, and a sign-in it sends can lead to a save offer (at most one request per tab and eight in all; a
-  request from a tab that is not in front only puts a badge on the toolbar icon); Cancel or Esc ends it. A page can
+  for a passkey. A request from a background tab puts a badge on the toolbar icon. **Cancel** or Esc ends it. A page can
   claim that its form asks for a new password; the worst it gets is a "Generate a strong password" row, whose
   password goes into that page's own form. A request the page left waiting behind the toolbar icon is held for a
   moment the first time you see it, even when your own click on the icon or **Alt+Shift+L** shows it.
-- **What a page can and cannot get from the extension.** A page never gets a password, a passkey signature or a save
-  by itself: those come only from your choice in the panel or popup, and a password goes only into the asking form,
-  for the site it was saved for. The part of the extension that runs next to the page learns only whether LocalPass
-  has logins for the site (to show the badge plain or dimmed), never their names. A page can cause a save offer by sending a sign-in, but only a sign-in you sent with a click or
-  Enter is checked against your vault, so the offer does not tell a page whether a guessed password is saved. A page
-  can withdraw its own tab's pending save offer (for example by starting a passkey request), which only costs you the
-  offer.
+- **Browser secret delivery.** Your choice in the panel or popup authorizes a fill, passkey signature or save.
+  The extension binds a password fill to the browser document and website that requested it. The badge uses
+  only whether LocalPass has logins for the site. Save offers use the same wording before the vault is checked,
+  and stay queued when a passkey request interrupts the panel.
 - The Firefox add-on is signed by Mozilla but not published there, and Firefox does not update it: install each
   new `.xpi` yourself.
 - On Fedora the "Confirm it is you" check is your master password, in a dialog in the app (five wrong tries
@@ -519,22 +536,17 @@ notification.
     requests; the app would still ask Windows Hello for each use.
   - The provider's COM server (the part Windows starts) accepts calls from any
     program running as you. Create and sign-in requests carry Windows' signature
-    and are checked; the cancel and lock-status calls are not signed. The
-    provider's log file names the website of every request and its request id, so
-    such a program can cancel a request in progress or ask whether the vault is
-    unlocked.
-- If LocalPass cannot create the local pipe that the extension and the Windows
-  provider use, it records that once in its log and does not retry or show a
-  message. From then on they cannot reach the app. Restart LocalPass.
+    and are checked. Programs running as you can call the provider's cancel or
+    lock-status methods. Its routine log records the operation, transaction ID and outcome code.
+- LocalPass retries a failed connection listener for the browser extension and Windows
+  provider. If it still cannot start, open **Settings → Browser extension → Try again**.
 - If Windows or the browser cancels a passkey request at the last moment (for
   example you close the sheet just as the passkey is being made), the passkey
   LocalPass already created stays in the vault although the website never got
   it. It is unused: delete that item.
-- On Android, passkeys and autofill take the website from the browser in front
-  (see "Passkeys and autofill on Android" for the trusted-browser rule). Autofill
-  takes the first website the browser reports for the screen, not necessarily the
-  one belonging to the frame that holds the password field. On a page that
-  embeds another site's login form in a frame, a login saved for the outer site
-  can therefore be offered for the framed form (the desktop extension refuses
-  that). LocalPass hands over a password only after you pick that login, so look
-  at which form you are filling before you pick.
+- On Android, passkeys and autofill trust the website reported by the trusted browser in front.
+  Autofill checks the browser-reported domain of the selected form and refuses cross-origin frames,
+  missing domains and ambiguous forms. LocalPass hands over a password after you pick a login.
+  Turning off the screen locks LocalPass. When Android restricts background clipboard access,
+  LocalPass waits until it has focus to clear a password it copied, and checks that the clip still
+  belongs to that copy.

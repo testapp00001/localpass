@@ -2,6 +2,49 @@
 
 All notable changes to LocalPass. Generated from commit messages (Conventional Commits) by git-cliff.
 
+## Unreleased
+
+### Added
+- **recovery:** Commands, app reactions and CLI (9.2 task 3c-1)
+- **recovery:** Vault recovery screens (9.2 task 3c-2)
+
+
+### Documentation
+- Record v0.3.0 release and artifact verification
+
+
+### Fixed
+- **app:** Lock on screen lock and sleep, clear own clipboard, atomic forget (9.3a)
+
+
+### Maintenance
+- **deps:** Update extension dev tooling for advisories
+- **e2e:** Vault recovery in the running app (9.2 task 3d)
+- **e2e:** Close the panel reliably in run.ts 5b; handoff for a new session
+- **e2e:** Wait for the closed panel in passkeys.ts step 2
+
+
+### Security
+- Checkpoint initial audit fixes and Windows handoff
+- Vault format 2, authenticated sync and lossless backup v2
+- Vault recovery on the initiating device (9.2 task 3a)
+- Survivor review and import after a recovery (9.2 task 3b)
+- Bind broker approvals to their request and session (9.3b)
+- Broker protocol v2 with Noise transport, Rust side (9.3c-1)
+- Extension and pairing screens on broker protocol v2 (9.3c-2)
+- Bind the popup's fill to the page's own document (9.4a)
+- Remembered fills per site, no save check before consent (9.4b-1)
+- Keep waiting saves in a queue, capture real submits only (9.4b-2)
+- No early passkey fallback, hosts keep their right end (9.4c)
+- Isolate Android autofill forms (9.5a)
+- Harden Android clipboard, screen lock and backup (9.5)
+- Bound imports and protect sensitive file writes (9.6)
+- Redact routine logs (9.6)
+- Bound LAN discovery and outbound sync (9.6)
+- Minimize app secret exposure and bind file selections (9.7)
+- Apply the same membership proof limits during pairing and sync
+
+
 ## 0.3.0 - 2026-11-15
 
 ### Added
