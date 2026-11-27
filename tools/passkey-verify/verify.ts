@@ -1,5 +1,5 @@
 // bun run verify.ts <fixture.json>
-// Verifies a registration and a sign-in produced by `cargo run -p lp-engine --example passkey_fixture`.
+// Verifies registration and sign-ins before and after recovery using the engine's passkey_fixture example.
 import { readFileSync } from "node:fs";
 import { verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 
@@ -25,16 +25,21 @@ check("synced passkey flags", info.credentialDeviceType === "multiDevice" && inf
 check("attestation is none", info.fmt === "none");
 check("counter starts at 0", info.credential.counter === 0);
 
-const authentication = await verifyAuthenticationResponse({
-  response: fixture.authentication.response,
-  expectedChallenge: fixture.authentication.challenge,
-  expectedOrigin: origin,
-  expectedRPID: rpId,
-  credential: info.credential,
-  requireUserVerification: true,
-});
-check("sign-in verifies", authentication.verified);
-check("counter stays 0", authentication.authenticationInfo.newCounter === 0);
+for (const [stage, assertion] of [
+  ["before recovery", fixture.authentication],
+  ["after recovery", fixture.authenticationAfterRecovery],
+]) {
+  const authentication = await verifyAuthenticationResponse({
+    response: assertion.response,
+    expectedChallenge: assertion.challenge,
+    expectedOrigin: origin,
+    expectedRPID: rpId,
+    credential: info.credential,
+    requireUserVerification: true,
+  });
+  check(`sign-in verifies ${stage}`, authentication.verified);
+  check(`counter stays 0 ${stage}`, authentication.authenticationInfo.newCounter === 0);
+}
 
 // Negative checks: the same data must fail when anything is wrong.
 const expectFailure = async (name: string, run: () => Promise<unknown>) => {
