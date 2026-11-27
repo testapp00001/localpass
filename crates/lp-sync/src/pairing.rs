@@ -17,6 +17,7 @@
 //! Nothing about the vault is sent before both key confirmations succeeded, and nothing but
 //! the vault id before the inviter's user approved.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -40,7 +41,7 @@ use crate::channel::SecureChannel;
 use crate::discovery::{Discovery, DiscoveryEvent, PAIR_SERVICE};
 use crate::framing::{read_frame, write_frame};
 use crate::netutil::is_local_ip;
-use crate::protocol::{PREAMBLE_PAIR, dial_preamble};
+use crate::protocol::{MAX_PROOF_OPS, PREAMBLE_PAIR, dial_preamble};
 use crate::{Result, SyncError};
 
 pub const CODE_DIGITS: usize = 8;
@@ -351,6 +352,9 @@ fn validate_accept(
     if a.vault_id != vault_id || a.vk.len() != 32 || a.nk.len() != 32 {
         return Err(SyncError::Pairing("inconsistent join data".into()));
     }
+    if a.proof.len() >= MAX_PROOF_OPS {
+        return Err(SyncError::Pairing("membership proof too long".into()));
+    }
     if std::iter::once(&a.genesis)
         .chain(a.proof.iter())
         .any(|op| op.version() != version)
@@ -362,12 +366,19 @@ fn validate_accept(
         return Err(SyncError::Pairing("bad genesis op".into()));
     }
     let mut records = Vec::new();
+    let mut seen = BTreeMap::new();
     for op in std::iter::once(g).chain(a.proof.iter()) {
         if op.header().vault_id != vault_id || op.class() != OpClass::Roster {
             return Err(SyncError::Pairing("bad proof op".into()));
         }
         op.verify_signature()
             .map_err(|_| SyncError::Pairing("bad proof signature".into()))?;
+        if let Some(header) = seen.insert(op.op_ref(), op.header_bytes()) {
+            if header != op.header_bytes() {
+                return Err(SyncError::Pairing("contradictory membership proof".into()));
+            }
+            continue;
+        }
         let decoded = op
             .decode_roster()
             .map_err(|_| SyncError::Pairing("bad proof op".into()))?;
@@ -663,6 +674,51 @@ mod tests {
         DeviceId,
     ) {
         attempt_v(inv, inviter_code, joiner_code, OpVersion::V2).await
+    }
+
+    #[tokio::test]
+    async fn pairing_proofs_share_the_sync_size_and_consistency_rules() {
+        let inviter = inviter(true);
+        let (_, accepted, joiner) = attempt(inviter.clone(), "12345678", "12345678").await;
+        let mut accepted = accepted.unwrap();
+        let check = |accept: &JoinAccept| {
+            validate_accept(
+                accept,
+                inviter.vault,
+                inviter.noise.public(),
+                &joiner,
+                inviter.version,
+            )
+        };
+
+        accepted
+            .proof
+            .resize(MAX_PROOF_OPS - 1, accepted.proof[0].clone());
+        check(&accepted).unwrap();
+        accepted.proof.push(accepted.proof[0].clone());
+        assert!(matches!(
+            check(&accepted),
+            Err(SyncError::Pairing(message)) if message == "membership proof too long"
+        ));
+
+        accepted.proof.truncate(1);
+        let request = inviter.seen.lock().unwrap().clone().unwrap();
+        let conflicting = create_versioned_roster_op(
+            inviter.version,
+            inviter.vault,
+            &inviter.sk,
+            accepted.proof[0].seq(),
+            &RosterOp::DeviceAdded {
+                keys: request.keys,
+                added_ms: 1,
+            },
+        )
+        .unwrap();
+        accepted.proof.push(conflicting);
+        assert!(matches!(
+            check(&accepted),
+            Err(SyncError::Pairing(message)) if message == "contradictory membership proof"
+        ));
     }
 
     async fn attempt_v(

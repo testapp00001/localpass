@@ -44,6 +44,7 @@ use lp_core::totp::TotpSpec;
 use lp_store::Store;
 use lp_sync::Replica;
 use lp_sync::pairing::{self, JoinAccept, JoinRequest};
+use lp_sync::protocol::MAX_PROOF_OPS;
 use lp_sync::replica::META_JOIN_PROOF;
 use lp_sync::service::{NetKeys, PeerSnapshot, SyncAttempt, SyncConfig, SyncEvent, SyncService};
 use serde::Serialize;
@@ -1554,6 +1555,19 @@ impl Engine {
         self.ensure_writable()?;
         let accept = self.with_session(|s, ctx| {
             ctx.check_writable()?;
+            let mut proof = ctx.replica.membership_proof()?;
+            let genesis = match proof.first() {
+                Some(g) if g.seq() == 1 && g.author() == ctx.replica.genesis() => proof.remove(0),
+                _ => ctx
+                    .replica
+                    .store()
+                    .get_op(&ctx.replica.genesis(), 1)?
+                    .ok_or_else(|| EngineError::Invalid("missing genesis op".into()))?,
+            };
+            // Sync counts the genesis record and the joiner's DeviceAdded in its proof limit.
+            if proof.len() + 2 > MAX_PROOF_OPS {
+                return Err(EngineError::Invalid("membership proof too long".into()));
+            }
             let op = RosterOp::DeviceAdded {
                 keys: req.keys.clone(),
                 added_ms: now_ms(),
@@ -1572,15 +1586,6 @@ impl Engine {
                     platform: req.platform.clone(),
                 },
             )?;
-            let mut proof = ctx.replica.membership_proof()?;
-            let genesis = match proof.first() {
-                Some(g) if g.seq() == 1 && g.author() == ctx.replica.genesis() => proof.remove(0),
-                _ => ctx
-                    .replica
-                    .store()
-                    .get_op(&ctx.replica.genesis(), 1)?
-                    .ok_or_else(|| EngineError::Invalid("missing genesis op".into()))?,
-            };
             proof.push(added);
             let (nk, _) = ctx
                 .net
