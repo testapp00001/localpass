@@ -22,6 +22,12 @@ function runAdb(args: string[], allowFailure = false): string {
 
 const savedSettings = new Map<string, string>();
 const savedForwards = new Map<string, string | undefined>();
+
+/** Record a secure setting before the test changes it through Android's UI. */
+export function preserveSecureSetting(key: string): void {
+  if (!savedSettings.has(key)) savedSettings.set(key, runAdb(["shell", "settings", "get", "secure", key]).trim());
+}
+
 function restoreForward(mode: string, local: string, remote: string | undefined): void {
   if (remote) runAdb([mode, local, remote]);
   else {
@@ -78,8 +84,7 @@ export function adb(...args: string[]): string {
   if (args[0] === "shell" && /locksettings|fingerprint/.test(args[1] ?? "")) throw new Error("Test helpers must not change screen locks or enrolled fingerprints");
   if (args[0] === "emu") requireEmulator();
   if (args[0] === "shell" && args[1] === "settings" && ["put", "delete"].includes(args[2] ?? "") && args[3] === "secure") {
-    const key = args[4]!;
-    if (!savedSettings.has(key)) savedSettings.set(key, runAdb(["shell", "settings", "get", "secure", key]).trim());
+    preserveSecureSetting(args[4]!);
   }
   if (args[0] === "forward" || args[0] === "reverse") {
     const mode = args[0];

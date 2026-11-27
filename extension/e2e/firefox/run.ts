@@ -182,7 +182,7 @@ try {
   await h.closeContext(win);
   check("the window closes", await h.windowGone(win));
 
-  // 2. The badge: a page-made click opens nothing, a real click opens one window, a second real click replaces it.
+  // 2. The badge: a page-made click opens nothing. A real click opens one picker.
   await h.ev(login, "document.getElementById('u').blur(), document.getElementById('u').focus()");
   const ready = await h.waitFor("a ready badge", async () => {
     const b = await h.badgeRect(login);
@@ -211,11 +211,22 @@ try {
   check("the window never carries the password", !list.includes("alice-secret"));
   check("one window is open", (await h.find("decide.html")).length === 1);
   await h.trustedClick(login, ready);
-  await sleep(1500);
-  const again = await h.find("decide.html");
-  check("a second click replaces the window (one per tab)", again.length === 1 && again[0]!.context !== win, `${again.length} open`);
-  win = again[0]!.context;
+  check("a second click closes the previous picker", await h.windowGone(win));
+  const previous = win;
+  try {
+    win = await h.decisionWindow([previous], 2000);
+  } catch (e) {
+    if (!previous.startsWith("panel:")) throw e;
+    // Firefox may use the outside click to dismiss its native panel before the badge receives a click.
+    const badge = await h.waitFor("the badge after dismissing the panel", async () => {
+      const position = await h.badgeRect(login);
+      return position?.ready ? position : false;
+    });
+    await h.trustedClick(login, badge);
+    win = await h.decisionWindow([previous]);
+  }
   await h.waitWindowText(win, /Fill a login/);
+  check("only one picker is open after reopening", (await h.find("decide.html")).length === 1);
 
   // The window holds its acting controls for a moment after it shows or regains focus (8.3c: marked, not greyed out).
   const heldState = (selector: string) => `(() => { const b = document.querySelector(${JSON.stringify(selector)}); return b ? (b.disabled ? 'disabled' : String(b.getAttribute('aria-disabled') === 'true')) : 'none'; })()`;
@@ -604,7 +615,7 @@ try {
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Save this login.*mia on localhost/);
   const miaKeys = await capturedKeys();
-  check("a capture keeps no app answer (no update or byUser field)", JSON.stringify(miaKeys) === JSON.stringify(["at", "id", "origin", "password", "tabId", "username"]), JSON.stringify(miaKeys));
+  check("a capture stores only submission and queue fields", JSON.stringify(miaKeys) === JSON.stringify(["at", "decisionId", "id", "offered", "origin", "password", "tabId", "username"]), JSON.stringify(miaKeys));
   await h.clickWindow(win, "Not now");
   await h.windowGone(win);
 
@@ -929,6 +940,7 @@ try {
   await h.closeContext(win);
   const oldClosed = await status(p, /^error:/);
   check("Firefox below 149: closing the passkey window refuses the request (NotAllowedError)", oldClosed.startsWith("error:NotAllowedError"), oldClosed);
+  await h.windowGone(win);
   await h.ev<string>(popup, `browser.runtime.getBackgroundPage().then((bg) => { bg.chrome.runtime.getBrowserInfo = bg.__lpRealInfo; return "ok"; })`);
 
   if (process.env.SLOW) {
@@ -944,33 +956,37 @@ try {
   // 9. The wrapper's objects behave like the browser's (plan 6.6): shape of the credential a page gets back. Last, because the
   // registration replaces the passkey the relying party knows.
   p = await passkeyTab();
-  const shapeGet = h.ev<string>(p, `(async () => {
+  await h.ev(p, `(async () => {
     const options = await (await fetch('/api/auth/options', { method: 'POST' })).json();
-    const c = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) });
-    return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, isCred: c instanceof Credential, type: c.type, idIsString: typeof c.id === 'string', raw: c.rawId instanceof ArrayBuffer,
+    window.__lpShapeResult = navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) }).then(async (c) =>
+      JSON.stringify({ isPKC: c instanceof PublicKeyCredential, isCred: c instanceof Credential, type: c.type, idIsString: typeof c.id === 'string', raw: c.rawId instanceof ArrayBuffer,
       resp: c.response instanceof AuthenticatorAssertionResponse, respBuffers: [c.response.clientDataJSON, c.response.authenticatorData, c.response.signature].every((b) => b instanceof ArrayBuffer),
-      toJSON: typeof c.toJSON, jsonKeys: Object.keys(c.toJSON()).sort().join(), ext: JSON.stringify(c.getClientExtensionResults()), cond: await PublicKeyCredential.isConditionalMediationAvailable() });
+      toJSON: typeof c.toJSON, jsonKeys: Object.keys(c.toJSON()).sort().join(), ext: JSON.stringify(c.getClientExtensionResults()), cond: await PublicKeyCredential.isConditionalMediationAvailable() }));
+    return 'started';
   })()`);
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Choose a passkey/);
   await h.clickWindow(win, /alice/);
-  const g = JSON.parse(await shapeGet) as Record<string, unknown>;
+  const g = JSON.parse(await h.ev<string>(p, "window.__lpShapeResult")) as Record<string, unknown>;
   check("a sign-in result is a PublicKeyCredential with an assertion response", g.isPKC === true && g.isCred === true && g.type === "public-key" && g.idIsString === true && g.raw === true && g.resp === true && g.respBuffers === true, JSON.stringify(g));
   check("it has toJSON and getClientExtensionResults like the browser's", g.toJSON === "function" && /clientExtensionResults/.test(String(g.jsonKeys)) && g.ext === "{}", `${g.jsonKeys} ${g.ext}`);
   check("isConditionalMediationAvailable answers (Firefox's own answer: LocalPass leaves conditional requests to it)", typeof g.cond === "boolean", String(g.cond));
+  await h.windowGone(win);
 
   p = await passkeyTab();
-  const shapeCreate = h.ev<string>(p, `(async () => {
+  await h.ev(p, `(async () => {
     const options = await (await fetch('/api/register/options', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ exclude: false }) })).json();
-    const c = await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) });
-    const r = c.response;
-    return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, resp: r instanceof AuthenticatorAttestationResponse, getPublicKey: r.getPublicKey() instanceof ArrayBuffer, alg: r.getPublicKeyAlgorithm(), authData: r.getAuthenticatorData() instanceof ArrayBuffer,
-      transports: JSON.stringify(r.getTransports()), jsonResp: Object.keys(c.toJSON().response).sort().join() });
+    window.__lpShapeResult = navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) }).then((c) => {
+      const r = c.response;
+      return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, resp: r instanceof AuthenticatorAttestationResponse, getPublicKey: r.getPublicKey() instanceof ArrayBuffer, alg: r.getPublicKeyAlgorithm(), authData: r.getAuthenticatorData() instanceof ArrayBuffer,
+        transports: JSON.stringify(r.getTransports()), jsonResp: Object.keys(c.toJSON().response).sort().join() });
+    });
+    return 'started';
   })()`);
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Create a passkey/);
   await h.clickWindow(win, "Create passkey");
-  const c = JSON.parse(await shapeCreate) as Record<string, unknown>;
+  const c = JSON.parse(await h.ev<string>(p, "window.__lpShapeResult")) as Record<string, unknown>;
   check("a registration result is a PublicKeyCredential with an attestation response and its accessors", c.isPKC === true && c.resp === true && c.getPublicKey === true && c.alg === -7 && c.authData === true, JSON.stringify(c));
 } catch (e) {
   console.error(e);

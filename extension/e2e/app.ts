@@ -5,12 +5,16 @@
 //   bun run e2e/app.ts          (BROWSER=edge for Edge)
 //
 // The app runs with its own profile and WebView2 folder, so a LocalPass you have open is not touched.
-// The browser registration is added through the app's own Settings page and removed again at the end.
+// The browser registration is added through the app's own Settings page. It lives in the real per-user
+// Chrome and Edge native-messaging keys, so both keys are saved first (e2e/regkeys.ts, with every value and
+// subkey), cleared for the run, and put back exactly as they were at the end: normal end, a failed check,
+// an exception, Ctrl+C or a termination signal.
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import { restoreOnExit, snapshotKeys } from "./regkeys";
 import { Panels, panelClick, panelShows, panelText } from "./harness";
 import { startRelyingParty } from "./rp";
 
@@ -31,6 +35,14 @@ function check(name: string, ok: boolean, detail = "") {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const reg = (...args: string[]) => Bun.spawnSync(["reg", ...args], { stdout: "pipe", stderr: "pipe" });
 const registered = (browser: string) => reg("query", HOST_KEY(browser), "/ve").exitCode === 0;
+
+// Save the real Chrome and Edge keys before anything (the app, Set up, Remove) can touch them. If this fails,
+// nothing has been changed and the run stops here. Then clear them, so "not set up yet" holds on a PC that has
+// LocalPass installed; the end of the run (or any exit) puts them back.
+const savedKeys = snapshotKeys([HOST_KEY("chrome"), HOST_KEY("edge")]);
+restoreOnExit(savedKeys);
+console.log(`the Chrome and Edge keys are saved in ${savedKeys.dir} and restored at the end`);
+for (const b of ["chrome", "edge"]) reg("delete", HOST_KEY(b), "/f");
 
 // ---- a local site ----
 
@@ -116,7 +128,6 @@ const clickButton = (ui: Awaited<ReturnType<typeof connectToApp>>, label: string
 let chrome: Browser | undefined;
 let rp: ReturnType<typeof startRelyingParty> | undefined;
 let ui: Awaited<ReturnType<typeof connectToApp>> | undefined;
-const hadRegistration = registered(browserKind);
 try {
   ui = await connectToApp();
   await waitForText(ui, "Create a new vault");
@@ -133,7 +144,7 @@ try {
   await clickButton(ui, "Settings");
   await waitForText(ui, "Browser extension");
   check("Settings has a Browser extension section", true);
-  check("the browser is not set up yet", (await text(ui)).includes("Not set up yet") && !hadRegistration);
+  check("the browser is not set up yet", (await text(ui)).includes("Not set up yet") && !registered("chrome") && !registered("edge"));
   await clickButton(ui, "Set up");
   await waitForText(ui, "Set up for Chrome and Edge");
   check("Set up registers Chrome and Edge", registered("chrome") && registered("edge"));
@@ -256,9 +267,15 @@ try {
   app.kill();
   site.stop(true);
   rp?.stop();
-  // Leave the machine as it was: no registration unless there was one before.
-  if (!hadRegistration) for (const b of ["chrome", "edge"]) reg("delete", HOST_KEY(b), "/f");
   await sleep(1000);
+  // Leave the machine as it was: both keys exactly as saved at the start (or gone, if they did not exist).
+  try {
+    savedKeys.restore();
+    check("the Chrome and Edge keys are back as they were", savedKeys.matches());
+  } catch (e) {
+    console.error(e);
+    check("the Chrome and Edge keys are back as they were", false);
+  }
   try {
     rmSync(workDir, { recursive: true, force: true });
     const appData = process.env.APPDATA ?? "";
