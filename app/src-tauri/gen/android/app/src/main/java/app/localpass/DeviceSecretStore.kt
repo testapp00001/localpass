@@ -38,7 +38,7 @@ object DeviceSecretStore {
                 // The Keystore key is gone or changed, or the file is damaged (e.g. data restored onto
                 // another phone): the secret can never be read again, so start over. The engine
                 // re-creates its sync keys on the next unlock. Only this case may delete the file.
-                Log.w("LocalPass", "device secret can no longer be read; creating a new one", e)
+                Log.w("LocalPass", "device secret can no longer be read; creating a new one")
                 file.delete()
             }
         }
@@ -60,7 +60,7 @@ object DeviceSecretStore {
             } catch (e: Exception) {
                 if (DeviceSecretFailure.isPermanent(e)) throw e
                 failure = e
-                Log.w("LocalPass", "device secret not readable yet (attempt $attempt of $ATTEMPTS)", e)
+                Log.w("LocalPass", "device secret not readable yet (attempt $attempt of $ATTEMPTS)")
                 if (attempt < ATTEMPTS) Thread.sleep(150L * attempt)
             }
         }

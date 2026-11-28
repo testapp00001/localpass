@@ -5,12 +5,16 @@
 //   bun run e2e/app.ts          (BROWSER=edge for Edge)
 //
 // The app runs with its own profile and WebView2 folder, so a LocalPass you have open is not touched.
-// The browser registration is added through the app's own Settings page and removed again at the end.
+// The browser registration is added through the app's own Settings page. It lives in the real per-user
+// Chrome and Edge native-messaging keys, so both keys are saved first (e2e/regkeys.ts, with every value and
+// subkey), cleared for the run, and put back exactly as they were at the end: normal end, a failed check,
+// an exception, Ctrl+C or a termination signal.
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import { restoreOnExit, snapshotKeys } from "./regkeys";
 import { Panels, panelClick, panelShows, panelText } from "./harness";
 import { startRelyingParty } from "./rp";
 
@@ -31,6 +35,14 @@ function check(name: string, ok: boolean, detail = "") {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const reg = (...args: string[]) => Bun.spawnSync(["reg", ...args], { stdout: "pipe", stderr: "pipe" });
 const registered = (browser: string) => reg("query", HOST_KEY(browser), "/ve").exitCode === 0;
+
+// Save the real Chrome and Edge keys before anything (the app, Set up, Remove) can touch them. If this fails,
+// nothing has been changed and the run stops here. Then clear them, so "not set up yet" holds on a PC that has
+// LocalPass installed; the end of the run (or any exit) puts them back.
+const savedKeys = snapshotKeys([HOST_KEY("chrome"), HOST_KEY("edge")]);
+restoreOnExit(savedKeys);
+console.log(`the Chrome and Edge keys are saved in ${savedKeys.dir} and restored at the end`);
+for (const b of ["chrome", "edge"]) reg("delete", HOST_KEY(b), "/f");
 
 // ---- a local site ----
 
@@ -116,7 +128,6 @@ const clickButton = (ui: Awaited<ReturnType<typeof connectToApp>>, label: string
 let chrome: Browser | undefined;
 let rp: ReturnType<typeof startRelyingParty> | undefined;
 let ui: Awaited<ReturnType<typeof connectToApp>> | undefined;
-const hadRegistration = registered(browserKind);
 try {
   ui = await connectToApp();
   await waitForText(ui, "Create a new vault");
@@ -133,7 +144,7 @@ try {
   await clickButton(ui, "Settings");
   await waitForText(ui, "Browser extension");
   check("Settings has a Browser extension section", true);
-  check("the browser is not set up yet", (await text(ui)).includes("Not set up yet") && !hadRegistration);
+  check("the browser is not set up yet", (await text(ui)).includes("Not set up yet") && !registered("chrome") && !registered("edge"));
   await clickButton(ui, "Set up");
   await waitForText(ui, "Set up for Chrome and Edge");
   check("Set up registers Chrome and Edge", registered("chrome") && registered("edge"));
@@ -152,18 +163,29 @@ try {
   const panels = new Panels(chrome);
   const popup = await chrome.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-  await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 30000 });
-  await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s (8.3c)
-  await popup.waitForFunction(() => /\d{6}/.test(document.querySelector(".code")?.textContent ?? ""), { timeout: 15000 });
+  await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 30000 });
+  check("an unpaired browser opens no connection and says how to pair", (await popup.evaluate(() => document.body.innerText)).includes("Pair a browser, then click Pair here"));
+  // 9.3c: with the app's pairing window closed the browser is told so, and the app shows nothing.
+  await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s (8.3c)
+  await popup.waitForFunction(() => document.body.innerText.includes("Pairing is not open in LocalPass"), { timeout: 30000 });
+  check("pairing with the window closed is refused without a dialog in the app", !(await text(ui)).includes("Connect a browser?"));
+  // The user opens the pairing window in Settings, then pairs from the popup.
+  await clickButton(ui, "Pair a browser");
+  await waitForText(ui, "Waiting for a browser");
+  check("Settings shows the pairing window with its countdown", /Waiting for a browser… \((2:00|1:5\d)\)/.test(await text(ui)), (await text(ui)).match(/Waiting for a browser[^)]*\)/)?.[0]);
+  await panelClick(popup, "Pair");
+  await popup.waitForFunction(() => /^\d{3} \d{3}$/.test(document.querySelector(".code")?.textContent ?? ""), { timeout: 15000 });
   const shown = await popup.$eval(".code", (el) => el.textContent ?? "");
   await waitForText(ui, "Connect a browser?");
   const prompt = await text(ui);
   check("the app asks to approve the browser with the same code", prompt.includes(shown), `popup shows ${shown}`);
-  await clickButton(ui, "Connect");
-  await popup.waitForFunction(() => !document.body.innerText.includes("Confirm in LocalPass"), { timeout: 15000 });
+  check("the popup asks to compare the same code", (await popup.evaluate(() => document.body.innerText)).includes(`Check that LocalPass shows the same code: ${shown}`));
+  await clickButton(ui, "Approve");
+  await popup.waitForFunction(() => !document.body.innerText.includes("Compare the code"), { timeout: 15000 });
   await waitForText(ui, "Connected browsers");
   await sleep(500);
   check("the connected browser is listed in Settings", /Last used/.test(await text(ui)));
+  check("the pairing window closed after the pairing", !(await text(ui)).includes("Waiting for a browser") && (await text(ui)).includes("Pair a browser"));
 
   // A login is filled on its own site.
   const page = await chrome.newPage();
@@ -223,14 +245,20 @@ try {
   const lockedMenu = await panelShows(await lockedPanel, /locked/);
   check("a locked app is reported in the panel", lockedMenu.includes("locked"), lockedMenu);
 
-  // Disconnecting in Settings locks the browser out.
+  // Disconnect the paired browser in Settings and wait for the list to refresh.
   await invoke("unlock", { password: "end to end master password" });
   await waitForText(ui, "Local site");
   await clickButton(ui, "Settings");
   await waitForText(ui, "Connected browsers");
-  await (await ui.eval<boolean>(`(() => { const b = document.querySelector('button[aria-label="Disconnect"]'); if (!b) return false; b.click(); return true; })()`));
-  await sleep(500);
-  check("disconnecting removes the browser from the list", (await text(ui)).includes("None yet"));
+  const clickedDisconnect = await ui.eval<boolean>(`(() => {
+    const button = document.querySelector('button[aria-label^="Disconnect "]:not(:disabled)');
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  if (!clickedDisconnect) throw new Error("the connected browser has no enabled Disconnect button");
+  await waitForText(ui, "None yet.");
+  check("disconnecting removes the browser from the list", true);
 
   // Remove the registration through Settings.
   await clickButton(ui, "Remove");
@@ -245,9 +273,15 @@ try {
   app.kill();
   site.stop(true);
   rp?.stop();
-  // Leave the machine as it was: no registration unless there was one before.
-  if (!hadRegistration) for (const b of ["chrome", "edge"]) reg("delete", HOST_KEY(b), "/f");
   await sleep(1000);
+  // Leave the machine as it was: both keys exactly as saved at the start (or gone, if they did not exist).
+  try {
+    savedKeys.restore();
+    check("the Chrome and Edge keys are back as they were", savedKeys.matches());
+  } catch (e) {
+    console.error(e);
+    check("the Chrome and Edge keys are back as they were", false);
+  }
   try {
     rmSync(workDir, { recursive: true, force: true });
     const appData = process.env.APPDATA ?? "";

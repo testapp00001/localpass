@@ -21,4 +21,7 @@ object NativeBridge {
     @JvmStatic external fun onAppBackground()
 
     @JvmStatic external fun onAppForeground()
+
+    /** The screen went off: locks an unlocked vault (on a Rust thread; returns at once). */
+    @JvmStatic external fun onScreenOff()
 }

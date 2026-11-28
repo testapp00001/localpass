@@ -12,7 +12,7 @@ function DeviceIcon({ platform }: { platform: string }) {
   return <Monitor className="size-5" />;
 }
 
-export function Devices() {
+export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
   const toast = useToast();
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [status, setStatus] = useState<SyncStatus | null>(null);
@@ -141,7 +141,7 @@ export function Devices() {
                 <span className="font-mono">{d.fingerprint}</span>
               </div>
             </div>
-            {!d.thisDevice && d.status === "active" && (
+            {d.removable && (
               <Button variant="ghost" onClick={() => revoke(d)} className="text-rose-600 dark:text-rose-400">
                 <Ban className="size-4" /> Remove
               </Button>
@@ -149,6 +149,15 @@ export function Devices() {
           </div>
         ))}
       </Card>
+
+      {others.some((d) => d.status === "active" && !d.removable) && (
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Removing a device means replacing the vault: this device makes a new vault with new keys from its own copy, and the devices you keep pair with it again.{" "}
+          <button type="button" className="text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400" onClick={onOpenRecovery}>
+            Open Settings → Vault recovery
+          </button>
+        </p>
+      )}
 
       {others.length === 0 && (
         <p className="text-sm text-slate-500 dark:text-slate-400">

@@ -11,7 +11,7 @@ import { FakePort, installChrome, installWindows, sleep, until } from "./chrome"
 const EXT = "khlgdnhadbjfghhonaohnhdmedgnenlc";
 const ORIGIN = "https://login.example.com";
 const FILL = { id: "i1", username: "alice", password: "s3cret", totpCode: null };
-const asker = (extra: Partial<{ tabId: number; frameId: number; origin: string }> = {}) => ({ tabId: 7, frameId: 0, origin: ORIGIN, ...extra });
+const asker = (extra: Partial<{ tabId: number; frameId: number; origin: string; documentId: string }> = {}) => ({ tabId: 7, frameId: 0, origin: ORIGIN, ...extra });
 
 const CREATE: DecisionRequest = {
   decision: "passkeyCreate",
@@ -30,9 +30,17 @@ let windows: ReturnType<typeof installWindows>;
 let calls: { op: string; params: Record<string, unknown> }[];
 let calledDeps: string[];
 let pending: PendingSaveInfo | null;
+/** What `nextPending` answers: the tab's capture to offer again once it has no decision (none unless a test sets it). */
+let waiting: PendingSaveInfo | null;
 let failWith: BrokerError | null;
+/** What the app's save does (`savePending`'s outcome). */
+let saveStatus: "created" | "updated" | "unchanged" | "declined";
+/** Where the fills were remembered (L-13: the asking frame's origin and document). */
+let fillTargets: unknown[];
 /** When set, requests to the app wait for it. */
 let gate: Promise<void> | null;
+/** The vault holds no passkey for the site (`passkeyCandidates` answers an empty list). */
+let noPasskeys: boolean;
 let decisions: Decisions;
 
 beforeEach(() => {
@@ -41,29 +49,35 @@ beforeEach(() => {
   calls = [];
   calledDeps = [];
   failWith = null;
+  saveStatus = "created";
+  fillTargets = [];
   gate = null;
+  noPasskeys = false;
   pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+  waiting = null;
   const deps: Deps = {
     async request<T>(op: string, params: Record<string, unknown> = {}) {
       calls.push({ op, params });
       await gate;
       if (failWith) throw failWith;
       if (op === "fillLogin") return FILL as T;
-      if (op === "passkeyCandidates") return [{ itemId: "k1", rpId: "example.com" }] as T;
+      if (op === "passkeyCandidates") return (noPasskeys ? [] : [{ itemId: "k1", rpId: "example.com" }]) as T;
       return { credentialId: "cred", authData: "a", signature: "s", userHandle: "u" } as T;
     },
     findLogins: async (origin) => (calledDeps.push(`findLogins:${origin}`), { status: "ok", logins: [] }),
-    rememberFill: async (tabId) => void calledDeps.push(`rememberFill:${tabId}`),
+    rememberFill: async (tabId, _fill, target) => void (calledDeps.push(`rememberFill:${tabId}`), fillTargets.push(target)),
     pendingInfo: async (_tab, id) => (pending && pending.id === id ? pending : null),
+    nextPending: async (tab) => (calledDeps.push(`next:${tab}`), waiting),
     markOffered: async (tab, id, decisionId) => {
-      calledDeps.push(`offered:${tab}:${id}`);
-      if (pending?.id === id) pending = { ...pending, offered: true, decisionId };
+      calledDeps.push(decisionId === null ? `unoffered:${tab}:${id}` : `offered:${tab}:${id}`);
+      if (pending?.id === id) pending = decisionId === null ? { ...pending, offered: undefined, decisionId: undefined } : { ...pending, offered: true, decisionId };
+      if (waiting?.id === id) waiting = decisionId === null ? { ...waiting, offered: undefined, decisionId: undefined } : { ...waiting, offered: true, decisionId };
     },
     savePending: async (tab, id) => {
       calledDeps.push(`save:${tab}:${id}`);
       await gate;
       if (failWith) throw failWith;
-      return { id: "item", status: "created" as const };
+      return { id: "item", status: saveStatus };
     },
     dismissPending: async (tab, id, never) => void calledDeps.push(`dismiss:${tab}:${id}:${never}`),
   };
@@ -227,7 +241,7 @@ describe("answers", () => {
   });
 
   test("fill: the password goes to the asking page, never to the window", async () => {
-    const { outcome, id, windowId } = await open({ decision: "chooseLogin" });
+    const { outcome, id, windowId } = await open({ decision: "chooseLogin" }, asker({ documentId: "doc-1" }));
     const sender = page(id, windowId);
     expect(await decisions.logins(sender, id)).toEqual({ status: "ok", logins: [] });
     expect(calledDeps).toContain(`findLogins:${ORIGIN}`);
@@ -235,6 +249,8 @@ describe("answers", () => {
     expect(JSON.stringify(done)).not.toContain("s3cret");
     expect(calls[0]).toMatchObject({ op: "fillLogin", params: { itemId: "i1", origin: ORIGIN, force: false } });
     expect(calledDeps).toContain("rememberFill:7");
+    // Remembered for the asking frame's site and document only (L-13).
+    expect(fillTargets).toEqual([{ origin: ORIGIN, documentId: "doc-1" }]);
     expect(await outcome).toEqual({ fill: FILL });
   });
 
@@ -250,14 +266,26 @@ describe("answers", () => {
     await until(() => windows.removed.includes(windowId), 3000, "the window to close");
   });
 
-  test("save: the window learns whether the capture is a new login or a changed password (8.2)", async () => {
-    const first = await open({ decision: "saveLogin", id: "p1" });
-    expect((await decisions.info(page(first.id, first.windowId), first.id)) as unknown).toMatchObject({ decision: "saveLogin", update: false });
-    pending = { id: "p2", origin: ORIGIN, username: "alice", update: true, expiresAt: Date.now() + 120_000 };
-    const second = await open({ decision: "saveLogin", id: "p2" });
-    const info = (await decisions.info(page(second.id, second.windowId), second.id)) as unknown as Record<string, unknown>;
-    expect(info).toMatchObject({ decision: "saveLogin", username: "alice", update: true });
+  test("save: the window learns only who and where, never whether the login is saved already (L-14, 9.4b-1)", async () => {
+    const { id, windowId } = await open({ decision: "saveLogin", id: "p1" });
+    const info = (await decisions.info(page(id, windowId), id)) as unknown as Record<string, unknown>;
+    expect(info).toMatchObject({ decision: "saveLogin", username: "alice" });
+    expect("update" in info).toBe(false);
     expect(JSON.stringify(info)).not.toContain("password\":");
+  });
+
+  test("save: after Save the window says what the app did (already saved, updated)", async () => {
+    for (const [status, message] of [
+      ["unchanged", "Already saved."],
+      ["updated", "Password updated in LocalPass."],
+    ] as const) {
+      saveStatus = status;
+      pending = { id: `p-${status}`, origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+      const { outcome, id, windowId } = await open({ decision: "saveLogin", id: pending.id });
+      expect(await decisions.answer(page(id, windowId), id, { action: "save" })).toEqual({ message });
+      expect(await outcome).toMatchObject({ status });
+      await until(() => windows.removed.includes(windowId), 3000, "the window to close");
+    }
   });
 
   test("fallback hands the request back to the browser", async () => {
@@ -677,6 +705,54 @@ describe("Firefox toolbar picker", () => {
       await normal();
     });
 
+    test("B-8: a pick or a passkey request hides a waiting save without dropping it; the save is offered again behind the badge", async () => {
+      for (const request of [CHOOSE, GET]) {
+        pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+        const save = await shown(SAVE, "r-save");
+        (await attachPanel(save.id)).serverClose();
+        await sleep(10);
+        waiting = pending; // what the background's queue still holds (offered by this decision)
+        const other = await shown(request, `r-${request.decision}`);
+        await expect(save.outcome).rejects.toMatchObject({ code: "cancelled", message: "Replaced by a newer request." });
+        expect(dismissed(), request.decision).toEqual([]);
+        await decisions.answer(other.sender, other.id, { action: "cancel" });
+        await until(() => popup === panelUrl(save.id) && badges.get(7) === "1", 1000, "the save offered again");
+        const count = opened.length;
+        await sleep(20);
+        expect(opened).toHaveLength(count); // behind the badge: it does not open by itself again
+        const again = { id: EXT, url: panelUrl(save.id) } as chrome.runtime.MessageSender;
+        expect(await decisions.info(again, save.id)).toMatchObject({ decision: "saveLogin", username: "alice" });
+        await decisions.answer(again, save.id, { action: "save" });
+        expect(calledDeps).toContain("save:7:p1");
+        waiting = null;
+        await normal();
+        calledDeps = [];
+      }
+    });
+
+    test("B-8: a withdrawn save, a closed browser window or a closed panel keeps the capture; only Not now and Never drop it", async () => {
+      const s = await shown(SAVE, "r1");
+      await decisions.withdraw(asker(), "r1");
+      await expect(s.outcome).rejects.toMatchObject({ code: "cancelled" });
+      await normal();
+      pending = { id: "p1", origin: ORIGIN, username: "alice", expiresAt: Date.now() + 120_000 };
+      const t = await shown(SAVE, "r2");
+      decisions.onWindowRemoved(20);
+      await expect(t.outcome).rejects.toMatchObject({ code: "cancelled" });
+      expect(dismissed()).toEqual([]);
+      await normal();
+    });
+
+    test("B-8: a save whose capture ran out while its panel showed it says so", async () => {
+      const s = await shown(SAVE);
+      await attachPanel(s.id);
+      expect(await decisions.info(s.sender, s.id)).not.toHaveProperty("expired");
+      pending = null; // the background removed it at the end of its life
+      expect(await decisions.info(s.sender, s.id)).toMatchObject({ decision: "saveLogin", expired: true });
+      decisions.onTabRemoved(7);
+      await normal();
+    });
+
     test("a second page never attaches to a decision that has one; a closed panel can attach again", async () => {
       for (const request of [SAVE, CREATE, CHOOSE]) {
         const p = await shown(request, `r-${request.decision}`);
@@ -800,6 +876,52 @@ describe("Firefox toolbar picker", () => {
       expect(calls).toEqual([]);
     });
 
+    test("L-14: a passkey sign-in ends the same for the page with or without a matching passkey, however it ends", async () => {
+      decisionTiming.lifeMs = 80;
+      // Each ending, with the panel shown and its passkeys (or none) listed first, as the panel page does.
+      const ends: [string, (p: { id: string; sender: chrome.runtime.MessageSender }, port: FakePort) => unknown][] = [
+        ["the deadline, panel closed", async (_p, port) => port.serverClose()],
+        ["the deadline while shown, then closed", async (_p, port) => (await sleep(120), port.serverClose())],
+        ["Cancel (and Esc)", (p) => decisions.answer(p.sender, p.id, { action: "cancel" })],
+        ["Use another method", (p) => decisions.answer(p.sender, p.id, { action: "fallback" })],
+        ["the page withdrew it", () => decisions.withdraw(asker(), "r1")],
+        ["a navigation", () => decisions.onTabUpdated(7, { status: "loading" })],
+        ["the tab closed", () => decisions.onTabRemoved(7)],
+      ];
+      for (const [why, end] of ends) {
+        const seen: unknown[] = [];
+        for (const none of [false, true]) {
+          noPasskeys = none;
+          const p = await shown(GET);
+          const port = await attachPanel(p.id);
+          expect(await decisions.candidates(p.sender, p.id)).toHaveLength(none ? 0 : 1);
+          await sleep(5);
+          expect(p.state.done, why).toBe(false);
+          const started = Date.now();
+          await end(p, port);
+          const result = (await settled(p.outcome)) as { error: BrokerError };
+          seen.push({ code: result.error.code, message: result.error.message, slow: Date.now() - started > 40 });
+          await normal();
+        }
+        expect(seen[1], why).toEqual(seen[0]);
+      }
+      // A locked vault: the same Unlock view either way (the candidates are not known yet), then the same ending.
+      const locked: unknown[] = [];
+      for (const none of [false, true]) {
+        noPasskeys = none;
+        failWith = new BrokerError("locked", "locked");
+        const p = await shown(GET);
+        const port = await attachPanel(p.id);
+        await expect(decisions.candidates(p.sender, p.id)).rejects.toMatchObject({ code: "locked" });
+        failWith = null;
+        port.serverClose();
+        const result = (await settled(p.outcome)) as { error: BrokerError };
+        locked.push({ code: result.error.code, message: result.error.message });
+        await normal();
+      }
+      expect(locked[1]).toEqual(locked[0]);
+    });
+
     test("a waiting request ends after its life (a save with its capture's), but not while a panel shows it", async () => {
       decisionTiming.lifeMs = 60;
       const p = await shown(GET);
@@ -816,7 +938,8 @@ describe("Firefox toolbar picker", () => {
       pending = { ...pending!, expiresAt: Date.now() + 60 };
       const s = await shown(SAVE, "r3");
       expect(await settled(s.outcome)).toMatchObject({ error: { code: "cancelled" } });
-      expect(dismissed()).toContain("dismiss:7:p1:false");
+      // Not a dismissal: the capture's own life removes it, when it is read (background/index.ts; B-8, 9.4b-2).
+      expect(dismissed()).toEqual([]);
       await normal();
     });
 

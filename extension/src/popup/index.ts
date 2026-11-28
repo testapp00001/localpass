@@ -6,6 +6,8 @@ import { local } from "../background/storage";
 import { timing } from "../decide/timing";
 import { BrokerError, type LoginMatch } from "../shared/protocol";
 import { browserName, userCheckName } from "../shared/platform";
+import { displayNotice, isolatedHost } from "../shared/limits";
+import { hostNode } from "../shared/shown";
 
 /** How the app confirms it is you: Windows Hello on Windows, the master password elsewhere. Known before the first render. */
 let CONFIRM = "";
@@ -146,9 +148,15 @@ function button(label: string, onClick: () => void, primary = false): HTMLButton
   return b;
 }
 
+/**
+ * What the background told this popup about the tab's captures (a save offer that ran out, a sign-in not kept because
+ * too many wait; B-8, 9.4b-2). It hands each over once, so the popup keeps them while it is open and shows them first.
+ */
+let notices: string[] = [];
+
 function show(...nodes: Node[]) {
   firstFill = null;
-  main.replaceChildren(...nodes);
+  main.replaceChildren(...notices.map((text) => h("p", { class: "error" }, displayNotice(text, 300))), ...nodes);
   hold();
   placeFocus();
 }
@@ -196,7 +204,7 @@ function loginRow(login: { id: string; title: string; username: string }, state:
       fillButton.focus();
     });
     question.replaceChildren(
-      h("p", { class: "small" }, `Saved for a different website than ${state.tab?.host ?? "this page"}. LocalPass will ask for ${CONFIRM} before it fills it here.`),
+      h("p", { class: "small" }, `Saved for a different website than ${state.tab?.host ? isolatedHost(state.tab.host) : "this page"}. LocalPass will ask for ${CONFIRM} before it fills it here.`),
       h("div", { class: "actions" }, button("Fill anyway", fill, true), back),
     );
     fillButton.remove();
@@ -269,35 +277,56 @@ function searchSection(state: PopupState): HTMLElement {
 
 // ---- states ----
 
+/** What the user does to pair (the app's pairing window must be open first). */
+const PAIR_STEPS = "Open LocalPass > Settings > Browser extension > Pair a browser, then click Pair here.";
+
+/** "123456" as "123 456", easier to compare. */
+const spaced = (code: string | undefined) => (code && /^\d{6}$/.test(code) ? `${code.slice(0, 3)} ${code.slice(3)}` : "··· ···");
+
+function pairButton(label: string) {
+  return button(label, async () => {
+    await ask({ kind: "connect" });
+    await refresh();
+  }, true);
+}
+
 function render(state: PopupState) {
-  site.textContent = state.tab?.host ?? "";
+  site.replaceChildren(...(state.tab?.host ? [hostNode(state.tab.host, 80)] : []));
   const { phase, code, detail } = state.broker;
   const retry = button("Try again", () => refresh(), true);
   switch (phase) {
     case "ready":
       return renderReady(state);
     case "unpaired":
-      return message(
-        state.broker.forgotten ? "Connect again" : "Connect to LocalPass",
-        state.broker.forgotten
-          ? "LocalPass no longer knows this browser (it was removed in the app, or the app was reset). Pair it again to keep using it here. You will confirm a code in the app."
-          : "Link this browser to the LocalPass app on this computer. You will confirm a code in the app.",
-        button(state.broker.forgotten ? "Connect again" : "Connect", async () => {
-          await ask({ kind: "connect" });
-          await refresh();
-        }, true),
-      );
+    case "pairingClosed": {
+      const forgotten = phase === "unpaired" && state.broker.forgotten;
+      const lines = [
+        phase === "pairingClosed"
+          ? "Pairing is not open in LocalPass."
+          : forgotten
+            ? "LocalPass no longer knows this browser (it was removed in the app, or the app was reset)."
+            : "This browser is not paired with LocalPass yet.",
+        PAIR_STEPS,
+      ];
+      if (phase === "unpaired" && detail) lines.unshift(detail);
+      return message(phase === "pairingClosed" ? "Open pairing in LocalPass" : forgotten ? "Pair again" : "Pair with LocalPass", lines.join(" "), pairButton("Pair"));
+    }
     case "pairing":
       return show(
-        h("h2", {}, "Confirm in LocalPass"),
-        h("p", { class: "muted" }, "Open the LocalPass app and check that it shows this code, then choose Connect."),
-        h("div", { class: "code" }, code ?? "······"),
+        h("h2", {}, "Compare the code"),
+        h("p", { class: "muted" }, `Check that LocalPass shows the same code: ${spaced(code)}. If it does, choose Approve in LocalPass.`),
+        h("div", { class: "code" }, spaced(code)),
+        button("Cancel", async () => {
+          await ask({ kind: "cancelPairing" });
+          await refresh();
+        }),
       );
     case "denied":
-      return message("Not connected", "The connection was declined in LocalPass.", button("Connect again", async () => {
-        await ask({ kind: "connect" });
-        await refresh();
-      }, true));
+      return message("Not paired", `The pairing was declined in LocalPass, or it was not approved in time. ${PAIR_STEPS}`, pairButton("Pair again"));
+    case "updateRequired":
+      return message("Update this extension", "LocalPass on this computer is newer than this extension. Update the LocalPass extension, then try again.", retry);
+    case "appOutdated":
+      return message("Update LocalPass", "An older version of LocalPass is running. Update LocalPass, or quit it and start it again, then try again.", retry);
     case "appNotRunning":
       return message(
         "LocalPass isn't available",
@@ -339,13 +368,13 @@ function renderReady(state: PopupState) {
     nodes.push(h("p", { class: "muted" }, "This page can't be filled."));
   } else if (state.logins.length) {
     const rows = state.logins.map((l: LoginMatch) => loginRow(l, state, false));
-    nodes.push(h("h2", {}, `Logins for ${state.tab.host}`), h("ul", { class: "list" }, ...rows));
+    nodes.push(h("h2", {}, `Logins for ${isolatedHost(state.tab.host ?? "")}`), h("ul", { class: "list" }, ...rows));
     show(...nodes, searchSection(state));
     // The first Fill for this site: focused when the user opened the popup (`placeFocus`), so the shortcut then Enter fills.
     firstFill = rows[0]?.querySelector("button") ?? null;
     return placeFocus();
   } else {
-    nodes.push(h("p", { class: "muted" }, `No saved logins for ${state.tab.host}. Sign in once and LocalPass will offer to save it.`));
+    nodes.push(h("p", { class: "muted" }, `No saved logins for ${isolatedHost(state.tab.host ?? "")}. Sign in once and LocalPass will offer to save it.`));
   }
   if (state.tab?.origin) nodes.push(searchSection(state));
   show(...nodes);
@@ -354,6 +383,7 @@ function renderReady(state: PopupState) {
 async function refresh() {
   try {
     const state = await ask<PopupState>({ kind: "state" });
+    notices = [...notices, ...(state.notices ?? [])];
     await confirmKnown;
     render(state);
   } catch (e) {
@@ -402,8 +432,15 @@ async function loadPasskeys() {
 
 passkeysBox.addEventListener("change", () => void local().then((area) => area.set({ passkeysEnabled: passkeysBox.checked })));
 
-chrome.runtime.onMessage.addListener((m: { kind?: string }) => {
-  if (m.kind === "brokerState") void refresh();
+/** The last connection phase announced: the popup redraws only when it changes (never for "connecting"). */
+let announced: string | undefined;
+
+chrome.runtime.onMessage.addListener((m: { kind?: string; state?: { phase?: string } }) => {
+  if (m.kind !== "brokerState") return;
+  const phase = m.state?.phase;
+  if (phase === "connecting" || (phase !== undefined && phase === announced)) return;
+  announced = phase;
+  void refresh();
 });
 
 hold();

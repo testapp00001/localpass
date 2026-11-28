@@ -159,11 +159,7 @@ pub fn sync(relay: &dyn Relay, cache: &dyn CacheApi) -> SyncOutcome {
             Ok(()) => added += 1,
             Err(hr) => {
                 failed += 1;
-                plog!(
-                    "cache: add {} failed hr={}",
-                    crate::log::short_id(&row.credential_id),
-                    crate::log::hr(hr)
-                );
+                plog!("cache: add failed hr={}", crate::log::hr(hr));
             }
         }
     }

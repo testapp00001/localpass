@@ -196,6 +196,64 @@ function findOtp(root: Element, options: DetectOptions): HTMLInputElement | null
   return [...root.querySelectorAll<HTMLInputElement>("input")].find((el) => isOtpField(el) && isFillable(el, options)) ?? null;
 }
 
+// ---- which clicks send a sign-in (B-9, 9.4b-2) ----
+
+/** The controls a click can send a sign-in with: buttons, submit and image inputs, and elements that say they are buttons. */
+const CONTROL = 'button, input[type="submit" i], input[type="image" i], input[type="button" i], [role="button"]';
+/** Words that name what a control does when it is not sending the sign-in: show or hide the password, cancel, go back, help. */
+const NOT_SUBMIT_HINT = /cancel|abort|abbrechen|annuler|\bback\b|go[\s_-]?back|\bclose\b|dismiss|reset|\bclear\b|show|hide(?!n)|reveal|toggle|visib|unmask|eye|\bview\b|forgot|\bhelp\b/i;
+/** Words that name the action of a sign-in, sign-up or password form (for a control that does not submit a form itself). */
+const SUBMIT_HINT = /sign[\s_-]?(in|on|up)|log[\s_-]?(in|on)|\bnext\b|continue|submit|\bsend\b|register|create|join|\bsave\b|change|update|proceed|\benter\b|\bgo\b|\bok\b|anmelden|weiter|connexion|suivant/i;
+
+/** What a control says about itself: its text, value, accessible name, title, name and id. */
+function controlText(el: Element): string {
+  const input = el instanceof HTMLInputElement ? el.value : "";
+  return [el.textContent ?? "", input, attr(el, "aria-label"), attr(el, "title"), attr(el, "name"), el.id].join(" ");
+}
+
+/**
+ * A control that switches something on the form rather than sending it: a pressed or expanded state, a menu, one that
+ * controls a box of the form (show password), or one whose name says show, hide, cancel, back, reset or similar.
+ */
+export function isOtherAction(el: Element, form: LoginForm): boolean {
+  if (el.hasAttribute("aria-pressed") || el.hasAttribute("aria-expanded") || el.hasAttribute("aria-haspopup")) return true;
+  const type = (el.getAttribute("type") ?? "").toLowerCase();
+  if (type === "reset") return true;
+  const controls = attr(el, "aria-controls").split(/\s+/).filter(Boolean);
+  const boxes = [form.username, form.password, form.otp, ...form.extraPasswords].filter((b): b is HTMLInputElement => !!b);
+  if (controls.some((id) => boxes.some((b) => b.id === id))) return true;
+  return NOT_SUBMIT_HINT.test(controlText(el));
+}
+
+/** A real submit button of a <form>: `<button>` of type submit (also with no type) or `input[type=submit|image]`, with a form owner. */
+function submitsItsForm(el: Element): boolean {
+  if (el instanceof HTMLButtonElement) return el.type === "submit" && !!el.form;
+  if (el instanceof HTMLInputElement) return (el.type === "submit" || el.type === "image") && !!el.form;
+  return false;
+}
+
+/**
+ * Whether a click on `target` sends the sign-in of `form` (B-9). Only:
+ * - a real submit button of the form (it submits it), unless it names another action (Cancel, Show password, ...);
+ * - in a custom sign-in without a real form submit (a single-page site whose action is a `type="button"` button, an
+ *   `input type=button` or an element with `role="button"`): the form's only such control, or the one whose name says
+ *   it sends the form (Sign in, Log in, Next, Continue, Submit, Sign up, Create, Save, ...).
+ * Never a toggle (`aria-pressed`, `aria-expanded`, a menu, `aria-controls` naming a box of the form), a reset button,
+ * or a control that names another action. A link (`<a>` with no button role) never counts. Enter in a box of the form
+ * and the form's submit event are handled by the caller.
+ */
+export function isSubmitClick(target: Element | null, form: LoginForm, options: DetectOptions = {}): boolean {
+  const el = target?.closest?.(CONTROL);
+  if (!el || !form.root.contains(el)) return false;
+  if (isOtherAction(el, form)) return false;
+  if (submitsItsForm(el)) return true;
+  const shown = [...form.root.querySelectorAll(CONTROL)].filter((c) => !isOtherAction(c, form) && (!(c instanceof HTMLElement) || isVisible(c, options)));
+  // A form with a submit button the user can see sends with it; a click on another plain button there is something else.
+  if (shown.some(submitsItsForm)) return false;
+  if (shown.length === 1 && shown[0] === el) return true;
+  return SUBMIT_HINT.test(controlText(el));
+}
+
 /** Sets a field's value the way a user typing would, so frameworks (React, Vue) notice. */
 export function setValue(el: HTMLInputElement, value: string): void {
   const setter =

@@ -41,8 +41,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             )
             Log.i(TAG, "background sync: $summary")
             Result.success()
-        } catch (e: Throwable) {
-            Log.w(TAG, "background sync failed", e)
+        } catch (_: Throwable) {
+            Log.w(TAG, "background sync failed")
             Result.retry()
         } finally {
             lock.release()

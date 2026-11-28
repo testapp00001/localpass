@@ -270,6 +270,11 @@ pub trait ClientBook: Send + Sync {
     fn has_provider(&self) -> bool;
     /// Forgets every paired Windows provider; returns how many.
     fn forget_providers(&self) -> io::Result<usize>;
+    /// Opens the app's pairing window for the provider only (9.3c, L-5): the provider's `pair`
+    /// runs because the user pressed "Pair" in Settings, which is the user opening it.
+    fn open_provider_pairing(&self) -> Result<(), String>;
+    /// Closes the pairing window again (after the provider's `pair` ended, however it ended).
+    fn close_pairing(&self);
 }
 
 // ---- the fixed PowerShell scripts ----

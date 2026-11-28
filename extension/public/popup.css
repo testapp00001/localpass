@@ -3,7 +3,10 @@
 * { box-sizing: border-box; }
 body { margin: 0; width: 340px; font: 13px/1.4 system-ui, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: var(--bg); }
 header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
-header #site { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header #site { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
+/* The host inside it is an isolated left-to-right run (`hostNode`); the right-to-left box cuts a long one from the left,
+   so its registrable domain stays visible (L-15). */
+header #site .host { direction: ltr; unicode-bidi: isolate; }
 main { padding: 12px 14px; min-height: 80px; max-height: 360px; overflow: auto; }
 footer { padding: 10px 14px; border-top: 1px solid var(--line); }
 .muted { color: var(--muted); }

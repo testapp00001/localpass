@@ -3,6 +3,7 @@ name = "lp-engine"
 description = "LocalPass engine: vault session, items, pairing, revocation and sync lifecycle"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
@@ -12,6 +13,7 @@ keyring = ["dep:secret-service"]
 
 [dependencies]
 lp-core.workspace = true
+lp-files.workspace = true
 lp-store.workspace = true
 lp-sync.workspace = true
 lp-import.workspace = true

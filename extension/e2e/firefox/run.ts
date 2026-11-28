@@ -167,22 +167,22 @@ try {
   await h.trustedClick(login, badge);
   let win = await h.decisionWindow();
   const why = await h.waitWindowText(win, /LocalPass icon/);
-  check("an unpaired browser is told to connect", /LocalPass icon.*Connect/.test(why), why);
+  check("an unpaired browser is told to connect", /LocalPass icon.*Pair/.test(why), why);
 
   // BiDi cannot navigate a tab to moz-extension://, but the window (an extension page) can open the popup in a tab.
   await h.ev(win, `chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }).then(() => "ok")`);
   popup = (await h.waitFor("the popup tab", async () => (await h.find("popup.html"))[0])).context;
-  await h.waitFor("the connect offer", async () => (await h.ev<string>(popup, "document.body.innerText")).includes("Connect to LocalPass"), 20000);
-  await h.clickWindow(popup, "Connect"); // the popup in a tab is held for 0.6 s (8.3c)
+  await h.waitFor("the connect offer", async () => (await h.ev<string>(popup, "document.body.innerText")).includes("Pair with LocalPass"), 20000);
+  await h.clickWindow(popup, "Pair"); // the popup in a tab is held for 0.6 s (8.3c)
   const paired = await h.waitForHost((l) => l.startsWith("PAIRED"));
   check("the app is asked to approve a Firefox extension", /PAIRED Firefox extension code=\d{6}/.test(paired), paired);
-  await h.waitFor("the popup to be connected", async () => !(await h.ev<string>(popup, "document.body.innerText")).includes("Connect to LocalPass"), 10000);
+  await h.waitFor("the popup to be connected", async () => !(await h.ev<string>(popup, "document.body.innerText")).includes("Pair with LocalPass"), 10000);
   check("the popup is connected", true);
   // (The popup stays open as a control surface for the extension's own pages, e.g. its passkeys switch.)
   await h.closeContext(win);
   check("the window closes", await h.windowGone(win));
 
-  // 2. The badge: a page-made click opens nothing, a real click opens one window, a second real click replaces it.
+  // 2. The badge: a page-made click opens nothing. A real click opens one picker.
   await h.ev(login, "document.getElementById('u').blur(), document.getElementById('u').focus()");
   const ready = await h.waitFor("a ready badge", async () => {
     const b = await h.badgeRect(login);
@@ -211,11 +211,22 @@ try {
   check("the window never carries the password", !list.includes("alice-secret"));
   check("one window is open", (await h.find("decide.html")).length === 1);
   await h.trustedClick(login, ready);
-  await sleep(1500);
-  const again = await h.find("decide.html");
-  check("a second click replaces the window (one per tab)", again.length === 1 && again[0]!.context !== win, `${again.length} open`);
-  win = again[0]!.context;
+  check("a second click closes the previous picker", await h.windowGone(win));
+  const previous = win;
+  try {
+    win = await h.decisionWindow([previous], 2000);
+  } catch (e) {
+    if (!previous.startsWith("panel:")) throw e;
+    // Firefox may use the outside click to dismiss its native panel before the badge receives a click.
+    const badge = await h.waitFor("the badge after dismissing the panel", async () => {
+      const position = await h.badgeRect(login);
+      return position?.ready ? position : false;
+    });
+    await h.trustedClick(login, badge);
+    win = await h.decisionWindow([previous]);
+  }
   await h.waitWindowText(win, /Fill a login/);
+  check("only one picker is open after reopening", (await h.find("decide.html")).length === 1);
 
   // The window holds its acting controls for a moment after it shows or regains focus (8.3c: marked, not greyed out).
   const heldState = (selector: string) => `(() => { const b = document.querySelector(${JSON.stringify(selector)}); return b ? (b.disabled ? 'disabled' : String(b.getAttribute('aria-disabled') === 'true')) : 'none'; })()`;
@@ -308,7 +319,7 @@ try {
   await h.waitFor("the first Fill to have the focus", async () => (await h.ev<string>(toolbarPopup, "document.activeElement?.textContent ?? ''")) === "Fill", 8000).catch(() => {});
   const popupFocus = await h.ev<string>(
     toolbarPopup,
-    `JSON.stringify({ active: document.activeElement?.textContent ?? '', own: !!document.activeElement?.closest('ul.list') && document.querySelector('h2')?.textContent === 'Logins for localhost', held: document.querySelectorAll('[aria-disabled]').length })`,
+    `JSON.stringify({ active: document.activeElement?.textContent ?? '', own: !!document.activeElement?.closest('ul.list') && document.querySelector('h2')?.textContent === 'Logins for \u2066localhost\u2069', held: document.querySelectorAll('[aria-disabled]').length })`,
   );
   check("a popup the user opened focuses the first Fill for this site, and nothing is held", popupFocus === JSON.stringify({ active: "Fill", own: true, held: 0 }), popupFocus);
   await h.pressKey(toolbarPopup, "Enter");
@@ -574,10 +585,10 @@ try {
   check("then the tab has its normal popup again, without a badge", normal(await toolbarIs(normal)));
   h.hostCommand("auto-unlock");
 
-  // 4b. Only a new login or a changed password is offered (8.2). The app is asked (checkLogin) before the offer, but only
-  // for a sign-in the user sent (a trusted click or Enter key: the capture's `byUser`, 8.6 F1). A page's own submit
-  // (`requestSubmit()`, whose submit event is trusted too) is offered as a plain save without asking the app, so a page
-  // cannot use the answer to test passwords. Here the user's sign-ins go through WebDriver BiDi `input.performActions`.
+  // 4b. Every sign-in gets the same offer, whether the login is new, saved already, a changed password or a page's guess
+  // (L-14, 9.4b-1): nothing is asked of the app before Save, and what saving did is told after it. The user's sign-ins go
+  // through WebDriver BiDi `input.performActions`; a page's own submit is `requestSubmit()`. (9.4b-1 changed these
+  // expectations on Windows, where Firefox cannot run: NOT RUN yet, run this first on Linux.)
   /** Types a login into a new login tab and sends it as the user: a real click on Sign in, or Enter in the password box. */
   const typeAndSend = async (user: string, pass: string, how: "click" | "enter") => {
     const tab = await h.newTab(`${site}/login`);
@@ -589,71 +600,72 @@ try {
     }
     return tab;
   };
-  /** The capture the background keeps for the active tab (session storage `pending:<tab>`), without its password. */
-  const capturedHere = async (): Promise<{ username?: string; byUser?: unknown; update?: unknown } | null> =>
+  /** The keys of the newest capture the background keeps for the active tab (session storage `pending:<tab>`, a queue since 9.4b-2), never values. */
+  const capturedKeys = async (): Promise<string[] | null> =>
     JSON.parse(
       await h.ev<string>(
         popup,
-        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const p = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; return JSON.stringify(p ? { username: p.username, byUser: p.byUser, update: p.update } : null); })`,
+        `chrome.tabs.query({ active: true, currentWindow: true }).then(async ([t]) => { const q = (await chrome.storage.session.get("pending:" + t.id))["pending:" + t.id]; const p = Array.isArray(q) ? q.at(-1) : null; return JSON.stringify(p ? Object.keys(p).sort() : null); })`,
       ),
     );
+  const SAME_OFFER = /^localhost \|.*Save this login to LocalPass\?.*on localhost.*\| Save \|/;
 
-  // Measured first: Firefox marks a real Enter key in the password box as sent by the user (a new login, so it is offered).
+  // A real Enter key in the password box sends a new login: offered.
   await typeAndSend("mia", "mia-password", "enter");
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Save this login.*mia on localhost/);
-  const miaCapture = await capturedHere();
-  check("a real Enter key in the password box is a sign-in the user sent (byUser)", miaCapture?.username === "mia" && miaCapture.byUser === true, JSON.stringify(miaCapture));
+  const miaKeys = await capturedKeys();
+  check("a capture stores only submission and queue fields", JSON.stringify(miaKeys) === JSON.stringify(["at", "decisionId", "id", "offered", "origin", "password", "tabId", "username"]), JSON.stringify(miaKeys));
   await h.clickWindow(win, "Not now");
   await h.windowGone(win);
 
+  // A saved login typed and sent by the user: the same offer; Save says it was saved already.
   await typeAndSend("alice", "alice-secret", "click");
-  await noWindow("a saved login typed by hand is not offered", 3000);
-  await typeAndSend(" Alice", "alice-secret", "enter");
-  await noWindow("a saved login typed with other case and spaces is not offered", 3000);
+  win = await h.decisionWindow();
+  const savedOffer = await h.waitWindowText(win, /Save this login|Update the saved/);
+  check("a saved login the user sent gets the same save offer", SAME_OFFER.test(savedOffer) && /alice on localhost/.test(savedOffer) && !/Update/.test(savedOffer), savedOffer);
+  await h.clickWindow(win, "Save");
+  const already = await h.waitWindowText(win, /Already saved/, 8000);
+  check("after Save the window says it was saved already", /Already saved\./.test(already), already);
+  await h.windowGone(win, 6000);
+  check("no second login was made", h.vault().filter((i) => i.username === "alice").length === 1);
 
-  // F1: the same sign-ins sent by a page script are not checked with the app: offered as a plain save, never dropped, never
-  // "Update".
+  // The same sign-ins sent by a page script: the same offer.
   await typeAndSubmit("alice", "alice-secret");
   win = await h.decisionWindow();
   const pageSaved = await h.waitWindowText(win, /Save this login|Update the saved/);
-  const pageSavedCapture = await capturedHere();
-  check("a saved login that a page script submitted is offered as a plain save (not checked with the app)", /Save this login to LocalPass\?.*alice on localhost/.test(pageSaved) && !/Update/.test(pageSaved), pageSaved);
-  check("a page script's submit is not a sign-in the user sent", pageSavedCapture?.byUser === false && pageSavedCapture.update === undefined, JSON.stringify(pageSavedCapture));
+  check("a saved login that a page script submitted gets the same offer", SAME_OFFER.test(pageSaved) && /alice on localhost/.test(pageSaved), pageSaved);
   await h.clickWindow(win, "Not now");
   check("Not now closes that offer", await h.windowGone(win));
   await typeAndSubmit("bob", "bob-changed");
   win = await h.decisionWindow();
   const pageChanged = await h.waitWindowText(win, /Save this login|Update the saved/);
-  check("a changed password that a page script submitted is offered as \"Save this login\", not as an update", /Save this login to LocalPass\?.*bob on localhost/.test(pageChanged) && !/Update/.test(pageChanged), pageChanged);
+  check("a changed password that a page script submitted gets the same offer", SAME_OFFER.test(pageChanged) && /bob on localhost/.test(pageChanged) && !/Update/.test(pageChanged), pageChanged);
   await h.clickWindow(win, "Not now");
   check("Not now closes that offer too", await h.windowGone(win));
   check("the page-submitted offers saved nothing", h.vault().filter((i) => i.username === "alice").length === 1 && h.vault().some((i) => i.username === "bob" && i.password === "bob-password"));
 
+  // A changed password sent by the user: the same offer; Save updates it (the app's Replace? is answered yes here).
   await typeAndSend("bob", "bob-changed", "click");
   win = await h.decisionWindow();
-  await h.waitWindowText(win, /Update the saved password|Save this login/);
-  const changedCapture = await capturedHere();
-  check("a real click on Sign in is a sign-in the user sent, and the app's answer is kept (byUser, update)", changedCapture?.byUser === true && changedCapture.update === true, JSON.stringify(changedCapture));
-  const update = await h.waitWindowText(win, /Update the saved password/);
-  check("a changed password is offered as an update", /^localhost \|.*Update the saved password in LocalPass\?.*bob on localhost.*\| Update \|/.test(update), update);
-  check("the update window never shows the password", !update.includes("bob-changed"));
-  await h.clickWindow(win, "Update");
+  const changedOffer = await h.waitWindowText(win, /Save this login|Update the saved/);
+  check("a changed password the user sent gets the same offer", SAME_OFFER.test(changedOffer) && /bob on localhost/.test(changedOffer) && !/Update/.test(changedOffer), changedOffer);
+  check("the offer never shows the password", !changedOffer.includes("bob-changed"));
+  await h.clickWindow(win, "Save");
   const updated = await h.waitWindowText(win, /updated/, 8000);
-  check("the window says the password was updated", /Password updated in LocalPass/.test(updated), updated);
+  check("after Save the window says the password was updated", /Password updated in LocalPass/.test(updated), updated);
   const afterUpdate = await h.waitForVault((all) => all.some((i) => i.username === "bob" && i.password === "bob-changed"));
   check("the saved login has the new password and no second login was made", afterUpdate.filter((i) => i.username === "bob").length === 1 && afterUpdate.some((i) => i.username === "bob" && i.password === "bob-changed"));
   await h.windowGone(win, 6000);
 
-  // After the background stopped (Firefox suspends an idle event page; the app may also have been restarted), the
-  // connection is gone. A page's own submit (requestSubmit, which fires a trusted submit event) must not reconnect, so that
-  // sign-in cannot be checked and is offered as before; a real click on Sign in reconnects and the saved login is not offered.
+  // After the background stopped (Firefox suspends an idle event page), a page's own submit and the user's real click
+  // are offered alike.
   const stopped = await h.terminateBackground();
   check("the background page was stopped", stopped === "stopped", stopped);
   await typeAndSubmit("alice", "alice-secret");
   win = await h.decisionWindow();
   const unchecked = await h.waitWindowText(win, /Save this login/);
-  check("after a restart, a sign-in the page itself submitted is not checked (offered as before; it may not connect)", /Save this login to LocalPass\?.*alice on localhost/.test(unchecked), unchecked);
+  check("after a restart, a sign-in the page itself submitted is offered", SAME_OFFER.test(unchecked) && /alice on localhost/.test(unchecked), unchecked);
   await h.clickWindow(win, "Not now");
   await h.windowGone(win);
   await h.terminateBackground();
@@ -661,7 +673,11 @@ try {
   await h.ev(real, `document.getElementById('u').value = 'alice', document.getElementById('p').value = 'alice-secret'`);
   await h.clickElement(real, "#go");
   await h.waitFor("the dashboard", async () => (await h.ev<string>(real, "location.pathname")) === "/dashboard");
-  await noWindow("after a restart, a saved login the user sent with a real click is checked and not offered", 3500);
+  win = await h.decisionWindow();
+  const realOffer = await h.waitWindowText(win, /Save this login/);
+  check("after a restart, a saved login the user sent is offered the same way", SAME_OFFER.test(realOffer) && /alice on localhost/.test(realOffer), realOffer);
+  await h.clickWindow(win, "Not now");
+  await h.windowGone(win);
 
   // A two-step sign-in filled by LocalPass on both steps is not offered.
   const twoStep = await h.newTab(`${site}/two-step`);
@@ -924,6 +940,7 @@ try {
   await h.closeContext(win);
   const oldClosed = await status(p, /^error:/);
   check("Firefox below 149: closing the passkey window refuses the request (NotAllowedError)", oldClosed.startsWith("error:NotAllowedError"), oldClosed);
+  await h.windowGone(win);
   await h.ev<string>(popup, `browser.runtime.getBackgroundPage().then((bg) => { bg.chrome.runtime.getBrowserInfo = bg.__lpRealInfo; return "ok"; })`);
 
   if (process.env.SLOW) {
@@ -939,33 +956,37 @@ try {
   // 9. The wrapper's objects behave like the browser's (plan 6.6): shape of the credential a page gets back. Last, because the
   // registration replaces the passkey the relying party knows.
   p = await passkeyTab();
-  const shapeGet = h.ev<string>(p, `(async () => {
+  await h.ev(p, `(async () => {
     const options = await (await fetch('/api/auth/options', { method: 'POST' })).json();
-    const c = await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) });
-    return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, isCred: c instanceof Credential, type: c.type, idIsString: typeof c.id === 'string', raw: c.rawId instanceof ArrayBuffer,
+    window.__lpShapeResult = navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) }).then(async (c) =>
+      JSON.stringify({ isPKC: c instanceof PublicKeyCredential, isCred: c instanceof Credential, type: c.type, idIsString: typeof c.id === 'string', raw: c.rawId instanceof ArrayBuffer,
       resp: c.response instanceof AuthenticatorAssertionResponse, respBuffers: [c.response.clientDataJSON, c.response.authenticatorData, c.response.signature].every((b) => b instanceof ArrayBuffer),
-      toJSON: typeof c.toJSON, jsonKeys: Object.keys(c.toJSON()).sort().join(), ext: JSON.stringify(c.getClientExtensionResults()), cond: await PublicKeyCredential.isConditionalMediationAvailable() });
+      toJSON: typeof c.toJSON, jsonKeys: Object.keys(c.toJSON()).sort().join(), ext: JSON.stringify(c.getClientExtensionResults()), cond: await PublicKeyCredential.isConditionalMediationAvailable() }));
+    return 'started';
   })()`);
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Choose a passkey/);
   await h.clickWindow(win, /alice/);
-  const g = JSON.parse(await shapeGet) as Record<string, unknown>;
+  const g = JSON.parse(await h.ev<string>(p, "window.__lpShapeResult")) as Record<string, unknown>;
   check("a sign-in result is a PublicKeyCredential with an assertion response", g.isPKC === true && g.isCred === true && g.type === "public-key" && g.idIsString === true && g.raw === true && g.resp === true && g.respBuffers === true, JSON.stringify(g));
   check("it has toJSON and getClientExtensionResults like the browser's", g.toJSON === "function" && /clientExtensionResults/.test(String(g.jsonKeys)) && g.ext === "{}", `${g.jsonKeys} ${g.ext}`);
   check("isConditionalMediationAvailable answers (Firefox's own answer: LocalPass leaves conditional requests to it)", typeof g.cond === "boolean", String(g.cond));
+  await h.windowGone(win);
 
   p = await passkeyTab();
-  const shapeCreate = h.ev<string>(p, `(async () => {
+  await h.ev(p, `(async () => {
     const options = await (await fetch('/api/register/options', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ exclude: false }) })).json();
-    const c = await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) });
-    const r = c.response;
-    return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, resp: r instanceof AuthenticatorAttestationResponse, getPublicKey: r.getPublicKey() instanceof ArrayBuffer, alg: r.getPublicKeyAlgorithm(), authData: r.getAuthenticatorData() instanceof ArrayBuffer,
-      transports: JSON.stringify(r.getTransports()), jsonResp: Object.keys(c.toJSON().response).sort().join() });
+    window.__lpShapeResult = navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) }).then((c) => {
+      const r = c.response;
+      return JSON.stringify({ isPKC: c instanceof PublicKeyCredential, resp: r instanceof AuthenticatorAttestationResponse, getPublicKey: r.getPublicKey() instanceof ArrayBuffer, alg: r.getPublicKeyAlgorithm(), authData: r.getAuthenticatorData() instanceof ArrayBuffer,
+        transports: JSON.stringify(r.getTransports()), jsonResp: Object.keys(c.toJSON().response).sort().join() });
+    });
+    return 'started';
   })()`);
   win = await h.decisionWindow();
   await h.waitWindowText(win, /Create a passkey/);
   await h.clickWindow(win, "Create passkey");
-  const c = JSON.parse(await shapeCreate) as Record<string, unknown>;
+  const c = JSON.parse(await h.ev<string>(p, "window.__lpShapeResult")) as Record<string, unknown>;
   check("a registration result is a PublicKeyCredential with an attestation response and its accessors", c.isPKC === true && c.resp === true && c.getPublicKey === true && c.alg === -7 && c.authData === true, JSON.stringify(c));
 } catch (e) {
   console.error(e);

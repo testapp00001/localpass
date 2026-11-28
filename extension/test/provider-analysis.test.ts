@@ -11,11 +11,11 @@ const line = (time: string, text: string) => `2026-10-21 ${time} ${T} ${text}`;
 const TX = "8D3860D3-0253-4FDD-9B81-C386AC7B2FFC";
 
 const goodRegistration = [
-  line("12:40:49.100", `MakeCredential tx=${TX} hWnd=0x508ca cbReq=179 cbSig=96`),
+  line("12:40:49.100", `MakeCredential tx=${TX} hWnd=0x508ca`),
   line("12:40:49.101", "request signature ok (Sha256)"),
-  line("12:40:51.900", "the app created credential 1a2b3c4d"),
-  line("12:40:51.950", "credential cache: added 1a2b3c4d"),
-  line("12:40:51.980", `tx=${TX} finished hr=0x00000000 responseBytes=312`),
+  line("12:40:51.900", "the app created a credential"),
+  line("12:40:51.950", "credential cache: added a credential"),
+  line("12:40:51.980", `tx=${TX} finished hr=0x00000000`),
 ].join("\n");
 
 const oneHello = [
@@ -41,7 +41,7 @@ describe("provider.log", () => {
 
   test("a failed call shows up as non-zero hr on the operation and the transaction", () => {
     const a = analyseProvider(
-      [line("12:41:10.480", `GetAssertion tx=${TX} hWnd=0x1 cbReq=10 cbSig=96`), line("12:41:10.485", "operation failed: cancelled or not approved -> hr=0x80090036"), line("12:41:10.486", `tx=${TX} finished hr=0x80090036 responseBytes=0`)].join("\n"),
+      [line("12:41:10.480", `GetAssertion tx=${TX} hWnd=0x1`), line("12:41:10.485", "operation failed hr=0x80090036"), line("12:41:10.486", `tx=${TX} finished hr=0x80090036`)].join("\n"),
     );
     expect(a.txs[0]).toMatchObject({ op: "GetAssertion", hr: "0x80090036" });
     expect(a.nonZero).toHaveLength(2);
@@ -69,8 +69,8 @@ describe("provider.log", () => {
   test("CancelOperation lines and the app start are picked out", () => {
     const a = analyseProvider(
       [
-        line("12:00:00.001", "LocalPass is not running: starting C:\\app\\localpass.exe"),
-        line("12:00:00.900", "started C:\\app\\localpass.exe with createprocess (pid 1234)"),
+        line("12:00:00.001", "LocalPass is not running: starting the app"),
+        line("12:00:00.900", "started the app with CreateProcess (pid 1234)"),
         line("12:00:03.000", `CancelOperation tx=${TX}: cancelling; signature covers request`),
       ].join("\n"),
     );

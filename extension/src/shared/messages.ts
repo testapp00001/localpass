@@ -6,7 +6,10 @@ import type { ItemSummary, LoginFill, LoginMatch, PasskeyCandidate, SaveOutcome 
 export type ToBackground =
   /** Popup: connection, vault state and the logins for the active tab. */
   | { kind: "state" }
+  /** Popup: the user's Pair click (the only way pairing starts). */
   | { kind: "connect" }
+  /** Popup: the user cancelled a pairing that waits for the code to be compared. */
+  | { kind: "cancelPairing" }
   /** Popup: ask the app to unlock. */
   | { kind: "unlock" }
   /**
@@ -86,12 +89,14 @@ export type DecisionAnswer =
 /**
  * What the decision panel (or window) shows: the site is the one the browser reported for the asking frame (for a
  * save, the one it reported for the sign-in). `working`: an answer (or the app's Unlock) is being carried
- * out. `failed`: what went wrong the last time an answer was carried out while no panel showed it.
+ * out. `failed`: what went wrong the last time an answer was carried out while no panel showed it. A save: `expired`, its
+ * capture ran out (nothing can be saved any more); `notices`, what the user is told about the tab's other captures (one
+ * ran out, one was not kept because too many wait).
  */
 export type DecisionInfo = { origin: string; host: string; working?: boolean; failed?: string } & (
   | { decision: "passkeyCreate"; request: PasskeyCreateInput }
   | { decision: "passkeyGet"; rpId: string }
-  | { decision: "saveLogin"; username: string; update: boolean }
+  | { decision: "saveLogin"; username: string; expired?: true; notices?: string[] }
   | { decision: "chooseLogin"; newPassword: boolean; passkeys: boolean }
 );
 
@@ -112,9 +117,18 @@ export interface DecisionDone {
   message?: string;
 }
 
-export type ToContent =
-  /** `origin`: the site the password was fetched for; the page drops the fill if it is not that. */
-  { kind: "doFill"; fill: LoginFill; origin: string };
+/**
+ * The popup's Fill (9.4a): the background asks the tab's top document to open a port named `FILL_PORT` + `nonce`
+ * (one-time); the reply says whether it did. The fill goes only through that port (`FillDelivery`), never by a
+ * message to the tab: the port belongs to that one document, so a navigation or a closed tab ends it.
+ */
+export type ToContent = { kind: "fillConnect"; nonce: string };
+
+/** The name prefix of the port a top document opens for the popup's Fill. */
+export const FILL_PORT = "fill:";
+
+/** On the fill port, from the background. `origin`: the site the password was fetched for; the page drops it if it is not its own. */
+export type FillDelivery = { kind: "doFill"; fill: LoginFill; origin: string };
 
 export type Reply<T> = { ok: true; data: T } | { ok: false; code: string; message: string };
 
@@ -124,6 +138,8 @@ export interface PopupState {
   logins: LoginMatch[];
   /** The vault status when the popup asked, if connected. */
   vault: "locked" | "unlocked" | "noVault" | null;
+  /** What the user is told about the tab's captures (one ran out, one was not kept); shown once. */
+  notices: string[];
 }
 
 /** What a content script learns for its field's badge: "ok" or why LocalPass cannot help, and whether there are logins. */
@@ -147,8 +163,6 @@ export interface PendingSave {
   id: string;
   origin: string;
   username: string;
-  /** The app said this would change the password of a saved login ("Update the saved password?"). */
-  update?: boolean;
 }
 
 export interface PrivacyState {

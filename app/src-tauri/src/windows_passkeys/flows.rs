@@ -168,7 +168,7 @@ pub fn setup(ctx: &Ctx<'_>) -> Result<Status, String> {
     {
         // Registered from somewhere else (the app was moved or reinstalled): one identity cannot be
         // registered from two folders, so the old registration goes first. Windows' switch resets.
-        tracing::info!(from = %found.install_location.display(), "windows passkeys: replacing a registration from another folder");
+        tracing::info!("windows passkeys: replacing a registration from another folder");
         unregister_and_remove(ctx)?;
         package = None;
     }
@@ -292,7 +292,12 @@ pub fn pair(ctx: &Ctx<'_>) -> Result<Status, String> {
     ctx.clients
         .forget_providers()
         .map_err(|e| format!("Could not forget the old pairing: {e}"))?;
-    let out = ctx.provider("pair", &["--force"], PAIR_TIMEOUT)?;
+    // The broker hears a new client only while the pairing window is open (9.3c, L-5); this
+    // button is the user opening it, for the provider only. Closed again however `pair` ends.
+    ctx.clients.open_provider_pairing()?;
+    let out = ctx.provider("pair", &["--force"], PAIR_TIMEOUT);
+    ctx.clients.close_pairing();
+    let out = out?;
     if !out.success() {
         return Err(format!("Pairing did not finish: {}", out.message()));
     }
@@ -351,8 +356,8 @@ pub fn refresh_app_path(ctx: &Ctx<'_>) -> Result<Refresh, String> {
 pub enum CacheSync {
     /// Not applicable now (not set up, not turned on, not paired); the reason, for the log.
     Skipped(&'static str),
-    /// The provider's summary line.
-    Done(String),
+    /// The provider completed the sync.
+    Done,
 }
 
 /// Asks the provider to mirror the vault's passkeys into Windows' credential cache. Needs the vault
@@ -380,7 +385,7 @@ pub fn sync_cache(ctx: &Ctx<'_>) -> Result<CacheSync, String> {
     }
     let out = ctx.provider("sync-cache", &[], SYNC_TIMEOUT)?;
     if out.success() {
-        Ok(CacheSync::Done(out.message()))
+        Ok(CacheSync::Done)
     } else {
         Err(format!("sync-cache failed: {}", out.message()))
     }

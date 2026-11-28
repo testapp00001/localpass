@@ -2,20 +2,26 @@
 //! Windows Hello check all go through the UI, and paired clients are kept encrypted next to
 //! the vault. The broker runs on Windows (named pipe) and Linux (Unix socket).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(not(windows))]
+use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lp_broker::check::{Approvals, Session};
 use lp_broker::server::BoxFuture;
-use lp_broker::{Broker, ClientRecord, ClientStore, Host, OverwritePrompt, PairingPrompt, Policy};
+use lp_broker::startup::{ListenerStatus, Retry};
+use lp_broker::{
+    Broker, ClientRecord, ClientStore, Host, OverwritePrompt, PairingPrompt, PairingStatus, Policy,
+    UnlockOutcome, UserCheck,
+};
 use lp_engine::{Engine, LocalProtect, VaultStatus};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use crate::AppState;
 
@@ -29,30 +35,34 @@ pub struct ClientFile {
     clients: Mutex<BTreeMap<String, ClientRecord>>,
     /// The file existed but could not be read: the first save keeps a copy of it (RA-5).
     unreadable: AtomicBool,
+    /// Writes the file (a seam for tests: a failing writer).
+    write: Box<WriteFile>,
 }
+
+type WriteFile = dyn Fn(&Path, &[u8]) -> io::Result<()> + Send + Sync;
 
 impl ClientFile {
     pub fn load(path: PathBuf, protector: Arc<dyn LocalProtect>) -> Self {
         let mut unreadable = false;
-        let clients = match std::fs::read(&path) {
+        let clients = match lp_files::read_secret(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {
-                warn!(error = %e, "could not read the paired clients; starting empty");
+                warn!(kind = ?e.kind(), "could not read the paired clients; starting empty");
                 unreadable = true;
                 BTreeMap::new()
             }
             Ok(blob) => {
                 let list = protector
                     .unprotect(CLIENTS_PURPOSE, &blob)
-                    .map_err(|e| e.to_string())
+                    .map_err(|_| "could not decrypt the paired clients")
                     .and_then(|plain| {
                         serde_json::from_slice::<Vec<ClientRecord>>(&plain)
-                            .map_err(|e| e.to_string())
+                            .map_err(|_| "could not parse the paired clients")
                     });
                 match list {
                     Ok(list) => list.into_iter().map(|c| (c.id.clone(), c)).collect(),
                     Err(e) => {
-                        warn!(error = %e, "could not read the paired clients; starting empty");
+                        warn!(error = e, "starting with no paired clients");
                         unreadable = true;
                         BTreeMap::new()
                     }
@@ -64,24 +74,45 @@ impl ClientFile {
             protector,
             clients: Mutex::new(clients),
             unreadable: AtomicBool::new(unreadable),
+            write: Box::new(lp_files::write),
         }
     }
 
+    #[cfg(test)]
+    fn with_writer(mut self, write: Box<WriteFile>) -> Self {
+        self.write = write;
+        self
+    }
+
+    /// Writes `clients` as the new file. Callers change their map in memory only after this
+    /// succeeded, so memory and file always agree.
     fn save(&self, clients: &BTreeMap<String, ClientRecord>) -> io::Result<()> {
         let list: Vec<&ClientRecord> = clients.values().collect();
-        let plain = serde_json::to_vec(&list).map_err(io::Error::other)?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&list).map_err(io::Error::other)?);
         let blob = self
             .protector
             .protect(CLIENTS_PURPOSE, &plain)
             .map_err(io::Error::other)?;
-        if self.unreadable.swap(false, Ordering::SeqCst) {
-            // A file we could not read is about to be replaced (the next pairing). A later start, or a
-            // person, may still be able to use it, so keep the bytes.
-            let _ = std::fs::copy(&self.path, self.path.with_extension("unreadable"));
+        // Keep the old bytes before replacing a file we could not interpret (the next pairing).
+        if self.unreadable.load(Ordering::SeqCst)
+            && let Ok(bytes) = lp_files::read_secret(&self.path)
+        {
+            let _ = lp_files::write(&self.path.with_extension("unreadable"), &bytes);
         }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, &self.path)
+        (self.write)(&self.path, &blob)?;
+        self.unreadable.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Applies `change` to a copy of the clients, writes that, and only then makes it the clients
+    /// in memory. On a write error nothing changes.
+    fn update(&self, change: impl FnOnce(&mut BTreeMap<String, ClientRecord>)) -> io::Result<()> {
+        let mut clients = self.clients.lock().expect("clients");
+        let mut next = clients.clone();
+        change(&mut next);
+        self.save(&next)?;
+        *clients = next;
+        Ok(())
     }
 }
 
@@ -91,15 +122,21 @@ impl ClientStore for ClientFile {
     }
 
     fn insert(&self, record: ClientRecord) -> io::Result<()> {
-        let mut clients = self.clients.lock().expect("clients");
-        clients.insert(record.id.clone(), record);
-        self.save(&clients)
+        self.update(|clients| {
+            clients.insert(record.id.clone(), record);
+        })
     }
 
+    /// B-3: the client stays (in memory and in the file) unless the new file was written, so a
+    /// failed removal is visible and can be tried again; [`BrokerState::forget_client`] still
+    /// closes its connections.
     fn remove(&self, id: &str) -> io::Result<()> {
-        let mut clients = self.clients.lock().expect("clients");
-        clients.remove(id);
-        self.save(&clients)
+        if !self.clients.lock().expect("clients").contains_key(id) {
+            return Ok(());
+        }
+        self.update(|clients| {
+            clients.remove(id);
+        })
     }
 
     fn list(&self) -> Vec<ClientRecord> {
@@ -112,45 +149,20 @@ impl ClientStore for ClientFile {
     }
 
     fn touch(&self, id: &str, now_ms: u64) {
-        let mut clients = self.clients.lock().expect("clients");
-        let Some(client) = clients.get_mut(id) else {
-            return;
-        };
-        // Written at most once a minute: the timestamp is only for the settings list.
-        if now_ms.saturating_sub(client.last_used_ms) > 60_000 {
-            client.last_used_ms = now_ms;
-            let _ = self.save(&clients);
-        }
-    }
-}
-
-/// Questions waiting for the user's answer in the UI (pairing requests, "replace what is saved?").
-#[derive(Default)]
-pub struct Approvals {
-    next: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
-}
-
-impl Approvals {
-    fn open(&self) -> (u64, oneshot::Receiver<bool>) {
-        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().expect("approvals").insert(id, tx);
-        (id, rx)
-    }
-
-    /// Forgets a request nobody is waiting for any more.
-    fn forget(&self, id: u64) {
-        self.pending.lock().expect("approvals").remove(&id);
-    }
-
-    /// Delivers the user's answer. False if the request is gone (it timed out).
-    pub fn resolve(&self, id: u64, approve: bool) -> bool {
-        self.pending
+        let due = self
+            .clients
             .lock()
-            .expect("approvals")
-            .remove(&id)
-            .is_some_and(|tx| tx.send(approve).is_ok())
+            .expect("clients")
+            .get(id)
+            // Written at most once a minute: the timestamp is only for the settings list.
+            .is_some_and(|client| now_ms.saturating_sub(client.last_used_ms) > 60_000);
+        if due {
+            let _ = self.update(|clients| {
+                if let Some(client) = clients.get_mut(id) {
+                    client.last_used_ms = now_ms;
+                }
+            });
+        }
     }
 }
 
@@ -206,34 +218,46 @@ pub struct UnlockWaiting {
 struct WaitingState {
     version: u64,
     next: u64,
-    entries: Vec<(u64, String)>,
+    /// (token, the check that waits).
+    entries: Vec<(u64, UserCheck)>,
 }
 
-/// What the unlock screen shows: the name of the client waiting, if any.
+/// What the unlock screen shows: the client waiting, if any, and what its request would do
+/// ("Chrome extension wants to sign in to example.com with a passkey"; L-9). Both are built only
+/// from the cleaned client name and an origin or relying-party id the broker checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitingView {
     pub version: u64,
     pub name: Option<String>,
+    pub what: Option<String>,
 }
 
 impl WaitingState {
     fn view(&self) -> WaitingView {
+        let newest = self.entries.last().map(|(_, check)| check);
         WaitingView {
             version: self.version,
-            name: self.entries.last().map(|(_, name)| name.clone()),
+            name: newest.map(|c| c.client_name.clone()),
+            what: newest.map(UserCheck::describe),
         }
     }
 }
 
 impl UnlockWaiting {
-    fn add(&self, name: &str) -> (u64, WaitingView) {
+    fn add(&self, check: &UserCheck) -> (u64, WaitingView) {
         let mut state = self.state.lock().expect("unlock waiting");
         state.next += 1;
         state.version += 1;
         let token = state.next;
-        state.entries.push((token, name.to_string()));
+        state.entries.push((token, check.clone()));
         (token, state.view())
+    }
+
+    /// The check the screen shows now (the newest waiting one).
+    fn shown(&self) -> Option<u64> {
+        let state = self.state.lock().expect("unlock waiting");
+        state.entries.last().map(|(_, check)| check.request)
     }
 
     fn remove(&self, token: u64) -> WaitingView {
@@ -256,8 +280,8 @@ struct Waiting<'a> {
 }
 
 impl<'a> Waiting<'a> {
-    fn new(host: &'a AppHost, name: &str) -> Self {
-        let (token, view) = host.waiting.add(name);
+    fn new(host: &'a AppHost, check: &UserCheck) -> Self {
+        let (token, view) = host.waiting.add(check);
         host.emit_waiting(view);
         Self { host, token }
     }
@@ -344,7 +368,7 @@ impl AppHost {
             *tries += 1;
             if *tries > MAX_VERIFY_TRIES {
                 drop(open);
-                self.approvals.resolve(request_id, false);
+                self.answer(request_id, false);
                 return Ok(VerifyOutcome::Refused);
             }
         }
@@ -353,8 +377,12 @@ impl AppHost {
             .verify_password(password)
             .map_err(|e| e.to_string())?;
         if ok {
-            self.approvals.resolve(request_id, true);
-            return Ok(VerifyOutcome::Accepted);
+            // Taken only in the session the check was shown in (a lock meanwhile refuses it).
+            return Ok(if self.answer(request_id, true) {
+                VerifyOutcome::Accepted
+            } else {
+                VerifyOutcome::Refused
+            });
         }
         let tries = self
             .verifying
@@ -364,15 +392,38 @@ impl AppHost {
             .copied()
             .unwrap_or(MAX_VERIFY_TRIES);
         if tries >= MAX_VERIFY_TRIES {
-            self.approvals.resolve(request_id, false);
+            self.answer(request_id, false);
             Ok(VerifyOutcome::Refused)
         } else {
             Ok(VerifyOutcome::Wrong)
         }
     }
 
+    /// Delivers an answer to an open question, bound to it (L-6): a yes counts only for that
+    /// question, in the session it was shown in, with the vault unlocked, before it expires.
+    /// False when it was not taken (and a refused yes ends the question as a no).
+    fn answer(&self, request_id: u64, approve: bool) -> bool {
+        match self.approvals.answer(
+            request_id,
+            approve,
+            Session::of(&self.engine),
+            lp_core::hlc::now_ms(),
+        ) {
+            Ok(()) => true,
+            Err(refusal) => {
+                debug!(
+                    request_id,
+                    ?refusal,
+                    "an answer from the window was not taken"
+                );
+                false
+            }
+        }
+    }
+
     /// The user's answer from the UI to a pairing, overwrite or "is it you?" question. A master
-    /// password check can only be answered yes by `verify_password`, never by this call.
+    /// password check can only be answered yes by `verify_password`, never by this call. A yes
+    /// while the vault is locked, or from a dialog of an earlier session, is refused.
     pub fn respond(&self, request_id: u64, approve: bool) -> bool {
         #[cfg(not(windows))]
         if approve
@@ -384,7 +435,7 @@ impl AppHost {
         {
             return false;
         }
-        self.approvals.resolve(request_id, approve)
+        self.answer(request_id, approve)
     }
 
     pub fn clients(&self) -> &ClientFile {
@@ -402,6 +453,7 @@ impl AppHost {
             crate::UiEvent::UnlockWaiting {
                 version: view.version,
                 name: view.name,
+                what: view.what,
             },
         );
     }
@@ -451,15 +503,21 @@ impl Host for AppHost {
 
     fn approve_pairing<'a>(&'a self, prompt: &'a PairingPrompt) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            // Taken before the unlock, so the window is put back only after the dialog, not
-            // between the unlock and the dialog.
             let mut window = self.prompt_window(PromptKind::Pairing);
-            // Connecting a browser needs the vault unlocked, so a passer-by can't approve one.
-            if self.engine.status() != VaultStatus::Unlocked && !self.unlock(&prompt.name).await {
+            // Pairing only starts while the user has the pairing window open, which needs the
+            // vault unlocked (9.3c, L-5): a new client never causes an unlock or Windows Hello.
+            if self.engine.status() != VaultStatus::Unlocked {
                 window.ended("not unlocked");
                 return false;
             }
-            let (request_id, answer) = self.approvals.open();
+            // Bound to the session it is shown in: a lock withdraws it (L-6).
+            let Some((request_id, answer)) = self
+                .approvals
+                .open(&prompt.check, Session::of(&self.engine))
+            else {
+                window.ended("session ended");
+                return false;
+            };
             // If the client gives up while the dialog is open, the broker drops this future:
             // the guard then closes the dialog.
             let mut open = OpenApproval {
@@ -485,10 +543,19 @@ impl Host for AppHost {
         })
     }
 
-    fn confirm_overwrite<'a>(&'a self, prompt: &'a OverwritePrompt) -> BoxFuture<'a, bool> {
+    fn confirm_overwrite<'a>(
+        &'a self,
+        check: &'a UserCheck,
+        prompt: &'a OverwritePrompt,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let mut window = self.prompt_window(PromptKind::Overwrite);
-            let (request_id, answer) = self.approvals.open();
+            // Never shown over a locked vault, and withdrawn when it locks (L-6).
+            let Some((request_id, answer)) = self.approvals.open(check, Session::of(&self.engine))
+            else {
+                window.ended("session ended");
+                return false;
+            };
             // If the client leaves while the dialog is open the broker drops this future, and the
             // guard closes the dialog.
             let mut open = OpenApproval {
@@ -519,10 +586,11 @@ impl Host for AppHost {
         })
     }
 
-    fn unlock<'a>(&'a self, client: &'a str) -> BoxFuture<'a, bool> {
+    fn unlock<'a>(&'a self, check: &'a UserCheck) -> BoxFuture<'a, UnlockOutcome> {
         Box::pin(async move {
             if self.engine.status() == VaultStatus::Unlocked {
-                return true;
+                // Not this request's unlock: it asks for its own check as usual.
+                return UnlockOutcome::UNLOCKED_UNSHOWN;
             }
             let mut window = self.prompt_window(PromptKind::Unlock);
             if self.engine.quick_unlock_enabled()
@@ -530,32 +598,51 @@ impl Host for AppHost {
                     .await
                     .is_ok()
             {
+                // Windows Hello showed no text about this request, so this unlock is not its
+                // user check (L-9): a passkey request then asks once more, as the policy says.
                 window.ended("quick unlock");
-                return true;
+                return UnlockOutcome::UNLOCKED_UNSHOWN;
             }
-            // Show the unlock screen, saying who is waiting, and wait for the user to use it.
-            let _waiting = Waiting::new(self, client);
+            // Show the unlock screen, saying who is waiting and for what, and wait for the user.
+            let _waiting = Waiting::new(self, check);
             window.raise().await;
             let deadline = Instant::now() + Duration::from_secs(110);
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if self.engine.status() == VaultStatus::Unlocked {
                     window.ended("unlocked");
-                    return true;
+                    // It counts as this request's check only if the screen named this request.
+                    return if self.waiting.shown() == Some(check.request) {
+                        UnlockOutcome::unlocked_showing(check)
+                    } else {
+                        UnlockOutcome::UNLOCKED_UNSHOWN
+                    };
                 }
             }
             window.ended("timed out");
-            false
+            UnlockOutcome::NOT_UNLOCKED
         })
     }
 
-    fn verify_user<'a>(&'a self, reason: &'a str) -> BoxFuture<'a, bool> {
+    fn pairing_window_changed(&self, status: &PairingStatus) {
+        let _ = self.app.emit(
+            "lp-event",
+            crate::UiEvent::BrokerPairingWindow {
+                status: status.clone(),
+            },
+        );
+    }
+
+    fn verify_user<'a>(&'a self, check: &'a UserCheck, reason: &'a str) -> BoxFuture<'a, bool> {
+        #[cfg(windows)]
+        let _ = reason;
         Box::pin(async move {
-            // Windows Hello's key-signing API has no text field for what the check is about,
-            // so the reason (which site, already cleaned up by the broker) is only logged.
-            info!(reason, "asking for Windows Hello");
+            debug!(action = ?check.action, request = check.request, "asking the user to verify");
             #[cfg(windows)]
             {
+                // Windows Hello's key-signing API has no text field for what the check is about:
+                // the app's window says it instead, while the check is open (L-9).
+                let _notice = HelloNotice::show(self, check);
                 // If the client goes away the broker drops this future, and the guard asks
                 // Windows to cancel the pending Hello dialog instead of leaving it open.
                 let cancel = Arc::new(crate::hello::CancelHandle::default());
@@ -582,11 +669,16 @@ impl Host for AppHost {
                 // The dialog shows the site; a client that leaves takes it down.
                 // Registered as a master-password check in the same step as it is opened: `respond` takes the
                 // `verifying` lock first, so it can never see the request open but not yet marked.
-                let (request_id, answer) = {
+                let opened = {
                     let mut verifying = self.verifying.lock().expect("verifying");
-                    let opened = self.approvals.open();
-                    verifying.insert(opened.0, 0);
+                    let opened = self.approvals.open(check, Session::of(&self.engine));
+                    if let Some((id, _)) = &opened {
+                        verifying.insert(*id, 0);
+                    }
                     opened
+                };
+                let Some((request_id, answer)) = opened else {
+                    return false;
                 };
                 // Before the dialog's guard, so it is dropped after it: the dialog closes first.
                 let mut window = self.prompt_window(PromptKind::Verify);
@@ -601,6 +693,7 @@ impl Host for AppHost {
                     crate::UiEvent::VerifyUser {
                         request_id,
                         reason: reason.to_string(),
+                        what: check.describe(),
                     },
                 );
                 window.raise().await;
@@ -649,6 +742,44 @@ impl Drop for OpenApproval<'_> {
     }
 }
 
+/// What a Windows Hello check is for, shown in the app's window while it is open (Hello itself
+/// cannot carry text). Dropped, the notice goes.
+#[cfg(windows)]
+struct HelloNotice<'a> {
+    host: &'a AppHost,
+    request_id: u64,
+}
+
+#[cfg(windows)]
+impl<'a> HelloNotice<'a> {
+    fn show(host: &'a AppHost, check: &UserCheck) -> Self {
+        let _ = host.app.emit(
+            "lp-event",
+            crate::UiEvent::UserCheck {
+                request_id: check.request,
+                what: Some(check.describe()),
+            },
+        );
+        Self {
+            host,
+            request_id: check.request,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HelloNotice<'_> {
+    fn drop(&mut self) {
+        let _ = self.host.app.emit(
+            "lp-event",
+            crate::UiEvent::UserCheck {
+                request_id: self.request_id,
+                what: None,
+            },
+        );
+    }
+}
+
 /// Cancels a pending Windows Hello check when dropped (also after it finished: harmless).
 #[cfg(windows)]
 struct CancelOnDrop(Arc<crate::hello::CancelHandle>);
@@ -664,11 +795,17 @@ impl Drop for CancelOnDrop {
 pub struct BrokerState {
     pub host: Arc<AppHost>,
     pub broker: Arc<Broker<AppHost>>,
+    /// How the pipe (Linux: socket) listener stands (L-11).
+    listener: Arc<Mutex<ListenerStatus>>,
+    /// Ends the pause before the next try ("Try again" in Settings).
+    retry: Retry,
     /// Dropping this stops the pipe listener.
     _stop: tokio::sync::watch::Sender<bool>,
 }
 
-/// Starts listening for browsers and OS providers (Windows and Linux).
+/// Starts listening for browsers and OS providers (Windows and Linux). A listener that cannot
+/// start is tried again a few times and then on "Try again"; its status reaches the UI as
+/// `brokerStatus` events and in `browser_status` (L-11).
 pub fn start(
     app: &AppHandle,
     engine: Engine,
@@ -678,13 +815,34 @@ pub fn start(
     let host = Arc::new(AppHost::new(app.clone(), engine, data_dir, protector));
     let broker = Broker::new(host.clone());
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let initial = if cfg!(any(windows, target_os = "linux")) {
+        ListenerStatus::Starting
+    } else {
+        ListenerStatus::Unsupported
+    };
+    let listener = Arc::new(Mutex::new(initial));
+    let retry = Retry::default();
     #[cfg(any(windows, target_os = "linux"))]
     {
         let broker = broker.clone();
+        let report: Arc<dyn Fn(ListenerStatus) + Send + Sync> = {
+            let listener = listener.clone();
+            let app = app.clone();
+            Arc::new(move |status: ListenerStatus| {
+                *listener.lock().expect("listener") = status.clone();
+                let _ = app.emit("lp-event", crate::UiEvent::BrokerStatus { status });
+            })
+        };
+        let retry = retry.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = lp_broker::pipe::serve(broker, stopped).await {
-                warn!(error = %e, "the browser connection is unavailable");
-            }
+            let serving = stopped.clone();
+            lp_broker::startup::supervise(
+                move |ready| lp_broker::pipe::serve_until(broker.clone(), serving.clone(), ready),
+                report,
+                retry,
+                stopped,
+            )
+            .await;
         });
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -692,18 +850,48 @@ pub fn start(
     app.manage(BrokerState {
         host,
         broker,
+        listener,
+        retry,
         _stop: stop,
     });
 }
 
 impl BrokerState {
+    /// How the browser connection stands.
+    pub fn listener_status(&self) -> ListenerStatus {
+        self.listener.lock().expect("listener").clone()
+    }
+
+    /// "Try again": starts a listener that failed (or is pausing between tries) at once. False
+    /// when it is not waiting to be tried again.
+    pub fn retry_listener(&self) -> bool {
+        let waiting = matches!(
+            self.listener_status(),
+            ListenerStatus::Retrying { .. } | ListenerStatus::Failed { .. }
+        );
+        if waiting {
+            self.retry.now();
+        }
+        waiting
+    }
+
     /// Forgets a paired client and ends its open connections at once: a browser that was
     /// removed must not keep using the session it already had.
     pub fn forget_client(&self, id: &str) -> io::Result<()> {
-        self.host.clients().remove(id)?;
-        self.broker.revoke(id);
-        Ok(())
+        forget(self.host.clients(), id, |id| self.broker.revoke(id))
     }
+}
+
+/// Removes a client from the store and always revokes it (closes its connections and drops its
+/// prompts), also when the store could not be written (B-3). The write error is returned so the
+/// user sees it and can try again; the client is then still listed, in memory and in the file.
+fn forget(store: &dyn ClientStore, id: &str, revoke: impl FnOnce(&str)) -> io::Result<()> {
+    let removed = store.remove(id);
+    revoke(id);
+    if let Err(e) = &removed {
+        warn!(kind = ?e.kind(), "could not save that a browser or provider was forgotten");
+    }
+    removed
 }
 
 /// A paired client as the settings page shows it.
@@ -745,6 +933,22 @@ mod tests {
         }
     }
 
+    fn check(request: u64, name: &str, action: lp_broker::Action, site: Option<&str>) -> UserCheck {
+        UserCheck {
+            request,
+            action,
+            site: site.map(str::to_string),
+            client_id: Some("c".into()),
+            client_name: name.into(),
+            created_ms: 0,
+            expires_ms: 120_000,
+            session: Session {
+                generation: 1,
+                status: VaultStatus::Locked,
+            },
+        }
+    }
+
     #[test]
     fn the_unlock_screen_names_the_newest_waiting_client_until_it_is_done() {
         let w = UnlockWaiting::default();
@@ -752,24 +956,98 @@ mod tests {
             w.view(),
             WaitingView {
                 version: 0,
-                name: None
+                name: None,
+                what: None,
             }
         );
-        let (firefox, v1) = w.add("Firefox extension");
+        let (firefox, v1) = w.add(&check(
+            1,
+            "Firefox extension",
+            lp_broker::Action::FillLogin,
+            Some("example.com"),
+        ));
         assert_eq!(v1.name.as_deref(), Some("Firefox extension"));
-        let (chrome, v2) = w.add("Chrome extension");
+        assert_eq!(
+            v1.what.as_deref(),
+            Some("Firefox extension wants to fill a login on example.com")
+        );
+        assert_eq!(w.shown(), Some(1));
+        let (chrome, v2) = w.add(&check(
+            2,
+            "Chrome extension",
+            lp_broker::Action::SignIn,
+            Some("example.org"),
+        ));
         assert_eq!(v2.name.as_deref(), Some("Chrome extension"));
+        assert_eq!(
+            v2.what.as_deref(),
+            Some("Chrome extension wants to sign in to example.org with a passkey")
+        );
+        // The screen now shows the newer request, not the older one.
+        assert_eq!(w.shown(), Some(2));
         assert!(v2.version > v1.version);
         // The newer one ends first: the older one is named again.
         let v3 = w.remove(chrome);
         assert_eq!(v3.name.as_deref(), Some("Firefox extension"));
         assert!(v3.version > v2.version);
+        assert_eq!(w.shown(), Some(1));
         let v4 = w.remove(firefox);
         assert_eq!(v4.name, None);
+        assert_eq!(v4.what, None);
+        assert_eq!(w.shown(), None);
         assert!(v4.version > v3.version);
         assert_eq!(w.view(), v4);
         // Removing twice changes nothing but the version.
         assert_eq!(w.remove(firefox).name, None);
+    }
+
+    /// B-3: a removal whose file cannot be written leaves memory and file as they were, still
+    /// revokes the client, reports the error, and a retry works.
+    #[test]
+    fn a_failed_removal_keeps_memory_and_file_in_step_and_still_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.bin");
+        let protector = lp_engine::platform_protector();
+        let failing = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let failing = failing.clone();
+            Box::new(move |path: &Path, bytes: &[u8]| {
+                if failing.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("disk full"));
+                }
+                lp_files::write(path, bytes)
+            })
+        };
+        let file = ClientFile::load(path.clone(), protector.clone()).with_writer(writer);
+        file.insert(record("c1")).unwrap();
+        file.insert(record("c2")).unwrap();
+
+        failing.store(true, Ordering::SeqCst);
+        let mut revoked = Vec::new();
+        let result = forget(&file, "c1", |id| revoked.push(id.to_string()));
+        assert_eq!(result.unwrap_err().to_string(), "disk full");
+        assert_eq!(revoked, ["c1"], "the open connections are closed anyway");
+        // Memory and file agree: c1 is still there, and listed after a restart.
+        assert!(file.get("c1").is_some());
+        let on_disk = ClientFile::load(path.clone(), protector.clone());
+        assert_eq!(on_disk.list().len(), 2);
+        assert!(on_disk.get("c1").is_some());
+        // A failed pairing does not change memory either.
+        assert!(file.insert(record("c3")).is_err());
+        assert!(file.get("c3").is_none());
+
+        // The retry succeeds and sticks.
+        failing.store(false, Ordering::SeqCst);
+        let mut revoked = Vec::new();
+        forget(&file, "c1", |id| revoked.push(id.to_string())).unwrap();
+        assert_eq!(revoked, ["c1"]);
+        assert!(file.get("c1").is_none());
+        let on_disk = ClientFile::load(path.clone(), protector);
+        assert!(on_disk.get("c1").is_none());
+        assert!(on_disk.get("c2").is_some());
+        assert!(!path.with_extension("tmp").exists());
+        // Forgetting one that is already gone is fine.
+        forget(&file, "c1", |_| {}).unwrap();
     }
 
     /// RA-5: pairing after a failed read must not destroy the unreadable file.

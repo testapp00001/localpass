@@ -250,6 +250,21 @@ pub fn verify(signer: &DeviceId, domain: &[u8], msg: &[u8], sig: &Sig64) -> Resu
         .map_err(|_| CoreError::BadSignature)
 }
 
+/// [`verify`] for a public key held as raw bytes (an archived device of a source vault).
+/// Crate-private on purpose: the only caller is [`crate::model::RejoinRecord`], so archived
+/// bytes never become a [`DeviceId`] anywhere.
+pub(crate) fn verify_archived(public: &[u8], domain: &[u8], msg: &[u8], sig: &Sig64) -> Result<()> {
+    let bytes: [u8; 32] = public.try_into().map_err(|_| CoreError::BadSignature)?;
+    let vk =
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| CoreError::BadSignature)?;
+    let sig = ed25519_dalek::Signature::from_bytes(sig.as_bytes());
+    let mut buf = Vec::with_capacity(domain.len() + msg.len());
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(msg);
+    vk.verify_strict(&buf, &sig)
+        .map_err(|_| CoreError::BadSignature)
+}
+
 /// X25519 static key pair for the Noise transport.
 #[derive(Clone)]
 pub struct NoiseKeypair {

@@ -5,12 +5,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CheckCircle2, ClipboardPaste, ImageUp, Monitor } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { api, errorText, type TotpQr } from "../lib/api";
 import { Button } from "./ui";
 import { useToast } from "./Toaster";
 
 type Source = "clipboard" | "screen" | "file";
+type Position = { x: number; y: number };
 
 function describe(found: TotpQr): string {
   const who = [found.issuer, found.account && `(${found.account})`].filter(Boolean).join(" ");
@@ -28,11 +29,13 @@ export function TotpQrTools({ value, onFound, children }: { value: string; onFou
   const [dragging, setDragging] = useState(false);
   const [found, setFound] = useState<{ uri: string; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
 
   // The latest callbacks, so the listeners below can be set up once.
-  const run = useRef<(source: Source, job: () => Promise<TotpQr | null>) => void>(() => {});
+  const run = useRef<(source: Source, job: () => Promise<TotpQr | null>) => boolean>(() => false);
   run.current = (source, job) => {
-    if (busy) return;
+    if (inFlight.current) return false;
+    inFlight.current = true;
     setBusy(source);
     setError(null);
     job()
@@ -43,17 +46,17 @@ export function TotpQrTools({ value, onFound, children }: { value: string; onFou
         if (r.clipboardCleared) toast("Picture removed from the clipboard");
       })
       .catch((e) => (setFound(null), setError(errorText(e))))
-      .finally(() => setBusy(null));
+      .finally(() => {
+        inFlight.current = false;
+        setBusy(null);
+      });
+    return true;
   };
 
-  const pickFile = async () => {
-    const path = await openDialog({
-      multiple: false,
-      directory: false,
-      filters: [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "bmp", "webp"] }],
-    }).catch(() => null);
-    if (typeof path === "string") run.current("file", () => api.totpQrFromFile(path));
-  };
+  const pickFile = () => run.current("file", async () => {
+    const selection = await api.selectFile("totpQr");
+    return selection ? api.totpQrFromFile(selection.token) : null;
+  });
 
   // Ctrl+V while focus is in the 2FA block. Text still pastes as usual; only a paste with no text
   // (a copied picture) goes to Rust, which reads the picture itself.
@@ -68,11 +71,12 @@ export function TotpQrTools({ value, onFound, children }: { value: string; onFou
     return () => window.removeEventListener("paste", onPaste);
   }, []);
 
-  // A picture file dropped on the block (the web view gives paths, not data).
+  // Tauri's drag events paint the outline. Only Rust can issue a token for the dropped file.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    const unlisten: (() => void)[] = [];
     let gone = false;
-    const inside = (p: { x: number; y: number }) => {
+    const remember = (u: () => void) => (gone ? u() : unlisten.push(u));
+    const inside = (p: Position) => {
       const r = box.current?.getBoundingClientRect();
       const x = p.x / window.devicePixelRatio;
       const y = p.y / window.devicePixelRatio;
@@ -81,18 +85,22 @@ export function TotpQrTools({ value, onFound, children }: { value: string; onFou
     getCurrentWebview()
       .onDragDropEvent((event) => {
         const e = event.payload;
-        if (e.type === "leave") setDragging(false);
+        if (e.type === "leave" || e.type === "drop") setDragging(false);
         else if (e.type === "enter" || e.type === "over") setDragging(inside(e.position));
-        else if (e.type === "drop") {
-          setDragging(false);
-          if (e.paths.length && inside(e.position)) run.current("file", () => api.totpQrFromFile(e.paths[0]));
+      })
+      .then(remember)
+      .catch(() => {});
+    getCurrentWebviewWindow()
+      .listen<{ token: string; position: Position }>("lp-qr-file-drop", ({ payload: { token, position } }) => {
+        if (!inside(position) || !run.current("file", () => api.totpQrFromFile(token))) {
+          void api.discardFileSelection(token).catch(() => {});
         }
       })
-      .then((u) => (gone ? u() : (unlisten = u)))
+      .then(remember)
       .catch(() => {});
     return () => {
       gone = true;
-      unlisten?.();
+      unlisten.forEach((u) => u());
     };
   }, []);
 

@@ -318,8 +318,8 @@ impl Engine {
     /// login already saved, or change the password of an existing login. The last one is what a
     /// caller must ask the user about first (see [`SavePlan::Update`]).
     ///
-    /// The existing login is the best match for this user name over the saved addresses: the
-    /// same host first, then another host of the same registrable domain.
+    /// Among logins for this user name and site, prefer one with the submitted password.
+    /// Within either group, prefer the same host, then another host of the same registrable domain.
     pub fn plan_save_login(
         &self,
         origin: &str,
@@ -343,34 +343,35 @@ impl Engine {
                         .eq_ignore_ascii_case(username)
                 })
                 .filter_map(|i| {
-                    origin::best_match(&saved_urls(i), &origin).map(|kind| {
+                    let urls = saved_urls(i);
+                    origin::best_match(&urls, &origin).map(|kind| {
                         (
+                            i.text(fkeys::PASSWORD).unwrap_or("") == password,
                             kind,
                             SaveChange {
                                 id: i.id.to_string(),
                                 title: i.text(fkeys::TITLE).unwrap_or("(untitled)").to_string(),
                                 username: i.text(fkeys::USERNAME).unwrap_or("").to_string(),
-                                saved_url: saved_urls(i).first().cloned(),
+                                saved_url: urls.into_iter().next(),
                                 same_host: kind == MatchKind::Exact,
                             },
-                            i.text(fkeys::PASSWORD).unwrap_or("") == password,
                         )
                     })
                 })
-                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id))))
+                .max_by(|a, b| (a.0, a.1, &a.2.id).cmp(&(b.0, b.1, &b.2.id))))
         })?;
         Ok(match found {
             None => SavePlan::Create,
-            Some((_, change, true)) => SavePlan::Unchanged { id: change.id },
-            Some((_, change, false)) => SavePlan::Update(change),
+            Some((true, _, change)) => SavePlan::Unchanged { id: change.id },
+            Some((false, _, change)) => SavePlan::Update(change),
         })
     }
 
     /// Saves a login captured from a page without asking anybody: creates a new login, or
-    /// updates the password of the login saved for the very same host and user name. A login
-    /// saved for another address of the site (`example.com` for a save from `login.example.com`,
-    /// or the reverse) is never touched: this makes a login of its own. Callers that can ask
-    /// the user use [`Engine::plan_save_login`] first, to offer that update instead.
+    /// updates the password of the login saved for the very same host and user name.
+    /// A login from the same site with the submitted password already satisfies the save.
+    /// Changing a password saved for a different host requires confirmation from the user.
+    /// Callers that can ask use [`Engine::plan_save_login`] to offer that update.
     pub fn save_login(
         &self,
         origin: &str,
@@ -378,6 +379,8 @@ impl Engine {
         password: &str,
         title: Option<&str>,
     ) -> Result<SaveLoginOutcome> {
+        // Refused before planning, so even an unchanged login answers the same way.
+        self.ensure_writable()?;
         match self.plan_save_login(origin, username, password)? {
             SavePlan::Unchanged { id } => Ok(SaveLoginOutcome {
                 id,
@@ -400,6 +403,7 @@ impl Engine {
         password: &str,
         title: Option<&str>,
     ) -> Result<SaveLoginOutcome> {
+        self.ensure_writable()?;
         if password.is_empty() {
             return Err(EngineError::Invalid("there is no password to save".into()));
         }
@@ -426,6 +430,7 @@ impl Engine {
     /// Changes the password of a live login, keeping everything else (the old one goes to the
     /// history). This is the step after the user agreed to a [`SavePlan::Update`].
     pub fn update_login_password(&self, id: &str, password: &str) -> Result<SaveLoginOutcome> {
+        self.ensure_writable()?;
         if password.is_empty() {
             return Err(EngineError::Invalid("there is no password to save".into()));
         }
@@ -511,6 +516,8 @@ impl Engine {
     /// Checks that `passkey_create` would accept the request, without changing anything. Callers
     /// use it to fail before they ask the user to confirm.
     pub fn passkey_can_create(&self, req: &PasskeyCreateRequest) -> Result<()> {
+        // A vault that takes no changes takes no passkey: callers fail before asking the user.
+        self.ensure_writable()?;
         let origin = Origin::parse(&req.origin)?;
         origin::validate_rp_id(&req.rp_id, &origin)?;
         if !req.algorithms.is_empty() && !req.algorithms.contains(&passkey::ALG_ES256) {
@@ -616,6 +623,8 @@ impl Engine {
             for (key, value) in [
                 (fkeys::PASSKEY_RP_NAME, req.rp_name.as_str()),
                 (fkeys::PASSKEY_USER_NAME, req.user_name.as_str()),
+                // Lists use the item's username. Keep it in step with the credential.
+                (fkeys::USERNAME, req.user_name.as_str()),
                 (
                     fkeys::PASSKEY_USER_DISPLAY_NAME,
                     req.user_display_name.as_str(),
@@ -641,12 +650,8 @@ impl Engine {
                     fkeys::URLS,
                     FieldValue::List(vec![format!("https://{}", req.rp_id)]),
                 ));
-                if !req.user_name.is_empty() {
-                    // Lists show the username under the title.
-                    fields.push(text(fkeys::USERNAME, &req.user_name));
-                }
             }
-            let hlc = s.clock.tick(now_ms());
+            let hlc = s.tick()?;
             Self::write_data(
                 s,
                 ctx,

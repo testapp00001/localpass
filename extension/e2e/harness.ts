@@ -12,7 +12,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import puppeteer, { type Browser, type Page, type Target } from "puppeteer-core";
+import { testProfile } from "./test-profile";
+import puppeteer, { type Browser, type ElementHandle, type Page, type Target } from "puppeteer-core";
 
 const root = resolve(import.meta.dir, "../..");
 export const extensionDir = resolve(import.meta.dir, "../dist-e2e");
@@ -82,7 +83,7 @@ export class BrowserSetup {
    * app's socket is there) and display; HOME, the XDG folders and the user data dir stay throwaway.
    */
   constructor(private readonly assisted?: { appExe: string; profile: string }) {
-    this.profile = assisted?.profile ?? `e2e${process.pid}`;
+    this.profile = testProfile(assisted?.profile ?? `e2e${process.pid}`);
     if (!windows) {
       mkdirSync(this.runtime, { mode: 0o700 });
       mkdirSync(this.home);
@@ -238,7 +239,7 @@ export async function panelClick(panel: Page, label: string, timeoutMs = 8000): 
     { timeout: timeoutMs },
     label,
   );
-  await handle.asElement()!.click();
+  await (handle.asElement() as ElementHandle<HTMLButtonElement>).click();
 }
 
 /** Whether the panel page has closed. */
@@ -354,10 +355,10 @@ export class Harness {
   async pair() {
     const popup = await this.chrome.newPage();
     await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-    await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 20000 });
-    await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
+    await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 20000 });
+    await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
     await this.waitForHost((l) => l.startsWith("PAIRED"));
-    await popup.waitForFunction(() => !document.body.innerText.includes("Connect to LocalPass"), { timeout: 10000 });
+    await popup.waitForFunction(() => !document.body.innerText.includes("Pair with LocalPass"), { timeout: 10000 });
     await popup.close();
   }
 

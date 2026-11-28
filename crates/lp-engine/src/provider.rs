@@ -77,8 +77,17 @@ fn code(e: &EngineError) -> &'static str {
         EngineError::WrongPassword => "wrongPassword",
         EngineError::NotFound(_) => "notFound",
         EngineError::Invalid(_) | EngineError::Core(_) => "invalid",
-        EngineError::Unsupported(_) => "unsupported",
+        // No new wire code before the coordinated protocol upgrade: Kotlin already handles
+        // "unsupported" (the request fails, nothing is retried).
+        // Likewise while a recovery replaces the vault, or for one it replaced (9.2.3a).
+        EngineError::Unsupported(_)
+        | EngineError::MigrationRequired
+        | EngineError::UnsupportedVaultFormat { .. }
+        | EngineError::RecoveryInProgress
+        | EngineError::VaultReplaced
+        | EngineError::SyncStillRunning => "unsupported",
         EngineError::PasskeyExists => "passkeyExists",
+        EngineError::StalePreview => "invalid",
         _ => "error",
     }
 }
@@ -197,4 +206,26 @@ pub fn call(engine: &Engine, request: &str) -> String {
         Err(e) => json!({ "error": { "code": code(&e), "message": e.to_string() } }),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 9.1: format refusals reach Android as the existing "unsupported" code (no wire change).
+    #[test]
+    fn format_refusals_map_to_the_existing_unsupported_code() {
+        assert_eq!(code(&EngineError::MigrationRequired), "unsupported");
+        assert_eq!(
+            code(&EngineError::UnsupportedVaultFormat {
+                found: 3,
+                supported: 2
+            }),
+            "unsupported"
+        );
+        assert_eq!(code(&EngineError::RecoveryInProgress), "unsupported");
+        assert_eq!(code(&EngineError::VaultReplaced), "unsupported");
+        assert_eq!(code(&EngineError::SyncStillRunning), "unsupported");
+        assert_eq!(code(&EngineError::StalePreview), "invalid");
+    }
 }

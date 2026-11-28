@@ -71,17 +71,17 @@ class AutofillActivity : AppCompatActivity() {
     /**
      * The form to work on, or null when the request cannot be trusted. The extras only say what the
      * autofill service meant; the system adds the real screen to the intent, and that is what is
-     * believed: the app it came from must be a trusted browser (see [BrowserTrust]) and the website
-     * it reports must be the one in the extras, so a request that was changed, or made up, or that
-     * belongs to another app does nothing.
+     * believed: the app it came from must be a trusted browser (see [BrowserTrust]), and the form
+     * (website and both field ids) is derived again from that screen by the same parser as the
+     * fill path. The extras must say exactly the same, so a request that was changed, or made up,
+     * or that belongs to another app or another form does nothing.
      */
     private fun checkedForm(): AutofillParser.Form? {
-        val origin = intent.getStringExtra(EXTRA_ORIGIN) ?: return null
         val structure = IntentCompat.getParcelableExtra(intent, AutofillManager.EXTRA_ASSIST_STRUCTURE, AssistStructure::class.java) ?: return null
         if (!BrowserTrust.isTrustedPackage(this, BrowserTrust.packageOf(structure))) return null
-        if (AutofillParser.originOf(structure) != origin) return null
-        return AutofillParser.Form(
-            origin,
+        return AutofillParser.confirm(
+            structure,
+            intent.getStringExtra(EXTRA_ORIGIN),
             IntentCompat.getParcelableExtra(intent, EXTRA_USERNAME_ID, AutofillId::class.java),
             IntentCompat.getParcelableExtra(intent, EXTRA_PASSWORD_ID, AutofillId::class.java),
         )

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
 use crate::{ImportCard, ImportError, ImportField, ImportItem, Parsed, Result, strip_bom};
@@ -44,9 +44,14 @@ struct Item {
     identity: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     fields: Option<Vec<Field>>,
+    #[serde(default)]
+    password_history: Option<Vec<IgnoredAny>>,
+    #[serde(default)]
+    attachments: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Login {
     #[serde(default)]
     username: Option<String>,
@@ -56,6 +61,8 @@ struct Login {
     totp: Option<String>,
     #[serde(default)]
     uris: Option<Vec<Uri>>,
+    #[serde(default)]
+    fido2_credentials: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +119,17 @@ fn humanize(key: &str) -> String {
 }
 
 pub fn parse_json(bytes: &[u8]) -> Result<Parsed> {
+    crate::check_input(bytes)?;
+    parse_json_inner(bytes)
+}
+
+/// Legacy LocalPass backup JSON uses the same structure as an external export.
+pub fn parse_backup_json(bytes: &[u8]) -> Result<Parsed> {
+    parse_json_inner(bytes)
+}
+
+fn parse_json_inner(bytes: &[u8]) -> Result<Parsed> {
+    check_json_structure(bytes)?;
     let export: Export =
         serde_json::from_slice(strip_bom(bytes)).map_err(|e| ImportError::Json(e.to_string()))?;
     if export.encrypted {
@@ -119,18 +137,29 @@ pub fn parse_json(bytes: &[u8]) -> Result<Parsed> {
             "this Bitwarden export is encrypted; export again choosing the unencrypted .json format".into(),
         ));
     }
+    crate::check_records(export.items.len() + export.folders.len())?;
     let folders: BTreeMap<String, String> =
         export.folders.into_iter().map(|f| (f.id, f.name)).collect();
     let mut parsed = Parsed::default();
+    let mut folder_bytes = crate::MAX_FOLDER_BYTES;
+    let (mut passkeys, mut history, mut attachments) = (false, false, false);
     for (n, it) in export.items.into_iter().enumerate() {
+        let folder = it.folder_id.as_ref().and_then(|id| folders.get(id));
+        if let Some(name) = folder {
+            crate::account_folder(&mut folder_bytes, name.len())?;
+        }
+        history |= it.password_history.as_ref().is_some_and(|v| !v.is_empty());
+        attachments |= it.attachments.as_ref().is_some_and(|v| !v.is_empty());
+        passkeys |= it
+            .login
+            .as_ref()
+            .and_then(|l| l.fido2_credentials.as_ref())
+            .is_some_and(|v| !v.is_empty());
         let mut item = ImportItem {
             title: s(&it.name),
             notes: s(&it.notes),
             favorite: it.favorite,
-            folder: it
-                .folder_id
-                .as_ref()
-                .and_then(|id| folders.get(id).cloned()),
+            folder: folder.cloned(),
             ..Default::default()
         };
         match it.kind {
@@ -207,7 +236,75 @@ pub fn parse_json(bytes: &[u8]) -> Result<Parsed> {
         }
         parsed.items.push(item);
     }
+    let losses = [
+        (passkeys, "Bitwarden passkeys could not be imported."),
+        (history, "Bitwarden password history could not be imported."),
+        (attachments, "Bitwarden attachments could not be imported."),
+    ];
+    parsed.warnings.splice(
+        0..0,
+        losses
+            .into_iter()
+            .filter(|(present, _)| *present)
+            .map(|(_, message)| message.into()),
+    );
     Ok(parsed)
+}
+
+fn check_json_structure(bytes: &[u8]) -> Result<()> {
+    // Bound ignored fields as well as the fields deserialized into typed records.
+    let (mut depth, mut tokens) = (0usize, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for &byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'{' | b'[' | b',' => {
+                if byte != b',' {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err(ImportError::Limit("JSON nesting exceeds 64 levels"));
+                    }
+                }
+                tokens += 1;
+                if tokens > 2_000_000 {
+                    return Err(ImportError::Limit(
+                        "JSON exceeds two million containers and separators",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reports_unsupported_bitwarden_data() {
+    let parsed = parse_json(
+        br#"{"items":[{"type":1,"passwordHistory":[{}],
+        "attachments":[{}],"login":{"fido2Credentials":[{}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.warnings,
+        [
+            "Bitwarden passkeys could not be imported.",
+            "Bitwarden password history could not be imported.",
+            "Bitwarden attachments could not be imported.",
+        ]
+    );
 }
 
 /// Writes items as an unencrypted Bitwarden JSON export.

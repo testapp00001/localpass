@@ -1,22 +1,21 @@
-// A fake LocalPass app on the other end of a fake native-messaging port: it does the handshake
-// like the real broker (independent HMAC code, node:crypto) and answers requests.
+// A fake LocalPass on the other end of a fake native-messaging port: it speaks the native-messaging
+// helper's stdio protocol (crates/lp-broker/src/nmhost.rs; the helper ends the encrypted channel to
+// the app, so the extension only sees open/ready, pair/pairing/paired, req/res and error) and answers
+// requests.
 
-import { createHmac, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { toBase64Url } from "../src/shared/crypto";
 import type { FakeChrome, FakePort, Json } from "./chrome";
 
 export const SECRET = randomBytes(32);
 export const CLIENT_ID = "client-1";
-
-/** What the app computes for the handshake. */
-export function proof(label: string, serverNonce: Buffer, clientNonce: Buffer, secret: Buffer = SECRET, id = CLIENT_ID): string {
-  const input = Buffer.concat([Buffer.from(label), serverNonce, clientNonce, Buffer.from(id)]);
-  return toBase64Url(new Uint8Array(createHmac("sha256", secret).update(input).digest()));
-}
+export const SECRET_TEXT = toBase64Url(new Uint8Array(SECRET));
+/** The comparison code the fake shows while pairing. */
+export const CODE = "123456";
 
 export function seedCredentials(fake: FakeChrome) {
   fake.local.data.clientId = CLIENT_ID;
-  fake.local.data.secret = toBase64Url(new Uint8Array(SECRET));
+  fake.local.data.secret = SECRET_TEXT;
 }
 
 /** An error answer, as the app sends it. */
@@ -30,37 +29,56 @@ export class AppError {
 export interface AppOptions {
   /** The answer to a request: a result, an `AppError`, or a promise of either. */
   answer?: (request: Json) => unknown | Promise<unknown>;
-  /** Called with the server proof of each completed handshake. */
-  onProof?: (serverProof: string) => void;
+  /**
+   * What a `pair` gets: "approve" (default: code, then paired), "closed" (the window is not open),
+   * "deny" (code, then denied), "wait" (code only, the user has not decided), or another error code.
+   */
+  pairing?: string;
+  /** The credentials the fake app knows (default: CLIENT_ID and SECRET). */
+  knows?: { clientId: string; secret: string } | null;
 }
 
-/** The real app: challenge, check the client's proof, answer with its own, then serve requests. */
+/** The new pairing the fake hands out. */
+export const NEW_CLIENT = "new-client";
+
+/** The helper with an honest app behind it. */
 export function honestApp(options: AppOptions = {}) {
+  const knows = options.knows === undefined ? { clientId: CLIENT_ID, secret: SECRET_TEXT } : options.knows;
   return (port: FakePort) => {
-    const serverNonce = randomBytes(32);
+    let ready = false;
+    let waiting = false;
     port.onSend = (message) => {
-      if (message.type === "hello") {
-        if (message.clientId === CLIENT_ID) port.emit({ type: "challenge", nonce: toBase64Url(new Uint8Array(serverNonce)) });
-        else port.emit({ type: "unpaired" });
-      } else if (message.type === "auth") {
-        const clientNonce = Buffer.from(message.clientNonce as string, "base64url");
-        if (message.proof !== proof("lp-broker/client/v1", serverNonce, clientNonce)) {
-          port.emit({ type: "error", code: "auth", message: "bad proof" });
-          return;
-        }
-        const serverProof = proof("lp-broker/server/v1", serverNonce, clientNonce);
-        options.onProof?.(serverProof);
-        port.emit({ type: "ready", status: "unlocked", serverProof, appVersion: "0.1.1" });
-      } else if (message.type === "pair") {
-        port.emit({ type: "pairing", code: "123456" });
-        port.emit({ type: "paired", clientId: "new-client", secret: toBase64Url(new Uint8Array(randomBytes(32))), status: "unlocked" });
-      } else if ("op" in message) {
-        void (async () => {
-          const result = options.answer ? await options.answer(message) : { op: message.op };
-          if (result instanceof AppError) port.emit({ id: message.id, ok: false, error: { code: result.code, message: result.message } });
-          else port.emit({ id: message.id, ok: true, result });
-        })();
+      if (waiting) {
+        // Anything while a pairing waits cancels it.
+        waiting = false;
+        port.emit({ t: "error", code: "cancelled", message: "the pairing was cancelled" });
+        return;
       }
+      if (message.t === "open") {
+        if (knows && message.clientId === knows.clientId && message.secret === knows.secret) {
+          ready = true;
+          port.emit({ t: "ready", status: "unlocked", appVersion: "0.3.0" });
+        } else port.emit({ t: "error", code: "authFailed", message: "LocalPass does not know this client" });
+      } else if (message.t === "pair") {
+        const how = options.pairing ?? "approve";
+        if (how === "closed") return port.emit({ t: "error", code: "pairingClosed", message: "the pairing window is not open" });
+        if (!["approve", "deny", "wait"].includes(how)) return port.emit({ t: "error", code: how, message: how });
+        port.emit({ t: "pairing", code: CODE });
+        if (how === "wait") waiting = true;
+        else if (how === "deny") port.emit({ t: "error", code: "denied", message: "refused" });
+        else {
+          ready = true;
+          port.emit({ t: "paired", clientId: NEW_CLIENT, secret: toBase64Url(new Uint8Array(randomBytes(32))), status: "unlocked" });
+        }
+      } else if (message.t === "req") {
+        if (!ready) return port.emit({ t: "error", code: "invalid", message: "req before ready" });
+        const body = message.body as Json;
+        void (async () => {
+          const result = options.answer ? await options.answer(body) : { op: body.op };
+          if (result instanceof AppError) port.emit({ t: "res", body: { id: body.id, ok: false, error: { code: result.code, message: result.message } } });
+          else port.emit({ t: "res", body: { id: body.id, ok: true, result } });
+        })();
+      } else port.emit({ t: "error", code: "invalid", message: "unknown message" });
     };
   };
 }
@@ -72,14 +90,14 @@ export interface SavedLogin {
 }
 
 /**
- * The app's answer to `checkLogin` for a vault holding `saved`, compared the way
- * `Engine::plan_save_login` compares (user names trimmed, ASCII letters in any case; the site here
- * is the exact origin, which is enough for these tests).
+ * The app's answer to `saveLogin` for a vault holding `saved`, compared the way `Engine::plan_save_login` compares
+ * (user names trimmed, ASCII letters in any case; the site here is the exact origin, which is enough for these tests).
+ * The app's own "Replace?" for an update is taken as answered yes.
  */
-export function checkLoginAnswer(saved: SavedLogin[]) {
+export function saveLoginAnswer(saved: SavedLogin[]) {
   const norm = (u: string) => u.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
   return (request: Json) => {
     const same = saved.find((s) => s.origin === request.origin && norm(s.username) === norm(String(request.username)));
-    return { status: !same ? "new" : same.password === request.password ? "unchanged" : "update" };
+    return { id: "item-1", status: !same ? "created" : same.password === request.password ? "unchanged" : "updated" };
   };
 }

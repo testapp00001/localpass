@@ -8,8 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lp_core::crypto::KdfParams;
+use lp_core::op::OpVersion;
+use lp_engine::items::{CardFields, CustomFieldData};
 use lp_engine::{
-    Engine, EngineConfig, EngineError, FileSecretStore, ItemInput, ItemQuery, VaultStatus,
+    Engine, EngineConfig, EngineError, FileSecretStore, FormatState, ItemInput, ItemPatch,
+    ItemQuery, ItemSecret, VaultStatus,
 };
 use lp_sync::SyncError;
 use lp_sync::service::SyncConfig;
@@ -73,6 +76,123 @@ fn update_password(e: &Engine, id: &str, password: &str) {
         ..Default::default()
     })
     .unwrap();
+}
+
+#[test]
+fn item_detail_reveals_one_value_and_patches_leave_other_registers_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    e.create_vault("test master password", "Test").unwrap();
+    let id = e
+        .save_item(&ItemInput {
+            title: "Test item".into(),
+            username: "test-user".into(),
+            password: "password-before-edit".into(),
+            notes: "private test notes".into(),
+            totp: "JBSWY3DPEHPK3PXP".into(),
+            card: Some(CardFields {
+                number: "4111-1111-1111-1111".into(),
+                cvv: "987".into(),
+                ..Default::default()
+            }),
+            custom: vec![
+                CustomFieldData {
+                    id: Some("pin".into()),
+                    label: "PIN".into(),
+                    value: "private custom value".into(),
+                    hidden: true,
+                },
+                CustomFieldData {
+                    id: Some("hint".into()),
+                    label: "Hint".into(),
+                    value: "visible custom value".into(),
+                    hidden: false,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let patch = |payload| -> ItemPatch { serde_json::from_value(payload).unwrap() };
+    let apply = |payload| e.patch_item(&id, &patch(payload));
+    apply(serde_json::json!({ "password": { "action": "set", "value": "password-after-edit" } }))
+        .unwrap();
+
+    let detail = e.item_detail(&id).unwrap();
+    assert!(detail.has_password && detail.has_notes && detail.has_totp);
+    let card = detail.card.as_ref().unwrap();
+    assert!(card.has_number && card.has_cvv);
+    let serial = serde_json::to_value(&detail).unwrap();
+    let custom = serial["custom"].as_array().unwrap();
+    let pin = custom.iter().find(|f| f["id"] == "pin").unwrap();
+    let hint = custom.iter().find(|f| f["id"] == "hint").unwrap();
+    assert_eq!(pin["hasValue"], true);
+    assert!(pin.get("value").is_none());
+    assert_eq!(hint["value"], "visible custom value");
+    for key in ["password", "notes", "totp"] {
+        assert!(serial.get(key).is_none());
+    }
+    for key in ["number", "cvv"] {
+        assert!(serial["card"].get(key).is_none());
+    }
+    assert!(serial["passwordHistory"][0].get("value").is_none());
+    let first = detail.password_history[0].op.clone();
+
+    let reveal = |secret| e.reveal_item_secret(&id, &secret);
+    assert_eq!(reveal(ItemSecret::Password).unwrap(), "password-after-edit");
+    assert_eq!(
+        reveal(ItemSecret::PasswordHistory { op: first.clone() }).unwrap(),
+        "password-before-edit"
+    );
+    assert_eq!(reveal(ItemSecret::Notes).unwrap(), "private test notes");
+    assert!(
+        reveal(ItemSecret::Totp)
+            .unwrap()
+            .contains("JBSWY3DPEHPK3PXP")
+    );
+    assert_eq!(reveal(ItemSecret::CardNumber).unwrap(), "4111111111111111");
+    assert_eq!(reveal(ItemSecret::CardCvv).unwrap(), "987");
+
+    apply(serde_json::json!({ "password": { "action": "set", "value": "a-later-password" } }))
+        .unwrap();
+    apply(serde_json::json!({
+        "title": { "action": "set", "value": "Renamed" },
+        "password": { "action": "unchanged" },
+        "custom": [{ "action": "upsert", "id": "pin", "label": { "action": "set", "value": "Renamed PIN" } }]
+    })).unwrap();
+    assert_eq!(e.item_detail(&id).unwrap().title, "Renamed");
+    assert_eq!(reveal(ItemSecret::Password).unwrap(), "a-later-password");
+    assert_eq!(
+        reveal(ItemSecret::PasswordHistory { op: first }).unwrap(),
+        "password-before-edit"
+    );
+    assert_eq!(
+        reveal(ItemSecret::Custom { id: "pin".into() }).unwrap(),
+        "private custom value"
+    );
+
+    assert!(apply(serde_json::json!({ "title": { "action": "set", "value": "Must not save" }, "totp": { "action": "set", "value": "??" } })).is_err());
+    assert_eq!(e.item_detail(&id).unwrap().title, "Renamed");
+    apply(serde_json::json!({
+        "password": { "action": "clear" },
+        "card": { "cvv": { "action": "clear" } },
+        "custom": [{ "action": "upsert", "id": "pin", "value": { "action": "clear" } }, { "action": "remove", "id": "hint" }]
+    })).unwrap();
+    let detail = e.item_detail(&id).unwrap();
+    assert!(!detail.has_password && !detail.card.unwrap().has_cvv);
+    assert_eq!(detail.custom.len(), 1);
+    assert!(!detail.custom[0].has_value);
+    assert!(reveal(ItemSecret::Password).is_err());
+    e.lock();
+    assert!(matches!(e.item_detail(&id), Err(EngineError::Locked)));
+    assert!(matches!(
+        reveal(ItemSecret::Notes),
+        Err(EngineError::Locked)
+    ));
+    assert!(matches!(
+        apply(serde_json::json!({ "notes": { "action": "clear" } })),
+        Err(EngineError::Locked)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -172,6 +292,21 @@ async fn phone_home_work_story() {
     let loser = &hv.conflicts[0].alternatives[0];
     assert_ne!(loser.value, hv.password);
     assert!(["gmail-home", "gmail-work"].contains(&loser.value.as_str()));
+    let detail = serde_json::to_value(home.item_detail(&gmail).unwrap()).unwrap();
+    assert!(detail["conflicts"][0]["current"].get("value").is_none());
+    assert!(
+        detail["conflicts"][0]["alternatives"][0]
+            .get("value")
+            .is_none()
+    );
+    let other = ItemSecret::Conflict {
+        field: "password".into(),
+        op: loser.op.clone(),
+    };
+    assert_eq!(
+        home.reveal_item_secret(&gmail, &other).unwrap(),
+        loser.value
+    );
     // Picking the other value resolves the conflict on both after a sync.
     home.resolve_conflict(&gmail, "password", &loser.op)
         .unwrap();
@@ -180,6 +315,7 @@ async fn phone_home_work_story() {
         .unwrap();
     assert_eq!(work.get_item(&gmail).unwrap().password, loser.value);
     assert!(work.get_item(&gmail).unwrap().conflicts.is_empty());
+    assert!(work.reveal_item_secret(&gmail, &other).is_err());
 
     // --- Sync keeps working while a device is locked.
     home.lock();
@@ -229,25 +365,17 @@ async fn phone_home_work_story() {
     );
 }
 
+/// Replaces `revoked_device_is_refused_everywhere`, which moved to the engine's legacy fixture
+/// tests (`format_tests::legacy_revoked_device_is_refused_everywhere`): in format 2 a device is
+/// removed by replacing the vault, so `revoke` refuses before anything is written and every
+/// device stays a member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revoked_device_is_refused_everywhere() {
-    let (pd, hd, wd) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
+async fn removing_a_device_is_refused_in_format_2() {
+    let (pd, wd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let phone = engine(pd.path());
     phone.create_vault("phone master pw", "Phone").unwrap();
+    assert_eq!(phone.op_version(), Some(OpVersion::V2));
     phone.start_sync().await.unwrap();
-    let home = engine(hd.path());
-    home.join(
-        &phone.invite_start().unwrap().code,
-        &[addr(&phone)],
-        "home master pw",
-        "Home",
-    )
-    .await
-    .unwrap();
     let work = engine(wd.path());
     work.join(
         &phone.invite_start().unwrap().code,
@@ -257,41 +385,172 @@ async fn revoked_device_is_refused_everywhere() {
     )
     .await
     .unwrap();
-    home.sync_with(addr(&phone).parse().unwrap(), false)
+    phone
+        .sync_with(addr(&work).parse().unwrap(), false)
         .await
         .unwrap();
 
-    // The work laptop is lost; the home laptop revokes it.
     let work_id = work.device_id().unwrap();
-    home.revoke(&work_id).unwrap();
-    let status = |e: &Engine| {
-        e.devices()
+    let devices = phone.devices().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().all(|d| d.status == "active" && !d.removable));
+    let before = phone.sync_status();
+    let err = phone.revoke(&work_id).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Unsupported(m) if m.contains("replacing the vault")),
+        "{err}"
+    );
+    // Refused even while locked, and for an unknown id: nothing is checked or written first.
+    phone.lock();
+    assert!(matches!(
+        phone.revoke(&work_id),
+        Err(EngineError::Unsupported(_))
+    ));
+    phone.unlock("phone master pw").unwrap();
+    assert_eq!(phone.sync_status().running, before.running);
+    // The work laptop is still a member and still syncs.
+    work.save_item(&login("After", "w", "after-pw-1")).unwrap();
+    work.sync_with(addr(&phone).parse().unwrap(), false)
+        .await
+        .unwrap();
+    assert!(titles(&phone).contains(&"After".to_string()));
+    assert!(
+        phone
+            .devices()
+            .unwrap()
+            .iter()
+            .all(|d| d.status == "active")
+    );
+}
+
+/// Format 2 end to end: create, pair over loopback (mDNS off), edit on both devices (also the
+/// same field concurrently and while one side is locked) and converge. Ordering follows the
+/// logical clock: an edit made after seeing the other device's edits wins on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn format_2_devices_pair_edit_and_converge() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = engine(pd.path());
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let laptop = engine(ld.path());
+    laptop
+        .join(
+            &phone.invite_start().unwrap().code,
+            &[addr(&phone)],
+            "laptop master pw",
+            "Laptop",
+        )
+        .await
+        .unwrap();
+    for e in [&phone, &laptop] {
+        assert_eq!(e.format_state(), Some(FormatState::Current));
+        assert_eq!(e.op_version(), Some(OpVersion::V2));
+    }
+    let sync = |from: &Engine, to: &Engine| {
+        let (from, to_addr) = (from.clone(), addr(to));
+        async move {
+            from.sync_with(to_addr.parse().unwrap(), false)
+                .await
+                .unwrap()
+        }
+    };
+
+    let shared = phone.save_item(&login("Shared", "alice", "pw-0")).unwrap();
+    laptop
+        .save_item(&login("Laptop only", "bob", "pw-l"))
+        .unwrap();
+    sync(&laptop, &phone).await;
+    assert_eq!(titles(&phone), titles(&laptop));
+
+    // Many edits on the phone push its counter well ahead.
+    for i in 1..=5 {
+        update_password(&phone, &shared, &format!("phone-{i}"));
+    }
+    // The laptop receives them while locked (sync needs no vault key), unlocks and edits once:
+    // its edit was made after seeing the phone's, so it wins everywhere.
+    laptop.lock();
+    sync(&phone, &laptop).await;
+    laptop.unlock("laptop master pw").unwrap();
+    assert_eq!(laptop.get_item(&shared).unwrap().password, "phone-5");
+    update_password(&laptop, &shared, "laptop-final");
+    sync(&laptop, &phone).await;
+    for e in [&phone, &laptop] {
+        assert_eq!(e.get_item(&shared).unwrap().password, "laptop-final");
+    }
+
+    // Concurrent edits of the same field: both sides converge on one value and flag the other.
+    update_password(&phone, &shared, "phone-concurrent");
+    update_password(&laptop, &shared, "laptop-concurrent");
+    sync(&phone, &laptop).await;
+    sync(&laptop, &phone).await;
+    let (pv, lv) = (
+        phone.get_item(&shared).unwrap(),
+        laptop.get_item(&shared).unwrap(),
+    );
+    assert_eq!(pv.password, lv.password);
+    assert_eq!(pv.conflicts.len(), 1, "concurrent change must be flagged");
+    assert_eq!(lv.conflicts.len(), 1);
+    assert_eq!(titles(&phone), titles(&laptop));
+    assert_eq!(phone.devices().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_rename_keeps_local_and_synced_names_in_step() {
+    let (phone_dir, laptop_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = engine(phone_dir.path());
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let laptop = engine(laptop_dir.path());
+    laptop
+        .join(
+            &phone.invite_start().unwrap().code,
+            &[addr(&phone)],
+            "laptop master pw",
+            "Laptop",
+        )
+        .await
+        .unwrap();
+
+    phone.lock();
+    assert!(matches!(
+        phone.rename_this_device("Locked rename"),
+        Err(EngineError::Locked)
+    ));
+    assert_eq!(phone.device_name().as_deref(), Some("Phone"));
+    phone.unlock("phone master pw").unwrap();
+
+    let oversized = "x".repeat(lp_core::model::MAX_DATA_OP_LEN);
+    let error = phone.rename_this_device(&oversized).unwrap_err();
+    assert!(error.to_string().contains("item is too large"), "{error}");
+    assert_eq!(phone.device_name().as_deref(), Some("Phone"));
+    let id = phone.device_id().unwrap();
+    let listed_name = |engine: &Engine| {
+        engine
+            .devices()
             .unwrap()
             .into_iter()
-            .find(|d| d.id == work_id)
+            .find(|device| device.id == id)
             .unwrap()
-            .status
+            .name
     };
-    assert_eq!(status(&home), "revoked");
+    assert_eq!(listed_name(&phone), "Phone");
 
-    // The revocation reaches the phone, which then refuses the work laptop too.
-    home.sync_with(addr(&phone).parse().unwrap(), false)
+    phone.rename_this_device("  Renamed phone  ").unwrap();
+    assert_eq!(phone.device_name().as_deref(), Some("Renamed phone"));
+    assert_eq!(listed_name(&phone), "Renamed phone");
+    phone
+        .sync_with(addr(&laptop).parse().unwrap(), false)
         .await
         .unwrap();
-    assert_eq!(status(&phone), "revoked");
-    for target in [&phone, &home] {
-        let err = work
-            .sync_with(addr(target).parse().unwrap(), false)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                EngineError::Sync(SyncError::Remote(_) | SyncError::Revoked)
-            ),
-            "unexpected error: {err}"
-        );
-    }
+    laptop.catch_up().unwrap();
+    assert_eq!(listed_name(&laptop), "Renamed phone");
+
+    phone.stop_sync();
+    drop(phone);
+    let phone = engine(phone_dir.path());
+    assert_eq!(phone.device_name().as_deref(), Some("Renamed phone"));
+    phone.unlock("phone master pw").unwrap();
+    assert_eq!(listed_name(&phone), "Renamed phone");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -411,6 +670,27 @@ async fn import_export_and_backup_round_trip() {
     // Plain export is Bitwarden JSON.
     let json = a.export_json().unwrap();
     assert!(json.contains("\"encrypted\": false") && json.contains("jira-pw"));
+}
+
+#[test]
+fn a_rejected_import_does_not_commit_earlier_items_or_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    e.create_vault("first master pw", "Laptop").unwrap();
+    let csv = format!(
+        "folder,name,username,password,note\nWork,First,me,pw,ok\nWork,Second,me,pw,{}\n",
+        "x".repeat(lp_core::model::MAX_DATA_OP_LEN)
+    );
+    let err = e
+        .import_file(csv.as_bytes(), None, None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("item is too large"), "{err}");
+    assert!(e.folders().unwrap().is_empty());
+    assert!(titles(&e).is_empty());
+    e.lock();
+    e.unlock("first master pw").unwrap();
+    assert!(e.folders().unwrap().is_empty());
+    assert!(titles(&e).is_empty());
 }
 
 /// UI threads (Tauri commands, the Android bridge) call the engine from outside any async

@@ -1,14 +1,18 @@
-//! A Rust client for the broker, used by the Windows passkey provider (and by tests).
+//! A Rust client for the broker, used by the Windows passkey provider, the native-messaging helper
+//! and tests. It speaks protocol version 2 ([`crate::protocol`]).
 //!
-//! It speaks the same protocol as the browser extension: it proves it knows its secret and
-//! checks that the other end does too (so a process squatting on the pipe name is refused), can
-//! pair once with approval in the app, and then sends requests. It is generic over the byte
-//! stream, so tests run it over in-memory pipes and the provider over [`connect_pipe`].
+//! A paired client proves it holds its secret through the Noise `NNpsk0` handshake, and the app
+//! proves the same back (a process squatting on the pipe name cannot finish it); every request and
+//! answer then travels encrypted and bound to that handshake. A new client pairs only while the
+//! user has the app's pairing window open; both sides show the code derived from the pairing
+//! handshake, and the new secret arrives only inside the encrypted channel. The client is generic
+//! over the byte stream, so tests run it over in-memory pipes and the provider over
+//! [`connect_pipe`].
 //!
 //! ```text
-//! first time:  Client::pair(stream, ..)      -> (client, Paired { credentials, .. })   keep `credentials`
+//! first time:  Client::pair(stream, .., on_code)  -> (client, Paired { credentials, .. })   keep `credentials`
 //! afterwards:  Client::connect(stream, .., &credentials)
-//! then:        client.request(&Request::..)  -> Value
+//! then:        client.request(&Request::..)       -> Value
 //! ```
 //!
 //! # One connection per operation
@@ -24,27 +28,28 @@ use std::future::Future;
 use std::io;
 use std::time::Duration;
 
-use lp_core::crypto::{ct_eq, random_bytes};
 use lp_core::passkey::b64u;
 use lp_core::status::VaultStatus;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite};
+use snow::HandshakeState;
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use crate::channel::{
+    self, ChannelError, Opener, Sealer, comparison_code, handshake_frame, read_handshake_frame,
+};
 use crate::clients::ClientKind;
 use crate::framing::{read_message, write_message};
-use crate::protocol::{
-    CLIENT_PROOF_LABEL, ClientMessage, PROTOCOL_VERSION, ResponseEnvelope, SERVER_PROOF_LABEL,
-    ServerMessage, proof,
-};
+use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ResponseEnvelope, ServerMessage};
 
 /// Why a call failed. The first group says what the provider should tell the OS.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// The app does not know this client: it never paired, or the user removed it.
+    /// The app does not know this client or refused its secret: it never paired, the user
+    /// removed it, or the secret is wrong. Never turned into a pairing: pair explicitly.
     #[error("this program is not connected to LocalPass (pair it again)")]
     Unpaired,
     /// The user did not approve: pairing was denied, or Windows Hello was cancelled or failed.
@@ -56,9 +61,16 @@ pub enum ClientError {
     /// The vault is locked and could not be unlocked for this request.
     #[error("the vault is locked")]
     Locked,
-    /// The other end of the pipe could not prove it knows our secret: it is not LocalPass.
+    /// The other end of the pipe could not complete the handshake with our secret: it is not
+    /// LocalPass.
     #[error("the program on the other end could not prove it is LocalPass")]
     ServerProofMismatch,
+    /// The app speaks a newer protocol: this client has to be updated.
+    #[error("this program is too old for this LocalPass; update it")]
+    UpdateRequired,
+    /// Pairing is only possible while the pairing window is open in LocalPass.
+    #[error("open the connection window in LocalPass first, then try again")]
+    PairingClosed,
     /// The pipe could not be opened or broke. See [`ClientError::app_not_running`].
     #[error("could not talk to LocalPass: {0}")]
     Io(#[from] io::Error),
@@ -66,7 +78,8 @@ pub enum ClientError {
     #[error("LocalPass did not answer in time ({0})")]
     Timeout(&'static str),
     /// The app refused or failed the request. `code` is stable (`invalid`, `notFound`,
-    /// `forbidden`, `unsupported`, `passkeyExists`, `noVault`, `internal`, ...).
+    /// `forbidden`, `unsupported`, `passkeyExists`, `noVault`, `retryLater`, `tooMany`,
+    /// `tooLarge`, `internal`, ...; `version` from an app older than this client).
     #[error("LocalPass said {code}: {message}")]
     Remote { code: String, message: String },
     /// The other end sent something that is not part of the protocol.
@@ -93,7 +106,13 @@ impl ClientError {
     }
 }
 
-/// How long each step may take. The app has its own limits (10 s per handshake step, 180 s for
+impl From<ChannelError> for ClientError {
+    fn from(e: ChannelError) -> Self {
+        ClientError::Protocol(e.to_string())
+    }
+}
+
+/// How long each step may take. The app has its own limits (10 s per handshake step, 120 s for
 /// the user to approve pairing, 120 s each for unlocking and Windows Hello), so the defaults are
 /// a little longer and let the app's own answer arrive first.
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +129,7 @@ impl Default for Timeouts {
     fn default() -> Self {
         Self {
             step: Duration::from_secs(10),
-            pairing: Duration::from_secs(200),
+            pairing: Duration::from_secs(140),
             request: Duration::from_secs(300),
         }
     }
@@ -159,9 +178,65 @@ pub struct Paired {
     pub status: VaultStatus,
 }
 
+/// The receiving half of an encrypted connection: whole JSON messages, decrypted.
+pub struct ChannelReader<R> {
+    reader: R,
+    opener: Opener,
+}
+
+impl<R: AsyncRead + Unpin> ChannelReader<R> {
+    /// The next message; `Ok(None)` when the app closed the connection between messages. A
+    /// message cut off by the end of the stream is discarded (`Closed`), and a frame that does not
+    /// decrypt is a protocol error. Not cancel-safe: a dropped call leaves the reader unusable.
+    pub async fn recv(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, ClientError> {
+        let mut started = false;
+        loop {
+            let Some(frame) = read_message(&mut self.reader).await? else {
+                return if started {
+                    Err(ClientError::Closed)
+                } else {
+                    Ok(None)
+                };
+            };
+            match self.opener.open(&frame)? {
+                Some(message) => return Ok(Some(message)),
+                None => started = true,
+            }
+        }
+    }
+}
+
+/// The sending half of an encrypted connection.
+pub struct ChannelWriter<W> {
+    writer: W,
+    sealer: Sealer,
+}
+
+impl<W: AsyncWrite + Unpin> ChannelWriter<W> {
+    /// Sends one JSON message (in chunks). A message over the size limit is refused before
+    /// anything is written (`Remote { code: "tooLarge" }`), and the connection stays usable.
+    pub async fn send(&mut self, message: &[u8]) -> Result<(), ClientError> {
+        let frames = match self.sealer.seal(message) {
+            Ok(frames) => frames,
+            Err(ChannelError::TooLarge) => {
+                return Err(ClientError::Remote {
+                    code: "tooLarge".into(),
+                    message: "the request is too large to send".into(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for frame in frames {
+            write_message(&mut self.writer, &frame).await?;
+        }
+        Ok(())
+    }
+}
+
 /// An authenticated connection to the app.
 pub struct Client<S> {
-    stream: S,
+    rx: ChannelReader<ReadHalf<S>>,
+    tx: ChannelWriter<WriteHalf<S>>,
     timeouts: Timeouts,
     next_id: u64,
     /// Requests sent and not yet answered; the answer is parked here if it arrives while
@@ -185,79 +260,165 @@ impl<S> fmt::Debug for Client<S> {
 async fn step<T>(
     what: &'static str,
     wait: Duration,
-    work: impl Future<Output = io::Result<T>>,
+    work: impl Future<Output = Result<T, ClientError>>,
 ) -> Result<T, ClientError> {
     match timeout(wait, work).await {
-        Ok(result) => Ok(result?),
+        Ok(result) => result,
         Err(_) => Err(ClientError::Timeout(what)),
     }
 }
 
-async fn send<S, T>(
-    stream: &mut S,
-    what: &'static str,
-    wait: Duration,
-    message: &T,
-) -> Result<(), ClientError>
-where
-    S: AsyncWrite + Unpin,
-    T: Serialize,
-{
-    let bytes = serde_json::to_vec(message)
-        .map_err(|e| ClientError::Protocol(format!("cannot encode {what}: {e}")))?;
-    step(what, wait, write_message(stream, &bytes)).await
-}
-
-/// Reads the next frame, `Closed` if the app hung up.
-async fn recv_bytes<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    what: &'static str,
-    wait: Duration,
-) -> Result<Vec<u8>, ClientError> {
-    step(what, wait, read_message(stream))
-        .await?
-        .ok_or(ClientError::Closed)
-}
-
-async fn recv_server<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    what: &'static str,
-    wait: Duration,
-) -> Result<ServerMessage, ClientError> {
-    let bytes = recv_bytes(stream, what, wait).await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| ClientError::Protocol(format!("{what}: not a handshake message ({e})")))
-}
-
-/// A handshake `Error` from the app as the error the caller should see.
-fn handshake_error(code: String, message: String) -> ClientError {
-    match code.as_str() {
-        // The secret was refused: as far as the app is concerned we are not paired.
-        "auth" => ClientError::Unpaired,
-        _ => ClientError::remote(code, message),
+/// A plaintext refusal from the app as the error the caller should see.
+fn refusal(message: ServerMessage) -> ClientError {
+    match message {
+        ServerMessage::UpdateRequired { .. } => ClientError::UpdateRequired,
+        ServerMessage::PairingClosed => ClientError::PairingClosed,
+        ServerMessage::AuthFailed => ClientError::Unpaired,
+        ServerMessage::Error { code, message } => ClientError::remote(code, message),
+        other => unexpected("a handshake answer", &other),
     }
 }
 
 fn unexpected(what: &str, got: &ServerMessage) -> ClientError {
-    let kind = match got {
-        ServerMessage::Challenge { .. } => "challenge",
-        ServerMessage::Unpaired => "unpaired",
-        ServerMessage::Pairing { .. } => "pairing",
-        ServerMessage::Paired { .. } => "paired",
-        ServerMessage::Ready { .. } => "ready",
-        ServerMessage::Denied => "denied",
-        ServerMessage::Error { .. } => "error",
-    };
-    ClientError::Protocol(format!("{kind} where {what} was expected"))
+    ClientError::Protocol(format!("{} where {what} was expected", got.kind()))
+}
+
+fn parse_server(bytes: &[u8], what: &str) -> Result<ServerMessage, ClientError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| ClientError::Protocol(format!("{what}: not a protocol message ({e})")))
+}
+
+/// What the app answered to our hello and first handshake message.
+enum Opened<S> {
+    Channel {
+        rx: ChannelReader<ReadHalf<S>>,
+        tx: ChannelWriter<WriteHalf<S>>,
+        handshake_hash: Vec<u8>,
+    },
+    /// The app's second handshake message did not authenticate.
+    HandshakeFailed,
+}
+
+/// Sends the hello and the first handshake message, and finishes the handshake with the app's
+/// answer (or turns its plaintext refusal into an error).
+async fn open_channel<S>(
+    stream: S,
+    hello: &ClientMessage,
+    mut hs: HandshakeState,
+    wait: Duration,
+) -> Result<Opened<S>, ClientError>
+where
+    S: AsyncRead + AsyncWrite,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let hello = serde_json::to_vec(hello)
+        .map_err(|e| ClientError::Protocol(format!("cannot encode the hello: {e}")))?;
+    let first = handshake_frame(&mut hs)?;
+    step("hello", wait, async {
+        write_message(&mut writer, &hello).await?;
+        write_message(&mut writer, &first).await?;
+        Ok(())
+    })
+    .await?;
+    let reply = step("handshake", wait, async {
+        read_message(&mut reader).await?.ok_or(ClientError::Closed)
+    })
+    .await?;
+    if reply.first() == Some(&b'{') {
+        return Err(refusal(parse_server(&reply, "handshake")?));
+    }
+    if read_handshake_frame(&mut hs, &reply).is_err() {
+        return Ok(Opened::HandshakeFailed);
+    }
+    let handshake_hash = hs.get_handshake_hash().to_vec();
+    let (sealer, opener) = channel::split(hs)?;
+    Ok(Opened::Channel {
+        rx: ChannelReader { reader, opener },
+        tx: ChannelWriter { writer, sealer },
+        handshake_hash,
+    })
+}
+
+/// The next encrypted message from the app, as a handshake message.
+async fn recv_server<R: AsyncRead + Unpin>(
+    rx: &mut ChannelReader<R>,
+    what: &'static str,
+    wait: Duration,
+) -> Result<ServerMessage, ClientError> {
+    let bytes = step(what, wait, async {
+        rx.recv().await?.ok_or(ClientError::Closed)
+    })
+    .await?;
+    parse_server(&bytes, what)
+}
+
+/// A pairing whose code is known and which waits for the user's answer in the app.
+pub struct PendingPairing<S> {
+    rx: ChannelReader<ReadHalf<S>>,
+    tx: ChannelWriter<WriteHalf<S>>,
+    timeouts: Timeouts,
+    code: String,
+}
+
+impl<S> fmt::Debug for PendingPairing<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingPairing")
+            .field("code", &self.code)
+            .finish()
+    }
+}
+
+impl<S> PendingPairing<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    /// The six digits to show the user; the app shows the same ones.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Waits for the user's answer. [`ClientError::Denied`] if they say no, the request times out
+    /// (after about 120 s) or the pairing window is closed.
+    pub async fn finish(mut self) -> Result<(Client<S>, Paired), ClientError> {
+        match recv_server(&mut self.rx, "pairing approval", self.timeouts.pairing).await? {
+            ServerMessage::Paired {
+                client_id,
+                secret,
+                status,
+            } => {
+                let secret = Zeroizing::new(secret);
+                let secret = Zeroizing::new(
+                    b64u::decode(&secret)
+                        .map_err(|e| ClientError::Protocol(format!("bad secret ({e})")))?,
+                );
+                let paired = Paired {
+                    credentials: Credentials { client_id, secret },
+                    status,
+                };
+                let client = Client::new(self.rx, self.tx, self.timeouts, status, String::new());
+                Ok((client, paired))
+            }
+            ServerMessage::Denied => Err(ClientError::Denied),
+            ServerMessage::Error { code, message } => Err(ClientError::remote(code, message)),
+            other => Err(unexpected("the pairing answer", &other)),
+        }
+    }
 }
 
 impl<S> Client<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    fn new(stream: S, timeouts: Timeouts, status: VaultStatus, app_version: String) -> Self {
+    fn new(
+        rx: ChannelReader<ReadHalf<S>>,
+        tx: ChannelWriter<WriteHalf<S>>,
+        timeouts: Timeouts,
+        status: VaultStatus,
+        app_version: String,
+    ) -> Self {
         Self {
-            stream,
+            rx,
+            tx,
             timeouts,
             next_id: 0,
             pending: HashMap::new(),
@@ -267,11 +428,13 @@ where
         }
     }
 
-    /// Opens an authenticated connection for a client that paired before. Fails with
-    /// [`ClientError::Unpaired`] if the app no longer knows it (pair again), and with
-    /// [`ClientError::ServerProofMismatch`] if the other end is not the app.
+    /// Opens an authenticated, encrypted connection for a client that paired before. Fails with
+    /// [`ClientError::Unpaired`] if the app no longer knows it or refuses its secret (pair again;
+    /// this never pairs by itself), with [`ClientError::ServerProofMismatch`] if the other end
+    /// cannot finish the handshake (it is not the app), and with [`ClientError::UpdateRequired`]
+    /// if the app needs a newer client.
     pub async fn connect(
-        mut stream: S,
+        stream: S,
         options: &Options,
         credentials: &Credentials,
     ) -> Result<Self, ClientError> {
@@ -282,121 +445,97 @@ where
             kind: options.kind,
             client_id: Some(credentials.client_id.clone()),
         };
-        send(&mut stream, "hello", t.step, &hello).await?;
-
-        let server_nonce = match recv_server(&mut stream, "challenge", t.step).await? {
-            ServerMessage::Challenge { nonce } => b64u::decode(&nonce)
-                .map_err(|e| ClientError::Protocol(format!("bad challenge ({e})")))?,
-            ServerMessage::Unpaired => return Err(ClientError::Unpaired),
-            ServerMessage::Error { code, message } => return Err(handshake_error(code, message)),
-            other => return Err(unexpected("a challenge", &other)),
-        };
-
-        let client_nonce =
-            random_bytes::<32>().map_err(|e| ClientError::Io(io::Error::other(e.to_string())))?;
-        let client_proof = proof(
-            CLIENT_PROOF_LABEL,
-            &credentials.secret,
-            &server_nonce,
-            &client_nonce,
+        let hs = channel::psk_handshake(
+            true,
+            options.kind,
             &credentials.client_id,
-        );
-        send(
-            &mut stream,
-            "auth",
-            t.step,
-            &ClientMessage::Auth {
-                client_nonce: b64u::encode(&client_nonce),
-                proof: b64u::encode(&client_proof),
-            },
-        )
-        .await?;
-
-        match recv_server(&mut stream, "ready", t.step).await? {
+            &credentials.secret,
+        )?;
+        let (mut rx, tx) = match open_channel(stream, &hello, hs, t.step).await? {
+            Opened::Channel { rx, tx, .. } => (rx, tx),
+            Opened::HandshakeFailed => return Err(ClientError::ServerProofMismatch),
+        };
+        match recv_server(&mut rx, "ready", t.step).await? {
             ServerMessage::Ready {
                 status,
-                server_proof,
                 app_version,
-            } => {
-                let expected = proof(
-                    SERVER_PROOF_LABEL,
-                    &credentials.secret,
-                    &server_nonce,
-                    &client_nonce,
-                    &credentials.client_id,
-                );
-                let given = b64u::decode(&server_proof).unwrap_or_default();
-                if !ct_eq(&expected, &given) {
-                    return Err(ClientError::ServerProofMismatch);
-                }
-                Ok(Self::new(stream, t, status, app_version))
-            }
-            ServerMessage::Error { code, message } => Err(handshake_error(code, message)),
+            } => Ok(Self::new(rx, tx, t, status, app_version)),
+            ServerMessage::Error { code, message } => Err(ClientError::remote(code, message)),
             other => Err(unexpected("ready", &other)),
         }
     }
 
+    /// Starts pairing a new client: only possible while the user has the pairing window open in
+    /// the app ([`ClientError::PairingClosed`] otherwise). Returns once the code is known; show
+    /// [`PendingPairing::code`] at once and then wait with [`PendingPairing::finish`].
+    pub async fn start_pairing(
+        stream: S,
+        options: &Options,
+    ) -> Result<PendingPairing<S>, ClientError> {
+        let t = options.timeouts;
+        let hello = ClientMessage::Hello {
+            v: PROTOCOL_VERSION,
+            name: options.name.clone(),
+            kind: options.kind,
+            client_id: None,
+        };
+        let hs = channel::pair_handshake(true, options.kind, &options.name)?;
+        let (mut rx, tx, hash) = match open_channel(stream, &hello, hs, t.step).await? {
+            Opened::Channel {
+                rx,
+                tx,
+                handshake_hash,
+            } => (rx, tx, handshake_hash),
+            Opened::HandshakeFailed => {
+                return Err(ClientError::Protocol("the pairing handshake failed".into()));
+            }
+        };
+        // Our own code, from our own handshake: a relay in the middle would make the app show
+        // another one. The app's copy must agree, or something is wrong.
+        let code = comparison_code(&hash);
+        match recv_server(&mut rx, "pairing code", t.step).await? {
+            ServerMessage::Pairing { code: theirs } if theirs == code => {}
+            ServerMessage::Pairing { .. } => {
+                return Err(ClientError::Protocol(
+                    "the app's pairing code differs from ours".into(),
+                ));
+            }
+            ServerMessage::Error { code, message } => {
+                return Err(ClientError::remote(code, message));
+            }
+            other => return Err(unexpected("a pairing code", &other)),
+        }
+        Ok(PendingPairing {
+            rx,
+            tx,
+            timeouts: t,
+            code,
+        })
+    }
+
     /// Pairs a new client. The user must approve it in the app, where the same six-digit code
     /// is shown, so `on_code` should show the code to the user at once. Returns the connection
-    /// (already usable) and the credentials to store for next time.
-    ///
-    /// The app answers [`ClientError::Denied`] if the user says no or the request times out
-    /// (after about 180 s), and [`ClientError::Busy`] if another request is waiting.
+    /// (already usable) and the credentials to store for next time. See
+    /// [`Client::start_pairing`].
     pub async fn pair(
-        mut stream: S,
+        stream: S,
         options: &Options,
         on_code: impl FnOnce(&str),
     ) -> Result<(Self, Paired), ClientError> {
-        let t = options.timeouts;
-        send(
-            &mut stream,
-            "hello",
-            t.step,
-            &ClientMessage::Hello {
-                v: PROTOCOL_VERSION,
-                name: options.name.clone(),
-                kind: options.kind,
-                client_id: None,
-            },
-        )
-        .await?;
-        match recv_server(&mut stream, "unpaired", t.step).await? {
-            ServerMessage::Unpaired => {}
-            ServerMessage::Error { code, message } => return Err(handshake_error(code, message)),
-            other => return Err(unexpected("unpaired", &other)),
-        }
-        send(&mut stream, "pair", t.step, &ClientMessage::Pair).await?;
-        match recv_server(&mut stream, "pairing code", t.step).await? {
-            ServerMessage::Pairing { code } => on_code(&code),
-            ServerMessage::Error { code, message } => return Err(handshake_error(code, message)),
-            other => return Err(unexpected("a pairing code", &other)),
-        }
-        match recv_server(&mut stream, "pairing approval", t.pairing).await? {
-            ServerMessage::Paired {
-                client_id,
-                secret,
-                status,
-            } => {
-                let secret = Zeroizing::new(
-                    b64u::decode(&secret)
-                        .map_err(|e| ClientError::Protocol(format!("bad secret ({e})")))?,
-                );
-                let paired = Paired {
-                    credentials: Credentials { client_id, secret },
-                    status,
-                };
-                let client = Self::new(stream, t, status, String::new());
-                Ok((client, paired))
-            }
-            ServerMessage::Denied => Err(ClientError::Denied),
-            ServerMessage::Error { code, message } => Err(handshake_error(code, message)),
-            other => Err(unexpected("the pairing answer", &other)),
-        }
+        let pending = Self::start_pairing(stream, options).await?;
+        on_code(pending.code());
+        pending.finish().await
     }
 
     /// Gives the byte stream back, for example to send hand-made frames in a protocol test.
     pub fn into_stream(self) -> S {
-        self.stream
+        self.rx.reader.unsplit(self.tx.writer)
+    }
+
+    /// The two halves of the encrypted connection, to relay messages in both directions at once
+    /// (the native-messaging helper does).
+    pub fn into_split(self) -> (ChannelReader<ReadHalf<S>>, ChannelWriter<WriteHalf<S>>) {
+        (self.rx, self.tx)
     }
 
     /// The vault's state when the connection was made. Ask with a `status` request for a fresh one.
@@ -438,19 +577,23 @@ where
         self.next_id += 1;
         let id = self.next_id;
         object.insert("id".into(), id.into());
-        self.pending.insert(id, None);
-        let bytes = serde_json::to_vec(&value).expect("a JSON value serializes");
-        let sent = step(
-            "request",
-            self.timeouts.step,
-            write_message(&mut self.stream, &bytes),
-        )
-        .await;
-        if sent.is_err() {
-            self.broken = true;
+        let bytes = Zeroizing::new(serde_json::to_vec(&value).expect("a JSON value serializes"));
+        // A write cut short leaves half a message on the wire.
+        self.broken = true;
+        let sent = step("request", self.timeouts.step, self.tx.send(&bytes)).await;
+        match sent {
+            Ok(()) => {
+                self.broken = false;
+                self.pending.insert(id, None);
+                Ok(id)
+            }
+            // Refused before anything was written: the connection is fine.
+            Err(e @ ClientError::Remote { .. }) => {
+                self.broken = false;
+                Err(e)
+            }
+            Err(e) => Err(e),
         }
-        sent?;
-        Ok(id)
     }
 
     /// Waits for the answer to request `id`.
@@ -469,7 +612,11 @@ where
             // A read cut short (the caller dropped this future) leaves a half-read frame, so
             // the connection stays marked unusable until the read completes.
             self.broken = true;
-            let bytes = recv_bytes(&mut self.stream, "request", self.timeouts.request).await?;
+            let rx = &mut self.rx;
+            let bytes = step("request", self.timeouts.request, async {
+                rx.recv().await?.ok_or(ClientError::Closed)
+            })
+            .await?;
             let envelope: ResponseEnvelope = serde_json::from_slice(&bytes)
                 .map_err(|e| ClientError::Protocol(format!("not a response ({e})")))?;
             self.broken = false;
@@ -500,19 +647,27 @@ fn finish(envelope: ResponseEnvelope) -> Result<Value, ClientError> {
     Err(ClientError::remote(error.code, error.message))
 }
 
-/// Opens the app's named pipe or socket (see [`crate::pipe::pipe_name_for`] for `profile`) and logs in.
+/// Opens the app's named pipe or socket (see [`crate::pipe::pipe_name_for`] for `profile`). The
+/// pipe's owner is checked as before (it must be served by this user).
+#[cfg(any(windows, target_os = "linux"))]
+async fn open_pipe(
+    profile: Option<&str>,
+    options: &Options,
+) -> Result<crate::pipe::Stream, ClientError> {
+    match timeout(options.timeouts.step, crate::pipe::connect_profile(profile)).await {
+        Ok(pipe) => Ok(pipe?),
+        Err(_) => Err(ClientError::Timeout("open the pipe")),
+    }
+}
+
+/// Opens the app's named pipe or socket and logs in.
 #[cfg(any(windows, target_os = "linux"))]
 pub async fn connect_pipe(
     profile: Option<&str>,
     options: &Options,
     credentials: &Credentials,
 ) -> Result<Client<crate::pipe::Stream>, ClientError> {
-    let pipe = step(
-        "open the pipe",
-        options.timeouts.step,
-        crate::pipe::connect_profile(profile),
-    )
-    .await?;
+    let pipe = open_pipe(profile, options).await?;
     Client::connect(pipe, options, credentials).await
 }
 
@@ -523,11 +678,6 @@ pub async fn pair_pipe(
     options: &Options,
     on_code: impl FnOnce(&str),
 ) -> Result<(Client<crate::pipe::Stream>, Paired), ClientError> {
-    let pipe = step(
-        "open the pipe",
-        options.timeouts.step,
-        crate::pipe::connect_profile(profile),
-    )
-    .await?;
+    let pipe = open_pipe(profile, options).await?;
     Client::pair(pipe, options, on_code).await
 }

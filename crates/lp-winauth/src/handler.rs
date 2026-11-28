@@ -28,7 +28,7 @@ use lp_core::status::VaultStatus;
 use windows::Win32::Foundation::{E_FAIL, S_OK};
 use windows::core::{GUID, HRESULT};
 
-use crate::log::{hr, short_id};
+use crate::log::hr;
 use crate::plog;
 use crate::relay::{CancelToken, Relay, RelayError};
 use crate::sys::{
@@ -180,11 +180,9 @@ impl Handler {
 
     pub fn make_credential(&self, call: &OpCall<'_>) -> Outcome {
         plog!(
-            "MakeCredential tx={} hWnd=0x{:x} cbReq={} cbSig={}",
+            "MakeCredential tx={} hWnd=0x{:x}",
             tx_text(&call.transaction_id),
-            call.hwnd,
-            call.encoded.len(),
-            call.signature.len()
+            call.hwnd
         );
         if let Some(refused) = self.precheck(call) {
             return refused;
@@ -194,11 +192,9 @@ impl Handler {
 
     pub fn get_assertion(&self, call: &OpCall<'_>) -> Outcome {
         plog!(
-            "GetAssertion tx={} hWnd=0x{:x} cbReq={} cbSig={}",
+            "GetAssertion tx={} hWnd=0x{:x}",
             tx_text(&call.transaction_id),
-            call.hwnd,
-            call.encoded.len(),
-            call.signature.len()
+            call.hwnd
         );
         if let Some(refused) = self.precheck(call) {
             return refused;
@@ -313,10 +309,9 @@ impl Handler {
         });
         flight.finish(outcome.clone());
         plog!(
-            "tx={} finished hr={} responseBytes={}",
+            "tx={} finished hr={}",
             tx_text(&call.transaction_id),
-            hr(outcome.hr),
-            outcome.response.len()
+            hr(outcome.hr)
         );
         outcome
     }
@@ -334,13 +329,6 @@ impl Handler {
                 return Outcome::failure(NTE_INVALID_PARAMETER);
             }
         };
-        plog!(
-            "MakeCredential rp={} algs={:?} exclude={} userIdBytes={}",
-            request.rp_id,
-            request.algorithms,
-            request.exclude.len(),
-            request.user_id.len()
-        );
         let create = match create_request(&request) {
             Ok(create) => create,
             Err(e) => return fail(&e),
@@ -356,10 +344,7 @@ impl Handler {
             Ok(parts) => parts,
             Err(e) => return fail(&e),
         };
-        plog!(
-            "the app created credential {}",
-            short_id(&parts.credential_id)
-        );
+        plog!("the app created a credential");
         // Windows only offers this credential for sign-in once it is in the cache.
         self.sink.credential_created(&cache_row(&PasskeyCandidate {
             item_id: created.item_id.clone(),
@@ -396,11 +381,6 @@ impl Handler {
                 return Outcome::failure(NTE_INVALID_PARAMETER);
             }
         };
-        plog!(
-            "GetAssertion rp={} allow={}",
-            request.rp_id,
-            request.allow.len()
-        );
         let origin = match assert_origin(&request) {
             Ok(origin) => origin,
             Err(e) => return fail(&e),
@@ -423,10 +403,7 @@ impl Handler {
         if let Err(e) = check_assertion(&request, &asserted) {
             return fail(&e);
         }
-        plog!(
-            "signed with credential {}",
-            short_id(&asserted.assertion.credential_id)
-        );
+        plog!("the app signed the assertion");
         let assertion = &asserted.assertion;
         let display_name = if asserted.user_display_name.is_empty() {
             &asserted.user_name
@@ -457,7 +434,8 @@ impl Handler {
 
 fn fail(error: &RelayError) -> Outcome {
     let outcome = Outcome::from_error(error);
-    plog!("operation failed: {error} -> hr={}", hr(outcome.hr));
+    // Relay errors can carry app-supplied text about a specific site or credential.
+    plog!("operation failed hr={}", hr(outcome.hr));
     outcome
 }
 

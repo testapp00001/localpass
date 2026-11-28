@@ -16,7 +16,7 @@ use super::model::{
     System, clean_path, has_plugin_api, parse_manifest_package, parse_packages, parse_report,
     query_script, register_script, remove_script, same_path,
 };
-use super::sync::Debounce;
+use super::sync::{Debounce, wants_cache_run};
 
 const BUNDLE: &str = r"C:\Apps\LocalPass\windows-passkeys";
 const APP: &str = r"C:\Apps\LocalPass\localpass.exe";
@@ -297,6 +297,15 @@ impl ClientBook for Fake {
     fn forget_providers(&self) -> io::Result<usize> {
         self.log("clients:forget");
         Ok(std::mem::take(&mut *self.app_clients.lock().unwrap()))
+    }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        self.log("clients:open-window");
+        Ok(())
+    }
+
+    fn close_pairing(&self) {
+        self.log("clients:close-window");
     }
 }
 
@@ -689,6 +698,9 @@ fn pair_forgets_the_stale_record_then_pairs_with_force() {
     let layout = layout();
     let status = flows::pair(&fake.ctx(&layout)).unwrap();
     assert!(fake.position("clients:forget") < fake.position("alias:pair"));
+    // 9.3c: the pairing window is open for the provider exactly around its `pair`.
+    assert!(fake.position("clients:open-window") < fake.position("alias:pair"));
+    assert!(fake.position("alias:pair") < fake.position("clients:close-window"));
     assert!(status.paired);
 }
 
@@ -733,6 +745,10 @@ fn a_refused_pairing_is_an_error() {
         flows::pair(&fake.ctx(&layout))
             .unwrap_err()
             .contains("denied")
+    );
+    assert!(
+        fake.ops().contains(&"clients:close-window".to_owned()),
+        "the window is closed after a refusal too"
     );
 }
 
@@ -859,12 +875,7 @@ fn the_app_path_is_left_alone_for_a_development_copy_and_when_never_set_up() {
 fn the_cache_sync_runs_only_when_registered_enabled_and_paired() {
     let layout = layout();
     let fake = Fake::ready();
-    assert_eq!(
-        flows::sync_cache(&fake.ctx(&layout)),
-        Ok(CacheSync::Done(
-            "cache synced: 1 added, 0 removed, 2 unchanged, 0 failed".into()
-        ))
-    );
+    assert_eq!(flows::sync_cache(&fake.ctx(&layout)), Ok(CacheSync::Done));
     assert!(fake.position("alias:status") < fake.position("alias:sync-cache"));
 
     let mut fake = Fake::ready();
@@ -969,6 +980,37 @@ fn a_locked_vault_drops_the_pending_run() {
     d.clear();
     assert_eq!(d.wait(t0 + Duration::from_secs(10)), None);
     assert!(!d.take(t0 + Duration::from_secs(10)));
+}
+
+#[test]
+fn a_replaced_vault_triggers_one_cache_run() {
+    use lp_engine::{EngineEvent, VaultStatus};
+    // What a recovery or a survivor's rejoin emits, in order.
+    let replacement = [
+        EngineEvent::VaultReplaced {
+            old_vault: "aa".into(),
+            new_vault: "bb".into(),
+            old_device: "cc".into(),
+            new_device: "dd".into(),
+        },
+        EngineEvent::Status(VaultStatus::Unlocked),
+        EngineEvent::VaultChanged,
+    ];
+    let quiet = Duration::from_secs(3);
+    let t0 = Instant::now();
+    let mut d = Debounce::new(quiet);
+    for (i, ev) in replacement.iter().enumerate() {
+        assert!(wants_cache_run(ev), "{i}");
+        d.event(t0 + Duration::from_millis(i as u64));
+    }
+    assert!(
+        d.take(t0 + quiet + Duration::from_millis(2)),
+        "one run is due"
+    );
+    d.finish();
+    assert_eq!(d.wait(t0 + Duration::from_secs(10)), None, "only one");
+    // A lock does not ask for a run.
+    assert!(!wants_cache_run(&EngineEvent::Status(VaultStatus::Locked)));
 }
 
 // ---- the real OS, with a throwaway package ----
@@ -1157,4 +1199,10 @@ impl ClientBook for NoClients {
     fn forget_providers(&self) -> io::Result<usize> {
         Ok(0)
     }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close_pairing(&self) {}
 }

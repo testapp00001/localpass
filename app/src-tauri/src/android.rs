@@ -136,6 +136,29 @@ pub extern "system" fn Java_app_localpass_NativeBridge_onAppForeground(
     }
 }
 
+/// The screen went off (Kotlin `ScreenOffLock`): the phone was put away, went to sleep or shows its
+/// lock screen. Like the desktop's screen lock and sleep (L-8) this locks an unlocked vault, also
+/// with "Lock after inactivity: Never", for the UI and for the credential services alike. The call
+/// comes on the main thread and `lock` may wait for an unlock in progress, so it locks on a thread
+/// of its own. The UI's status event then clears a copied secret if it is still ours (L-16).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_localpass_NativeBridge_onScreenOff(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let Some(engine) = ENGINE.get().cloned() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let unlocked = engine.status() == lp_engine::VaultStatus::Unlocked;
+        let event = crate::autolock::SessionEvent::Locked;
+        if crate::autolock::lock_for(event, unlocked, 0, Duration::ZERO) {
+            tracing::info!("locking: the screen went off");
+            engine.lock();
+        }
+    });
+}
+
 /// One background round. Reuses the UI's engine if this process has one,
 /// otherwise opens the vault (locked) just for this sync.
 #[unsafe(no_mangle)]
@@ -170,22 +193,38 @@ fn run_sync_once(dir: PathBuf, secret: Key32, timeout: Duration) -> String {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => return format!("no runtime: {e}"),
+        Err(_) => return "could not start the sync runtime".to_string(),
     };
     runtime.block_on(async move {
         let engine = match open_engine(&dir, secret) {
             Ok(e) => e,
-            Err(e) => return format!("could not open vault: {e}"),
+            Err(_) => return "could not open vault".to_string(),
         };
         if engine.status() == lp_engine::VaultStatus::NoVault {
             return "no vault yet".to_string();
+        }
+        // A vault waiting for its format upgrade does not sync. A plain summary, not an error:
+        // the worker reports success and is not retried before its next periodic run.
+        if engine.format_state().is_some_and(|f| !f.is_current()) {
+            return "sync off: the vault needs an upgrade".to_string();
         }
         match tokio::time::timeout(timeout, engine.sync_once(Duration::from_secs(4))).await {
             Ok(Ok(attempts)) => {
                 let ok = attempts.iter().filter(|a| a.result.is_ok()).count();
                 format!("synced with {ok} of {} reachable devices", attempts.len())
             }
-            Ok(Err(e)) => format!("sync failed: {e}"),
+            // A recovery preview, commit or rejoin review, or a vault it has just replaced: a
+            // plain summary as above (the worker is not retried before its next periodic run).
+            Ok(Err(lp_engine::EngineError::RecoveryInProgress)) => {
+                "sync off: the vault is being replaced".to_string()
+            }
+            Ok(Err(lp_engine::EngineError::VaultReplaced)) => {
+                "sync off: the vault was just replaced".to_string()
+            }
+            Ok(Err(lp_engine::EngineError::SyncStillRunning)) => {
+                "sync off: another sync is finishing".to_string()
+            }
+            Ok(Err(_)) => "sync failed".to_string(),
             Err(_) => "timed out".to_string(),
         }
     })

@@ -243,8 +243,8 @@ impl RealRelay {
         match self.store.load_credentials() {
             Ok(Some(credentials)) => Ok(credentials),
             Ok(None) => Err(RelayError::NotPaired),
-            Err(e) => {
-                plog!("stored pairing cannot be used: {e}");
+            Err(_) => {
+                plog!("stored pairing cannot be used");
                 Err(RelayError::NotPaired)
             }
         }
@@ -300,9 +300,9 @@ impl RealRelay {
             }
             *last = Some(Instant::now());
         }
-        plog!("LocalPass is not running: starting {}", path.display());
+        plog!("LocalPass is not running: starting the app");
         launch_app(path).map(|_| ()).map_err(|e| {
-            plog!("could not start LocalPass: {e}");
+            plog!("could not start LocalPass");
             RelayError::Unreachable(format!("could not start LocalPass: {e}"))
         })
     }
@@ -334,7 +334,7 @@ impl RealRelay {
     }
 
     /// What is on the other end of the pipe, for the `status` command. Never starts the app and never
-    /// asks the app to pair (a Hello without a known client id only gets "unpaired" back).
+    /// asks the app to pair (an unknown client id only gets `authFailed` back, never a pairing).
     pub fn probe(&self) -> Probe {
         let result = self.run(None, async {
             let paired = self.store.load_credentials().ok().flatten();
@@ -449,6 +449,14 @@ fn map_client_error(error: ClientError, phase: Phase) -> RelayError {
             RelayError::Unreachable("the program on the pipe is not LocalPass".into())
         }
         ClientError::Busy => RelayError::Other("LocalPass is busy with another request".into()),
+        // The app and the provider ship together; a mismatch means one of them was not updated.
+        ClientError::UpdateRequired => RelayError::Other(
+            "this passkey provider is older than LocalPass: set up Windows passkeys again".into(),
+        ),
+        ClientError::PairingClosed => RelayError::Other(
+            "LocalPass is not waiting for a connection: pair from Settings > Windows passkeys"
+                .into(),
+        ),
         // The request itself outlasted its timeout: not "unreachable", the app was there.
         ClientError::Timeout("request") if phase == Phase::Request => {
             RelayError::Other("LocalPass did not answer in time".into())
@@ -460,7 +468,7 @@ fn map_client_error(error: ClientError, phase: Phase) -> RelayError {
             "notFound" => RelayError::NotFound,
             // Several passkeys match and there is no picker: the same answer to Windows as none.
             "ambiguous" => {
-                plog!("the app found several passkeys for this sign-in: {message}");
+                plog!("the app found several passkeys for this sign-in");
                 RelayError::NotFound
             }
             "passkeyExists" => RelayError::Exists,
@@ -547,18 +555,14 @@ pub fn launch_exe(path: &Path, args: &[&str]) -> io::Result<Launched> {
     for method in LaunchMethod::ORDER {
         match method.launch(path, args) {
             Ok(pid) => {
-                plog!(
-                    "started {} with {} (pid {pid})",
-                    path.display(),
-                    method.name()
-                );
+                plog!("started the app with {} (pid {pid})", method.name());
                 return Ok(Launched { method, pid });
             }
             Err(e) => {
                 plog!(
-                    "starting {} with {} failed: {e}",
-                    path.display(),
-                    method.name()
+                    "starting the app with {} failed: {:?}",
+                    method.name(),
+                    e.kind()
                 );
                 failure = Some(e);
             }

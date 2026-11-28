@@ -304,6 +304,7 @@ export function Vault({ section, folders, title }: { section: Section; folders: 
       <section className={`${showList ? "hidden md:block" : "block"} min-w-0 flex-1 overflow-y-auto`}>
         {pane.mode === "view" && (
           <ItemDetail
+            key={pane.id}
             id={pane.id}
             onEdit={() => setPane({ mode: "edit", id: pane.id })}
             onBack={() => setPane({ mode: "none" })}
@@ -315,6 +316,7 @@ export function Vault({ section, folders, title }: { section: Section; folders: 
         )}
         {pane.mode === "edit" && (
           <ItemEditor
+            key={pane.id ?? "new"}
             id={pane.id}
             folders={folders}
             defaultFolder={section.kind === "folder" ? section.id : null}

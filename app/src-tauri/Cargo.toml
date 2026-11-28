@@ -3,6 +3,7 @@ name = "localpass"
 version.workspace = true
 description = "LocalPass: a fully local password manager with LAN sync"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lib]
@@ -17,6 +18,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 lp-core.workspace = true
+lp-files.workspace = true
 lp-engine.workspace = true
 lp-sync.workspace = true
 lp-broker = { workspace = true, features = ["server", "client"] }
@@ -50,6 +52,8 @@ lp-engine = { workspace = true, features = ["keyring"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+# Native access to Android document-provider selections. No webview filesystem permissions.
+tauri-plugin-fs = "2"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri-plugin-barcode-scanner = "2"
@@ -65,6 +69,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    # Locking the vault on suspend and on screen lock (session_watch.rs).
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

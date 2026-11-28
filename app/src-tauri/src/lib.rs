@@ -5,9 +5,11 @@
 mod android;
 #[cfg(desktop)]
 mod applog;
+mod autolock;
 mod broker;
 mod clipboard;
 mod commands;
+mod file_selections;
 #[cfg(windows)]
 mod focus;
 #[cfg(windows)]
@@ -21,12 +23,14 @@ mod native_messaging;
 mod prompt_window;
 #[cfg(desktop)]
 mod qr;
+#[cfg(any(windows, target_os = "linux"))]
+mod session_watch;
 mod settings;
 mod windows_passkeys;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lp_engine::{Engine, EngineEvent, PairingRequest, VaultStatus};
 use lp_sync::service::SyncEvent;
@@ -40,12 +44,18 @@ pub struct AppState {
     pub engine: Engine,
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
-    pub last_activity: Mutex<Instant>,
+    pub last_activity: Mutex<autolock::Activity>,
 }
 
 impl AppState {
+    /// Something the user did, or an unlock of any kind: the idle time starts again.
     pub fn touch(&self) {
-        *self.last_activity.lock().expect("activity") = Instant::now();
+        *self.last_activity.lock().expect("activity") = autolock::Activity::now();
+    }
+
+    /// Time since [`AppState::touch`], suspended time included (see `autolock.rs`).
+    pub fn idle(&self) -> Duration {
+        self.last_activity.lock().expect("activity").idle()
     }
 
     pub fn settings(&self) -> Settings {
@@ -100,6 +110,11 @@ enum UiEvent {
     ExtensionPairingCancelled {
         request_id: u64,
     },
+    /// The pairing window for browsers and the Windows provider opened, closed, or a client
+    /// started pairing in it (who, and the code both sides show). 9.3c.
+    BrokerPairingWindow {
+        status: lp_broker::PairingStatus,
+    },
     /// A browser or the Windows provider wants to replace something saved (a login's password, a
     /// passkey for the same account). Nothing changes unless the user agrees.
     ConfirmOverwrite {
@@ -125,6 +140,8 @@ enum UiEvent {
     VerifyUser {
         request_id: u64,
         reason: String,
+        /// Who asks and for what, from the checked site (9.3b).
+        what: String,
     },
     /// The client withdrew that check (or it ended): close the dialog.
     #[cfg(not(windows))]
@@ -140,6 +157,28 @@ enum UiEvent {
     UnlockWaiting {
         version: u64,
         name: Option<String>,
+        /// What the waiting request would do, for example "Chrome extension wants to sign in to
+        /// example.com with a passkey" (only the checked site; 9.3b).
+        what: Option<String>,
+    },
+    /// Windows Hello is checking the user for a browser or the provider: what for (`Some`, shown
+    /// in the window while it lasts; Hello itself shows no text), or `None` once it ended.
+    #[cfg(windows)]
+    UserCheck {
+        request_id: u64,
+        what: Option<String>,
+    },
+    /// How the browser connection (named pipe, Linux socket) stands (L-11).
+    #[cfg(any(windows, target_os = "linux"))]
+    BrokerStatus {
+        status: lp_broker::startup::ListenerStatus,
+    },
+    /// A recovery (or a rejoin) replaced the vault (vault ids in hex). `Status` and
+    /// `VaultChanged` follow; browser and provider sessions were closed and the old quick-unlock
+    /// credential removed (the UI may offer to turn quick unlock on again).
+    VaultReplaced {
+        old_vault: String,
+        new_vault: String,
     },
 }
 
@@ -151,6 +190,15 @@ fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
         EngineEvent::PairingFinished { device, error } => {
             UiEvent::PairingFinished { device, error }
         }
+        // `Status` and `VaultChanged` follow it.
+        EngineEvent::VaultReplaced {
+            old_vault,
+            new_vault,
+            ..
+        } => UiEvent::VaultReplaced {
+            old_vault,
+            new_vault,
+        },
         EngineEvent::Sync(s) => match s {
             SyncEvent::SyncCompleted {
                 peer,
@@ -258,6 +306,36 @@ pub(crate) fn main_window_showing(app: &AppHandle) -> bool {
         .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
 }
 
+/// Drops what belonged to a vault that a recovery or rejoin replaced: every browser and provider
+/// session closes (the clients stay paired and reconnect with a fresh handshake, so nothing
+/// keeps answering for the old vault), and the old quick-unlock credential goes (the engine
+/// already turned quick unlock off): Windows Hello's key is named after the old device id,
+/// Android keeps a biometric blob. Best effort, logged.
+fn vault_replaced(app: &AppHandle, old_device: &str) {
+    if let Some(broker) = app.try_state::<broker::BrokerState>() {
+        broker.broker.close_all();
+        info!("vault replaced: browser and provider sessions closed");
+    }
+    #[cfg(windows)]
+    {
+        let old = old_device.to_string();
+        tauri::async_runtime::spawn_blocking(move || match hello::try_delete(&old) {
+            Ok(()) => info!("vault replaced: the old Windows Hello key was removed"),
+            Err(e) => info!(error = %e, "vault replaced: no old Windows Hello key removed"),
+        });
+    }
+    #[cfg(target_os = "android")]
+    if let Some(state) = app.try_state::<AppState>() {
+        match std::fs::remove_file(commands::biometric_blob_path(&state)) {
+            Ok(()) => info!("vault replaced: the old biometric unlock was removed"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(error = %e, "vault replaced: the old biometric unlock stays"),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = old_device;
+}
+
 fn start_background(app: &AppHandle, engine: Engine) {
     // Forward engine events to the UI.
     let handle = app.clone();
@@ -267,6 +345,12 @@ fn start_background(app: &AppHandle, engine: Engine) {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if let EngineEvent::VaultReplaced { old_device, .. } = &ev {
+                        vault_replaced(&handle, old_device);
+                    }
+                    if let EngineEvent::Status(status) = &ev {
+                        vault_status_changed(&handle, *status);
+                    }
                     if let Some(ui) = ui_event(ev) {
                         let _ = handle.emit("lp-event", ui);
                     }
@@ -282,35 +366,77 @@ fn start_background(app: &AppHandle, engine: Engine) {
     // Sync runs whenever a vault exists, locked or not.
     let sync_engine = engine.clone();
     tauri::async_runtime::spawn(async move {
+        // A vault waiting for its format upgrade does not sync (the UI says so); don't try.
         if sync_engine.status() != VaultStatus::NoVault
+            && sync_engine.format_state().is_none_or(|f| f.is_current())
             && let Err(e) = sync_engine.start_sync().await
         {
             warn!(error = %e, "sync did not start");
         }
     });
 
-    // Auto-lock after inactivity.
+    // Auto-lock after inactivity (suspended time counts, see autolock.rs).
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut was_unlocked = handle.state::<AppState>().engine.status() == VaultStatus::Unlocked;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let state = handle.state::<AppState>();
+            let unlocked = state.engine.status() == VaultStatus::Unlocked;
             let minutes = state.settings().auto_lock_minutes;
-            if minutes == 0 || state.engine.status() != VaultStatus::Unlocked {
-                continue;
+            match autolock::tick(unlocked, was_unlocked, minutes, state.idle()) {
+                autolock::Tick::Nothing => {}
+                autolock::Tick::CountUnlock => state.touch(),
+                autolock::Tick::Lock => {
+                    info!("auto-locking after inactivity");
+                    state.engine.lock();
+                }
             }
-            let idle = state.last_activity.lock().expect("activity").elapsed();
-            if idle >= Duration::from_secs(u64::from(minutes) * 60) {
-                info!("auto-locking after inactivity");
-                state.engine.lock();
-            }
+            was_unlocked = state.engine.status() == VaultStatus::Unlocked;
+            // As before: only with an auto-lock time ("Never" keeps the vault open in the
+            // background too).
             #[cfg(target_os = "android")]
-            if android::background_for().is_some_and(|d| d >= android::BACKGROUND_LOCK) {
+            if was_unlocked
+                && minutes != 0
+                && android::background_for().is_some_and(|d| d >= android::BACKGROUND_LOCK)
+            {
                 info!("locking: app is in the background");
                 state.engine.lock();
             }
         }
     });
+}
+
+/// Every change of the vault's status, from any path (the unlock screen, a browser's Windows Hello
+/// unlock, the tray, auto-lock, screen lock, a recovery):
+/// * an unlock counts as activity, so the idle timer starts from it (B-2);
+/// * a lock clears what LocalPass copied, if it is still on the clipboard (L-16).
+fn vault_status_changed(app: &AppHandle, status: VaultStatus) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if status == VaultStatus::Unlocked {
+        state.touch();
+    } else if state.engine.status() != VaultStatus::Unlocked {
+        // Checked again: an unlock (and a new copy) may have followed this event already.
+        clipboard::clear_ours_now();
+    }
+}
+
+/// The screen was locked, or the computer goes to sleep or woke up (desktop, L-8).
+#[cfg(any(windows, target_os = "linux"))]
+fn session_event(app: &AppHandle, event: autolock::SessionEvent) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let unlocked = state.engine.status() == VaultStatus::Unlocked;
+    let minutes = state.settings().auto_lock_minutes;
+    if autolock::lock_for(event, unlocked, minutes, state.idle()) {
+        info!(?event, "locking the vault");
+        state.engine.lock();
+        // Now, not only from the status event: the computer may be asleep before that runs.
+        clipboard::clear_ours_now();
+    }
 }
 
 #[cfg(desktop)]
@@ -403,7 +529,9 @@ pub fn run() {
     let _ = &profile;
     #[cfg(target_os = "android")]
     {
-        builder = builder.plugin(mobile::init());
+        builder = builder
+            .plugin(mobile::init())
+            .plugin(tauri_plugin_fs::init());
     }
     #[cfg(mobile)]
     {
@@ -413,6 +541,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(file_selections::FileSelections::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let dir = data_dir(&handle);
@@ -446,21 +575,38 @@ pub fn run() {
                     ));
                 Engine::open(config, secrets)?
             };
-            info!(data_dir = %dir.display(), status = ?engine.status(), "LocalPass starting");
+            info!(status = ?engine.status(), "LocalPass starting");
             let loaded = settings::load(&dir);
             #[cfg(target_os = "android")]
             android::set_lock_when_away(loaded.auto_lock_minutes != 0);
+            // A biometric blob without quick unlock (a recovery turned it off, maybe while the
+            // app was not there to see it) can no longer unlock anything: remove it.
+            #[cfg(target_os = "android")]
+            {
+                let blob = dir.join("biometric.blob");
+                if !engine.quick_unlock_enabled() && blob.exists() {
+                    match std::fs::remove_file(&blob) {
+                        Ok(()) => info!("removed a biometric unlock that no longer applies"),
+                        Err(e) => warn!(error = %e, "could not remove a stale biometric unlock"),
+                    }
+                }
+            }
             let broker_dir = dir.clone();
             app.manage(AppState {
                 engine: engine.clone(),
                 settings: Mutex::new(loaded),
                 data_dir: dir,
-                last_activity: Mutex::new(Instant::now()),
+                last_activity: Mutex::new(autolock::Activity::now()),
             });
             broker::start(&handle, engine.clone(), &broker_dir, protector);
             #[cfg(windows)]
             windows_passkeys::start(&handle, engine.clone());
             start_background(&handle, engine);
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let app = handle.clone();
+                session_watch::start(std::sync::Arc::new(move |event| session_event(&app, event)));
+            }
             #[cfg(desktop)]
             setup_tray(app)?;
             if !std::env::args().any(|a| a == "--minimized") {
@@ -472,6 +618,30 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .state::<file_selections::FileSelections>()
+                    .discard_window(window.label());
+            }
+            #[cfg(desktop)]
+            if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event
+                && let Some(path) = paths.first()
+                && let Some(state) = window.try_state::<AppState>()
+                && let Ok(generation) =
+                    file_selections::unlocked_session(&state.engine, window.label())
+                && let Ok(token) = window.state::<file_selections::FileSelections>().issue(
+                    window.label(),
+                    generation,
+                    file_selections::FilePurpose::TotpQr,
+                    tauri_plugin_dialog::FilePath::Path(path.clone()),
+                )
+            {
+                let _ = window.emit_to(
+                    tauri::EventTarget::webview_window(window.label()),
+                    "lp-qr-file-drop",
+                    serde_json::json!({ "token": token, "position": position }),
+                );
+            }
             // The focus log for the measurement of browser prompts (prompt_window.rs).
             #[cfg(target_os = "linux")]
             if let WindowEvent::Focused(focused) = event
@@ -503,7 +673,9 @@ pub fn run() {
             commands::list_items,
             commands::find_duplicates,
             commands::get_item,
+            commands::reveal_item_secret,
             commands::save_item,
+            commands::patch_item,
             commands::trash_item,
             commands::restore_item,
             commands::purge_item,
@@ -532,17 +704,31 @@ pub fn run() {
             commands::sync_status,
             commands::sync_now,
             commands::add_peer,
+            commands::select_file,
+            commands::discard_file_selection,
             commands::import_file,
             commands::export_backup,
             commands::export_json,
             commands::get_settings,
             commands::save_settings,
             commands::leave_vault,
+            commands::recovery_preview,
+            commands::recovery_commit,
+            commands::recovery_cancel,
+            commands::recovery_status,
+            commands::recovery_delete_archive,
+            commands::survivor_join,
+            commands::survivor_commit,
+            commands::survivor_cancel,
             commands::browser_status,
             commands::browser_install,
             commands::browser_remove,
             commands::browser_client_remove,
             commands::broker_respond,
+            commands::broker_pairing_open,
+            commands::broker_pairing_close,
+            commands::broker_pairing_status,
+            commands::broker_retry,
             commands::broker_unlock_waiting,
             #[cfg(all(desktop, not(windows)))]
             commands::broker_verify,
@@ -558,8 +744,8 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building LocalPass")
-        .run(|app, event| {
-            if let RunEvent::ExitRequested { api, code, .. } = event {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, code, .. } => {
                 // Keep running in the tray when the last window closes; explicit quit passes a code.
                 if code.is_none()
                     && app.state::<AppState>().settings().close_to_tray
@@ -568,5 +754,11 @@ pub fn run() {
                     api.prevent_exit();
                 }
             }
+            // Every orderly quit (tray Quit, the last window closed without close-to-tray) ends
+            // here: what LocalPass copied does not outlive it (L-16).
+            RunEvent::Exit => {
+                clipboard::clear_ours_now();
+            }
+            _ => {}
         });
 }

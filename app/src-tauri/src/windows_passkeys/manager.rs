@@ -50,10 +50,37 @@ impl ClientBook for AppClients {
             .filter(|client| client.kind == ClientKind::Provider)
             .map(|client| client.id)
             .collect();
+        // Every one is revoked even if saving one removal fails; the first error is reported.
+        let mut first_error = None;
         for id in &providers {
-            broker.forget_client(id)?;
+            if let Err(e) = broker.forget_client(id) {
+                first_error.get_or_insert(e);
+            }
         }
-        Ok(providers.len())
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(providers.len()),
+        }
+    }
+
+    fn open_provider_pairing(&self) -> Result<(), String> {
+        let broker = self
+            .0
+            .try_state::<BrokerState>()
+            .ok_or("the browser connection is not running")?;
+        // Runs on a blocking thread: the window's expiry watcher needs the async runtime.
+        let _runtime = tauri::async_runtime::handle().inner().enter();
+        broker
+            .broker
+            .open_pairing(Some(ClientKind::Provider))
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    fn close_pairing(&self) {
+        if let Some(broker) = self.0.try_state::<BrokerState>() {
+            broker.broker.close_pairing();
+        }
     }
 }
 
@@ -173,7 +200,7 @@ pub fn start(app: &AppHandle, engine: Engine) {
                 info!("windows passkeys: updated the app path for the passkey provider")
             }
             Ok(Refresh::Unchanged | Refresh::NotOurs) => {}
-            Err(why) => warn!(%why, "windows passkeys: could not refresh the app path"),
+            Err(_) => warn!("windows passkeys: could not refresh the app path"),
         }
     });
     sync::spawn(manager.clone(), engine, manager.nudge.clone());

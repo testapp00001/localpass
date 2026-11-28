@@ -19,7 +19,11 @@
 //   as not focused while its own panel has the focus: see `inFront`.
 // * Secrets go to the asking content script as the reply to its own `decide` message, not to the
 //   panel: the panel learns whether it worked, nothing more.
-// * One decision per tab (a newer request replaces the older one), eight in all.
+// * One decision per tab (a newer request replaces the older one), eight in all. A save offer that a newer request
+//   replaces is only hidden, never dropped (B-8, 9.4b-2): its capture stays in the tab's queue (background/index.ts),
+//   and once the tab has no decision any more the tab's newest capture is offered again (`reoffer`), behind the
+//   badge when it was offered before. Only Save, Not now (also Esc, and closing a separate window), Never, the end of
+//   its life and the tab closing remove a capture.
 //
 // Lifetimes in the panel (a window keeps the old rules: closing it is "no"):
 // * Choosing a login: closing the panel cancels.
@@ -27,8 +31,9 @@
 //   on the tab's toolbar icon, whose popup stays this decision's panel until it ends, so a click on
 //   the icon shows it again. They end by an answer in the panel (Not now, Never, Esc, Cancel, Use
 //   another method), the page withdrawing (passkeys), a navigation (passkeys), the tab closing, a
-//   newer request from the tab, or the end of their life (`decisionTiming.lifeMs`; a save lives as
-//   long as its capture).
+//   newer request from the tab (a save's capture is then offered again afterwards), or the end of their
+//   life (`decisionTiming.lifeMs`; a save lives as long as its capture, and a panel showing it when it
+//   runs out says so).
 // * While an answer is carried out or the app's Unlock is on screen (both may move the focus to the
 //   app, which closes the panel), nothing is cancelled by a closing panel or a focus change. After
 //   an Unlock asked from the panel, the panel opens again by itself once the tab is in front again.
@@ -66,15 +71,23 @@ export interface PendingSaveInfo extends PendingSave {
   offered?: boolean;
   /** The decision that offered it (kept so a panel survives a restart of the background). */
   decisionId?: string;
+  /** What the user is told about the tab's other captures (one ran out, one was not kept). */
+  notices?: string[];
 }
 
 export interface Deps {
   request<T>(op: string, params?: Record<string, unknown>): Promise<T>;
   findLogins(origin: string): Promise<FindLoginsReply>;
-  rememberFill(tabId: number, fill: LoginFill): Promise<void>;
+  /** Remembers a fill delivered to `target`, so the sign-in that follows it is not offered (L-13). */
+  rememberFill(tabId: number, fill: LoginFill, target: FillTarget): Promise<void>;
   pendingInfo(tabId: number, id: string): Promise<PendingSaveInfo | null>;
-  /** Records that the capture was offered by this decision (so it is not offered by itself again). */
-  markOffered(tabId: number, id: string, decisionId: string): Promise<void>;
+  /** The capture the tab offers now (its newest), if any: offered again when the tab has no decision any more. */
+  nextPending(tabId: number): Promise<PendingSaveInfo | null>;
+  /**
+   * Records that the capture was offered by this decision (so it is not offered by itself again), or (`null`) that it
+   * is to be offered by itself again (a separate window that a newer request closed cannot wait unseen).
+   */
+  markOffered(tabId: number, id: string, decisionId: string | null): Promise<void>;
   savePending(tabId: number, id: string): Promise<SaveOutcome>;
   dismissPending(tabId: number, id: string, never: boolean): Promise<void>;
 }
@@ -84,6 +97,14 @@ export interface Asker {
   tabId: number;
   frameId: number;
   origin: string;
+  /** Its document (Chrome's `sender.documentId`; Firefox reports none). */
+  documentId?: string;
+}
+
+/** Where a fill went, as the browser reported the document that received it. */
+export interface FillTarget {
+  origin: string;
+  documentId?: string;
 }
 
 /** Timing rules; tests shorten them. */
@@ -172,8 +193,6 @@ interface Decision extends Asker {
   ref: string;
   spec: DecisionRequest;
   username: string;
-  /** A save that would change the password of a saved login (the app said so when it was offered). */
-  update: boolean;
   windowId: number | undefined;
   windowReady: Promise<void>;
   panel: boolean;
@@ -209,6 +228,10 @@ interface Decision extends Asker {
   timers: ReturnType<typeof setTimeout>[];
   /** The last thing that went wrong while carrying out an answer: what the page hears if the user gives up. */
   lastError: BrokerError | undefined;
+  /** What ending it does to its capture (a closed separate window): awaited before the tab's next capture is offered. */
+  ending?: Promise<unknown>;
+  /** It could not be shown at all: its end offers nothing again (a capture that cannot be shown would come straight back). */
+  noFollow?: boolean;
 }
 
 const cancelled = () => new BrokerError("cancelled", "The user cancelled the request.");
@@ -414,7 +437,7 @@ export class Decisions {
     if (auto) await this.openPanel(d).catch(() => {});
   }
 
-  private create(asker: Asker, ref: string, spec: DecisionRequest, extra: { id: string; username: string; update: boolean; deadline: number }) {
+  private create(asker: Asker, ref: string, spec: DecisionRequest, extra: { id: string; username: string; deadline: number }) {
     let d!: Decision;
     const outcome = new Promise<unknown>((resolve, reject) => {
       d = {
@@ -444,7 +467,10 @@ export class Decisions {
   private start(d: Decision, auto: boolean) {
     d.windowReady = this.present(d, auto);
     // (A request that ends while its window is still opening closes the window in `close`.)
-    d.windowReady.catch((e) => this.finish(d, { error: e instanceof BrokerError && e.code === "notFound" ? e : openError(e) }));
+    d.windowReady.catch((e) => {
+      d.noFollow = true;
+      this.finish(d, { error: e instanceof BrokerError && e.code === "notFound" ? e : openError(e) });
+    });
   }
 
   /** Opens protected UI and resolves with the outcome (or rejects with the reason it did not happen). */
@@ -452,7 +478,6 @@ export class Decisions {
     await this.ready;
     const spec = checkRequest(request, asker.origin);
     let username = "";
-    let update = false;
     let origin = asker.origin;
     let deadline = Date.now() + decisionTiming.lifeMs;
     let offered = false;
@@ -466,21 +491,24 @@ export class Decisions {
       const same = [...this.byId.values()].find((o) => o.tabId === asker.tabId && o.spec.decision === "saveLogin" && o.spec.id === spec.id);
       if (same) return this.adopt(same, asker, ref);
       username = pending.username;
-      update = !!pending.update;
       // The site the capture was made on, as the browser reported it then (the tab may show another page by now).
       origin = pending.origin;
       deadline = pending.expiresAt;
       offered = !!pending.offered;
       knownId = pending.decisionId;
     }
-    // One decision per tab (and per page request): the newer request wins.
+    // One decision per tab (and per page request): the newer request wins. A save it replaces keeps its capture, which
+    // is offered again once the tab has no decision any more (`reoffer`).
     for (const old of [...this.byId.values()]) {
-      if (old.tabId === asker.tabId) this.cancel(old, new BrokerError("cancelled", "Replaced by a newer request."));
+      if (old.tabId !== asker.tabId) continue;
+      // A separate window cannot wait unseen: its capture is to open a window again when it is offered again.
+      if (old.spec.decision === "saveLogin" && !old.panel && !old.settled) void this.deps.markOffered(old.tabId, old.spec.id, null).catch(() => {});
+      this.cancel(old, new BrokerError("cancelled", "Replaced by a newer request."));
     }
     if (this.byId.size >= MAX_OPEN) throw new BrokerError("tooMany", "too many LocalPass windows are open");
     // A capture offered before keeps its decision id: a panel the toolbar still shows for it keeps working.
     const id = (offered && knownId && !this.byId.has(knownId) && knownId) || crypto.randomUUID();
-    const { d, outcome } = this.create({ ...asker, origin }, ref, spec, { id, username, update, deadline });
+    const { d, outcome } = this.create({ ...asker, origin }, ref, spec, { id, username, deadline });
     this.start(d, !offered);
     return outcome;
   }
@@ -495,6 +523,7 @@ export class Decisions {
     });
     d.ref = ref;
     d.frameId = asker.frameId;
+    d.documentId = asker.documentId;
     if (d.panel) void this.popupChange(async () => void (d.settled || (await this.setToolbar(d)))).catch(() => {});
     return outcome;
   }
@@ -525,7 +554,6 @@ export class Decisions {
     const { d, outcome } = this.create({ tabId, frameId: 0, origin: pending.origin }, "", { decision: "saveLogin", id: pending.id }, {
       id: pending.decisionId,
       username: pending.username,
-      update: !!pending.update,
       deadline: pending.expiresAt,
     });
     outcome.catch(() => {}); // nobody asked yet: the next page of the tab takes it over
@@ -535,6 +563,8 @@ export class Decisions {
   /** The page withdrew its request (an AbortSignal, or a newer call). */
   async withdraw(asker: Asker, ref: string) {
     await this.ready;
+    // A decision the background made itself (a save offered again, or restored) has no page request to withdraw.
+    if (!ref) return;
     for (const d of [...this.byId.values()]) {
       if (d.tabId === asker.tabId && d.frameId === asker.frameId && d.ref === ref) this.cancel(d, new BrokerError("cancelled", "The request was withdrawn."));
     }
@@ -547,7 +577,13 @@ export class Decisions {
   }
 
   onWindowRemoved(windowId: number) {
-    for (const d of [...this.byId.values()]) if (d.windowId === windowId) this.cancel(d);
+    // A separate window closed by the user is "no" (for a save: Not now). A browser window that closes takes its tabs
+    // with it, and their captures go with the tabs.
+    for (const d of [...this.byId.values()]) {
+      if (d.windowId !== windowId) continue;
+      if (d.panel) this.cancel(d);
+      else this.notNow(d);
+    }
   }
 
   onTabRemoved(tabId: number) {
@@ -690,8 +726,8 @@ export class Decisions {
   /** The page showing the decision went away (closed, clicked outside, hidden). */
   private panelClosed(d: Decision) {
     if (d.settled) return;
-    // A separate window: closing it is "no", as it always was.
-    if (!d.panel) return this.cancel(d);
+    // A separate window: closing it is "no" (for a save: Not now), as it always was.
+    if (!d.panel) return this.notNow(d);
     // The app's prompt took the focus while it works: carry on, the outcome still reaches the page.
     if (d.busy || d.unlocking) return;
     // The panel outlived a successful Unlock and closes now (Chrome on Wayland): as if it closed during the Unlock.
@@ -727,6 +763,28 @@ export class Decisions {
   }
 
   private expire(d: Decision) {
+    if (d.settled) return;
+    if (d.spec.decision === "saveLogin") {
+      // A save lives as long as its capture, and the account sent again starts that life again: look before ending it.
+      // (Reading the capture removes it when it ran out, and the user is told.)
+      void this.deps.pendingInfo(d.tabId, d.spec.id).then(
+        (pending) => {
+          if (d.settled) return;
+          if (pending && pending.expiresAt > Date.now()) {
+            d.deadline = pending.expiresAt;
+            d.timers.push(setTimeout(() => this.expire(d), Math.max(0, d.deadline - Date.now())));
+            return;
+          }
+          this.expired(d);
+        },
+        () => this.expired(d),
+      );
+      return;
+    }
+    this.expired(d);
+  }
+
+  private expired(d: Decision) {
     if (d.settled) return;
     d.expired = true;
     if (!d.port && !d.busy && !d.unlocking) this.cancel(d, expiredError());
@@ -808,8 +866,12 @@ export class Decisions {
         return { ...base, decision: "passkeyCreate", request: d.spec.request };
       case "passkeyGet":
         return { ...base, decision: "passkeyGet", rpId: d.spec.rpId };
-      case "saveLogin":
-        return { ...base, decision: "saveLogin", username: d.username, update: d.update };
+      case "saveLogin": {
+        // Read each time: the panel asks every few seconds, and says so when the capture ran out while it was open.
+        const pending = await this.deps.pendingInfo(d.tabId, d.spec.id).catch(() => null);
+        if (!pending) return { ...base, decision: "saveLogin", username: d.username, expired: true };
+        return { ...base, decision: "saveLogin", username: d.username, ...(pending.notices?.length ? { notices: pending.notices } : {}) };
+      }
       case "chooseLogin":
         return { ...base, decision: "chooseLogin", newPassword: d.spec.newPassword === true, passkeys: !!d.spec.passkeys };
     }
@@ -838,6 +900,8 @@ export class Decisions {
     if (!fits(d.spec, answer)) throw new BrokerError("invalid", "that answer does not fit this request");
     switch (answer.action) {
       case "cancel":
+        // Not now (and Esc, which answers the same) to a save drops its capture; for anything else it is Cancel.
+        if (d.spec.decision === "saveLogin") await this.deps.dismissPending(d.tabId, d.spec.id, false).catch(() => {});
         this.cancel(d);
         return {};
       case "fallback":
@@ -913,7 +977,7 @@ export class Decisions {
       if (answer.action === "fill") {
         const fill = await this.deps.request<LoginFill>("fillLogin", { itemId: answer.itemId, origin: d.origin, force: false });
         const done = await deliver({ fill });
-        await this.deps.rememberFill(d.tabId, fill);
+        await this.deps.rememberFill(d.tabId, fill, { origin: d.origin, documentId: d.documentId });
         return done;
       }
       if (answer.action === "generate" && spec.newPassword) {
@@ -929,12 +993,21 @@ export class Decisions {
     throw new BrokerError("invalid", "that answer does not fit this request");
   }
 
-  /** The user gave up (Cancel, "Not now", Esc, a window closed), or the page or the tab went away. */
+  /**
+   * The user gave up (Cancel, "Not now", Esc, a window closed), or the page, a newer request or the tab took it away.
+   * A save's capture is not touched here: only Not now and Never (`answer`), a closed separate window (`notNow`), Save,
+   * the end of its life and the tab closing remove it.
+   */
   private cancel(d: Decision, error?: BrokerError) {
     if (d.settled) return;
-    // "Not now" to a save: the captured password is dropped.
-    if (d.spec.decision === "saveLogin") void this.deps.dismissPending(d.tabId, d.spec.id, false).catch(() => {});
     this.finish(d, { error: error ?? d.lastError ?? cancelled() });
+  }
+
+  /** A separate window was closed: "no", which for a save is Not now (a window cannot wait unseen). */
+  private notNow(d: Decision) {
+    if (d.settled) return;
+    if (d.spec.decision === "saveLogin") d.ending = this.deps.dismissPending(d.tabId, d.spec.id, false).catch(() => {});
+    this.cancel(d);
   }
 
   private finish(d: Decision, outcome: { value: unknown } | { error: BrokerError }, lingerMs = 0) {
@@ -944,7 +1017,38 @@ export class Decisions {
     this.byId.delete(d.id);
     if ("error" in outcome) d.reject(outcome.error);
     else d.resolve(outcome.value);
-    void this.close(d, lingerMs);
+    void this.close(d, lingerMs)
+      .then(() => (d.noFollow ? undefined : this.reoffer(d)))
+      .catch(() => {});
+  }
+
+  /**
+   * A decision of a tab ended: when the tab has none any more, its newest waiting capture is offered (B-8): a save that
+   * a pick or a passkey request replaced, or the next capture after one that was saved or dismissed. One offered before
+   * waits behind the badge under its old id (the panel does not open by itself again); one never offered opens it, as
+   * a page's request would. A separate window cannot wait unseen: there only a capture that is to be offered by itself
+   * (never offered, or its window closed by a newer request) opens one.
+   */
+  private async reoffer(ended: Decision): Promise<void> {
+    const tabId = ended.tabId;
+    await ended.ending;
+    await this.ready;
+    const busy = () => [...this.byId.values()].some((o) => o.tabId === tabId);
+    if (busy()) return;
+    const pending = await this.deps.nextPending(tabId).catch(() => null);
+    if (!pending || pending.expiresAt <= Date.now()) return;
+    const offered = !!pending.offered;
+    if (offered && !(await this.panelSupported())) return;
+    if (!(await chrome.tabs.get(tabId).catch(() => null))) return;
+    if (busy() || this.byId.size >= MAX_OPEN) return;
+    const id = (offered && pending.decisionId && !this.byId.has(pending.decisionId) && pending.decisionId) || crypto.randomUUID();
+    const { d, outcome } = this.create({ tabId, frameId: 0, origin: pending.origin }, "", { decision: "saveLogin", id: pending.id }, {
+      id,
+      username: pending.username,
+      deadline: pending.expiresAt,
+    });
+    outcome.catch(() => {}); // nobody asked: the next page of the tab takes it over (`adopt`)
+    this.start(d, !offered);
   }
 
   private async close(d: Decision, lingerMs: number) {

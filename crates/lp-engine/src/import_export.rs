@@ -1,23 +1,103 @@
 //! Importing from other managers, exporting, and encrypted backups.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
+use lp_core::clock::OpTime;
 use lp_core::hlc::now_ms;
 use lp_core::ids::FolderId;
 use lp_core::materialize::ItemState;
 use lp_core::model::{DataOp, FieldSet, FieldValue, keys, kinds};
+use lp_core::op::create_versioned_data_op;
 use lp_core::passkey::{PasskeyKey, b64u};
+use lp_core::snapshot::{ReplayReport, VaultSnapshot, wipe_ops};
 use lp_import::{ImportCard, ImportField, ImportItem};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::items::{self, CardFields, CustomFieldData, ItemInput};
-use crate::{Engine, EngineError, Result, backup};
+use crate::{Engine, EngineError, Result, backup, meta};
+
+/// Read an import without allocating an arbitrarily large buffer, including if the file grows.
+pub fn read_import_file(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>> {
+    read_import(path.as_ref(), true)
+}
+
+pub fn read_import_keyfile(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>> {
+    read_import(path.as_ref(), false)
+}
+
+fn read_import(path: &Path, allow_backup: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(EngineError::Invalid("choose a regular import file".into()));
+    }
+    read_import_stream(file, metadata.len(), allow_backup)
+}
+
+/// Reads a file selected by the OS, which on Android may be a provider-owned stream.
+pub fn read_import_stream(
+    mut file: impl Read,
+    size: u64,
+    allow_backup: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&mut file)
+        .take(backup::PREFIX_LEN as u64)
+        .read_to_end(&mut bytes)?;
+    let backup_limit = allow_backup
+        .then(|| backup::file_size_limit(&bytes))
+        .flatten();
+    let limit = backup_limit.unwrap_or(lp_import::MAX_INPUT_BYTES);
+    let too_large = || {
+        EngineError::Invalid(if backup_limit.is_some() {
+            "this backup is larger than LocalPass accepts".into()
+        } else {
+            "Import limit exceeded: input files and KeePass key files must be at most 64 MiB".into()
+        })
+    };
+    if size > limit as u64 {
+        return Err(too_large());
+    }
+    let additional = (size as usize + 1).saturating_sub(bytes.len());
+    bytes.reserve_exact(additional);
+    file.take((limit + 1 - bytes.len()) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportKind {
+    Plain,
+    Keepass,
+    Backup,
+}
+
+/// Inspects only enough of a selected import to choose the password prompt.
+pub fn selected_import_kind(file: impl Read) -> Result<ImportKind> {
+    let mut prefix = Zeroizing::new(Vec::new());
+    file.take(backup::PREFIX_LEN as u64)
+        .read_to_end(&mut prefix)?;
+    Ok(if backup::is_backup(&prefix) {
+        ImportKind::Backup
+    } else if lp_import::detect(&prefix) == Some(lp_import::Format::Keepass) {
+        ImportKind::Keepass
+    } else {
+        ImportKind::Plain
+    })
+}
 
 /// The `passkey.*` fields of a passkey, in the order a backup carries them. Bitwarden's JSON has no
 /// place for a passkey, so a passkey travels as a login-shaped item whose custom fields carry these
 /// (the private key marked hidden); LocalPass recognises it again on import, other managers see a
-/// login named for the site.
+/// login named for the site. Only the encrypted legacy backup reader can restore this form.
 const PASSKEY_FIELDS: [&str; 8] = [
     keys::PASSKEY_RP_ID,
     keys::PASSKEY_RP_NAME,
@@ -146,32 +226,126 @@ impl Engine {
         keyfile: Option<&[u8]>,
         skip_duplicates: bool,
     ) -> Result<ImportReport> {
-        let (format, mut parsed) = if backup::is_backup(bytes) {
+        self.import_file_inner(bytes, password, keyfile, skip_duplicates, None)
+    }
+
+    /// Imports a native file selection only into the session that selected it.
+    pub fn import_file_in_session(
+        &self,
+        bytes: &[u8],
+        password: Option<&str>,
+        keyfile: Option<&[u8]>,
+        generation: u64,
+    ) -> Result<ImportReport> {
+        self.import_file_inner(bytes, password, keyfile, true, Some(generation))
+    }
+
+    fn import_file_inner(
+        &self,
+        bytes: &[u8],
+        password: Option<&str>,
+        keyfile: Option<&[u8]>,
+        skip_duplicates: bool,
+        generation: Option<u64>,
+    ) -> Result<ImportReport> {
+        // Before any parsing or key derivation.
+        self.ensure_writable()?;
+        self.check_import_session(generation)?;
+        let mut notes = Vec::new();
+        let encrypted_backup = backup::is_backup(bytes);
+        let (format, mut parsed) = if encrypted_backup {
             let pw =
                 password.ok_or_else(|| EngineError::Invalid("enter the backup password".into()))?;
-            let json = backup::open(bytes, pw)?;
+            let (version, plain) = backup::open_versioned(bytes, pw)?;
+            if version == backup::VERSION_SNAPSHOT {
+                let snapshot = VaultSnapshot::decode(&plain)?;
+                drop(plain);
+                let replay = self.restore_snapshot_inner(&snapshot, None, generation)?;
+                return Ok(restore_report(&replay, &snapshot));
+            }
+            notes.push(OLD_BACKUP_NOTE.to_string());
             (
                 "LocalPass backup".to_string(),
-                lp_import::bitwarden::parse_json(&json).map_err(import_err)?,
+                lp_import::bitwarden::parse_backup_json(&plain).map_err(import_err)?,
             )
         } else {
             let (f, p) = lp_import::parse(bytes, password, keyfile).map_err(import_err)?;
             (f.name().to_string(), p)
         };
-        let mut report = self.import_items(&mut parsed.items, skip_duplicates)?;
+        if !encrypted_backup {
+            let mut removed = false;
+            parsed.items.retain_mut(|item| {
+                let carrier = [
+                    keys::PASSKEY_RP_ID,
+                    keys::PASSKEY_CREDENTIAL_ID,
+                    keys::PASSKEY_PRIVATE_KEY,
+                ]
+                .iter()
+                .all(|key| item.custom.iter().any(|field| field.label.trim() == *key));
+                item.custom.retain_mut(|field| {
+                    if field.label.trim().starts_with("passkey.") {
+                        field.zeroize();
+                        removed = true;
+                        return false;
+                    }
+                    true
+                });
+                if carrier
+                    && item.kind == kinds::LOGIN
+                    && item.password.is_empty()
+                    && item.totp.is_empty()
+                    && item.notes.is_empty()
+                    && item.custom.is_empty()
+                {
+                    item.zeroize();
+                    return false;
+                }
+                true
+            });
+            if removed {
+                notes.push("Reserved LocalPass passkey fields were skipped. Restore a LocalPass encrypted backup to import those passkeys.".into());
+            }
+        }
+        let mut report = self.import_items(&mut parsed.items, skip_duplicates, generation)?;
         report.format = format;
         report.warnings.splice(0..0, parsed.warnings);
+        report.warnings.splice(0..0, notes);
         Ok(report)
     }
 
-    fn import_items(&self, list: &mut [ImportItem], skip_duplicates: bool) -> Result<ImportReport> {
+    // For a selected file, call again while holding the session lock before committing any changes.
+    pub(crate) fn check_import_session(&self, generation: Option<u64>) -> Result<()> {
+        if generation.is_some_and(|g| self.session_generation() != g) {
+            return Err(EngineError::Invalid(
+                "This file selection is unavailable. Choose the file again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn import_items(
+        &self,
+        list: &mut [ImportItem],
+        skip_duplicates: bool,
+        generation: Option<u64>,
+    ) -> Result<ImportReport> {
         let mut report = ImportReport {
             format: String::new(),
             imported: 0,
             duplicates: 0,
             warnings: Vec::new(),
         };
+        let mut ops = Vec::new();
         let result = self.with_session(|s, ctx| {
+            self.check_import_session(generation)?;
+            ctx.check_writable()?;
+            let mut clock = s.clock.clone();
+            let mut tick = || {
+                clock.tick(now_ms()).map_err(|e| match e {
+                    lp_core::CoreError::ClockExhausted => EngineError::ClockExhausted,
+                    other => other.into(),
+                })
+            };
             let mut folders: BTreeMap<String, FolderId> = s
                 .state
                 .folders
@@ -226,16 +400,11 @@ impl Engine {
                         Some(id) => *id,
                         None => {
                             let id = FolderId::random()?;
-                            let hlc = s.clock.tick(now_ms());
-                            Self::write_data(
-                                s,
-                                ctx,
-                                DataOp::FolderSet {
-                                    folder: id,
-                                    hlc,
-                                    name: Some(name.to_string()),
-                                },
-                            )?;
+                            ops.push(DataOp::FolderSet {
+                                folder: id,
+                                hlc: tick()?,
+                                name: Some(name.to_string()),
+                            });
                             folders.insert(name.to_lowercase(), id);
                             id
                         }
@@ -295,19 +464,12 @@ impl Engine {
                     if let Some(folder) = folder {
                         sets.push(text(keys::FOLDER, &folder.to_string()));
                     }
-                    let hlc = s.clock.tick(now_ms());
-                    let op = DataOp::ItemSet {
+                    ops.push(DataOp::ItemSet {
                         item: lp_core::ids::ItemId::random()?,
-                        hlc,
+                        hlc: tick()?,
                         fields: sets,
-                    };
-                    match Self::write_data(s, ctx, op) {
-                        Ok(()) => report.imported += 1,
-                        Err(EngineError::Core(e)) => {
-                            report.warnings.push(format!("'{}': {e}", item.title))
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    });
+                    report.imported += 1;
                     continue;
                 }
                 let mut input = to_input(item, folder);
@@ -334,27 +496,53 @@ impl Engine {
                         base: None,
                     })
                     .collect();
-                let hlc = s.clock.tick(now_ms());
-                let op = DataOp::ItemSet {
+                ops.push(DataOp::ItemSet {
                     item: lp_core::ids::ItemId::random()?,
-                    hlc,
+                    hlc: tick()?,
                     fields: sets,
-                };
-                match Self::write_data(s, ctx, op) {
-                    Ok(()) => report.imported += 1,
-                    Err(EngineError::Core(e)) => {
-                        report.warnings.push(format!("'{}': {e}", item.title))
-                    }
-                    Err(e) => return Err(e),
-                }
+                });
+                report.imported += 1;
             }
+            let Some(last) = ops.last().and_then(DataOp::time) else {
+                return Ok(());
+            };
+            let last_lamport;
+            let clock_meta = match last {
+                OpTime::Logical(time) => {
+                    last_lamport = time.lamport.to_be_bytes();
+                    &[(meta::CLOCK_LAMPORT, last_lamport.as_slice())][..]
+                }
+                OpTime::Legacy(_) => &[],
+            };
+            let written = ctx.replica.append_local_data_batch(clock_meta, |first| {
+                ops.iter()
+                    .enumerate()
+                    .map(|(i, op)| {
+                        create_versioned_data_op(
+                            ctx.op_version,
+                            ctx.vault_id,
+                            &s.vk,
+                            &s.sk,
+                            first + i as u64,
+                            op,
+                        )
+                    })
+                    .collect()
+            })?;
+            for (signed, op) in written.iter().zip(&ops) {
+                s.state.apply(ctx.me, signed.seq(), op);
+                s.applied.insert(ctx.me, signed.seq());
+            }
+            s.clock = clock;
             Ok(())
         });
         for item in list.iter_mut() {
             item.zeroize();
         }
+        let wrote_ops = !ops.is_empty();
+        wipe_ops(&mut ops);
         result?;
-        if report.imported > 0 {
+        if wrote_ops {
             self.after_local_write();
         }
         Ok(report)
@@ -434,20 +622,19 @@ impl Engine {
         })
     }
 
-    /// Encrypted backup that can be restored with [`Engine::import_file`]. It is the only export that
-    /// carries passkeys.
+    /// Encrypted backup (version 2: a lossless [`VaultSnapshot`]) that can be restored with
+    /// [`Engine::import_file`]. It is the only export that carries passkeys. Also available for a
+    /// migration-required vault.
     pub fn export_backup(&self, password: &str) -> Result<Vec<u8>> {
         if password.chars().count() < 8 {
             return Err(EngineError::Invalid(
                 "backup password must be at least 8 characters".into(),
             ));
         }
-        let mut items = self.export_items(true)?;
-        let mut json = lp_import::bitwarden::to_json(&items);
-        items.iter_mut().for_each(Zeroize::zeroize);
-        let out = backup::seal(&json, password, self.inner.config.kdf);
-        json.zeroize();
-        out
+        let snapshot = self.snapshot()?;
+        let plain = snapshot.encode()?;
+        drop(snapshot);
+        backup::seal_snapshot(&plain, password, self.inner.config.kdf)
     }
 }
 
@@ -492,6 +679,125 @@ fn to_input(item: &ImportItem, folder: Option<FolderId>) -> ItemInput {
     }
 }
 
+/// Shown when a version 1 backup is restored.
+pub const OLD_BACKUP_NOTE: &str = "This backup was made by an older LocalPass: it holds only the     current values of the items outside the trash, so earlier values, conflicting versions and     item ids were not in the file and cannot be reconstructed.";
+
+/// The import report for a restored version 2 backup.
+fn restore_report(r: &ReplayReport, snapshot: &VaultSnapshot) -> ImportReport {
+    let mut warnings = Vec::new();
+    let n = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    if !r.skipped_items.is_empty() || !r.skipped_folders.is_empty() {
+        warnings.push(format!(
+            "{} and {} from the backup are already in this vault and were left as they are.",
+            n(r.skipped_items.len(), "item", "items"),
+            n(r.skipped_folders.len(), "folder", "folders"),
+        ));
+    }
+    if !r.skipped_passkeys.is_empty() {
+        warnings.push(format!(
+            "{} already in this vault and not added again.",
+            n(r.skipped_passkeys.len(), "passkey is", "passkeys are"),
+        ));
+    }
+    if !r.skipped_purged_items.is_empty() {
+        warnings.push(format!(
+            "{} deleted for good in this vault and not brought back.",
+            n(r.skipped_purged_items.len(), "item was", "items were"),
+        ));
+    }
+    if !r.skipped_purges.is_empty() {
+        warnings.push(format!(
+            "{} deleted in the backup but still in this vault; kept here.",
+            n(r.skipped_purges.len(), "item was", "items were"),
+        ));
+    }
+    if r.unresolved_bases > 0 {
+        warnings.push(format!(
+            "{} refer to changes that are not in the backup; they are kept as history.",
+            n(r.unresolved_bases, "earlier value", "earlier values"),
+        ));
+    }
+    let future = snapshot.review.future_dated.len();
+    if future > 0 {
+        warnings.push(format!(
+            "{} dated far in the future by a device clock; restored unchanged, please check them.",
+            n(future, "value is", "values are"),
+        ));
+    }
+    ImportReport {
+        format: "LocalPass backup".to_string(),
+        imported: r.items,
+        duplicates: r.skipped_items.len() + r.skipped_passkeys.len(),
+        warnings,
+    }
+}
+
 fn import_err(e: lp_import::ImportError) -> EngineError {
     EngineError::Invalid(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_imports_choose_a_password_prompt_from_the_contents() {
+        assert!(matches!(
+            selected_import_kind(&b"LPBACKUP\x02"[..]).unwrap(),
+            ImportKind::Backup
+        ));
+        assert!(matches!(
+            selected_import_kind(&b"\x03\xd9\xa2\x9a"[..]).unwrap(),
+            ImportKind::Keepass
+        ));
+        assert!(matches!(
+            selected_import_kind(&b"name,url,username,password\n"[..]).unwrap(),
+            ImportKind::Plain
+        ));
+    }
+
+    #[test]
+    fn selected_import_does_not_cross_a_lock_and_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::EngineConfig::new(dir.path(), "test");
+        config.kdf = lp_core::crypto::KdfParams::insecure_for_tests();
+        let secrets =
+            std::sync::Arc::new(crate::FileSecretStore::new(dir.path().join("device.key")));
+        let engine = Engine::open(config, secrets).unwrap();
+        engine
+            .create_vault("a test master password", "Test")
+            .unwrap();
+        let old_session = engine.session_generation();
+        engine.lock();
+        engine.unlock("a test master password").unwrap();
+
+        let csv = b"name,url,username,password\nTest,https://example.com,user,dummy-password\n";
+        let result = engine.import_file_in_session(csv, None, None, old_session);
+        assert!(matches!(result, Err(EngineError::Invalid(_))));
+        assert!(
+            engine
+                .list_items(&crate::ItemQuery::default())
+                .unwrap()
+                .is_empty()
+        );
+        let result = engine.import_file_in_session(csv, None, None, engine.session_generation());
+        assert_eq!(result.unwrap().imported, 1);
+    }
+
+    #[test]
+    fn oversized_external_imports_and_keyfiles_are_refused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file()
+            .set_len(lp_import::MAX_INPUT_BYTES as u64 + 1)
+            .unwrap();
+        for result in [
+            read_import_file(file.path()),
+            read_import_keyfile(file.path()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("64 MiB"), "{error}");
+        }
+    }
 }

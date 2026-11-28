@@ -16,6 +16,10 @@ export interface Settings {
 
 export interface AppInfo {
   status: VaultStatus;
+  /** The vault is in an older format: read-only and no sync until it is upgraded. */
+  migrationRequired: boolean;
+  /** The vault was made by a newer LocalPass, which this version does not open. */
+  unsupportedFormat: boolean;
   deviceName: string | null;
   deviceId: string | null;
   suggestedDeviceName: string;
@@ -104,23 +108,16 @@ export interface ItemInput {
   custom: CustomField[];
 }
 
-export interface HistoryEntry {
-  value: string;
-  setMs: number;
-  device: string;
-}
-
-export interface ConflictValue {
+export interface ValueVersion {
   op: string;
-  value: string;
   setMs: number;
   device: string;
 }
 
 export interface ConflictView {
   field: string;
-  current: ConflictValue;
-  alternatives: ConflictValue[];
+  current: ValueVersion;
+  alternatives: ValueVersion[];
 }
 
 export interface PasskeyInfo {
@@ -131,16 +128,42 @@ export interface PasskeyInfo {
   createdMs: number;
 }
 
-export interface ItemView extends Omit<ItemInput, "id"> {
+export interface ItemDetail extends Omit<ItemInput, "id" | "password" | "totp" | "notes" | "card" | "custom"> {
   id: string;
+  hasPassword: boolean;
+  hasNotes: boolean;
+  hasTotp: boolean;
+  card: (Omit<CardFields, "number" | "cvv"> & { hasNumber: boolean; hasCvv: boolean }) | null;
+  custom: (Omit<CustomField, "id" | "value"> & { id: string; value?: string; hasValue: boolean })[];
   passkey: PasskeyInfo | null;
   trashed: boolean;
   createdMs: number;
   updatedMs: number;
   updatedBy: string;
-  passwordHistory: HistoryEntry[];
+  passwordHistory: ValueVersion[];
   conflicts: ConflictView[];
 }
+
+export type ItemSecret =
+  | { kind: "password" | "notes" | "totp" | "cardNumber" | "cardCvv" }
+  | { kind: "custom"; id: string }
+  | { kind: "passwordHistory"; op: string }
+  | { kind: "conflict"; field: string; op: string };
+
+export type FieldPatch<T> = { action: "unchanged" | "clear" } | { action: "set"; value: T };
+
+export type CustomFieldPatch =
+  | { action: "remove"; id: string }
+  | ({ action: "upsert"; id: string | null } & {
+    [K in "label" | "value" | "hidden"]?: FieldPatch<CustomField[K]>;
+  });
+
+export type ItemPatch = {
+  [K in "title" | "username" | "password" | "notes" | "totp" | "urls" | "folder" | "favorite"]?: FieldPatch<NonNullable<ItemInput[K]>>;
+} & {
+  card?: { [K in keyof CardFields]?: FieldPatch<CardFields[K]> };
+  custom?: CustomFieldPatch[];
+};
 
 /** A 2FA setup QR code found in a picture. `clipboardCleared`: the copied picture was removed from the clipboard. */
 export interface TotpQr {
@@ -177,6 +200,8 @@ export interface DeviceInfo {
   lastError: string | null;
   online: boolean;
   addrs: string[];
+  /** False in a format 2 vault: a device is removed by replacing the vault (not available yet). */
+  removable: boolean;
 }
 
 export interface InviteInfo {
@@ -222,6 +247,14 @@ export interface ImportReport {
   warnings: string[];
 }
 
+export type FilePurpose = "import" | "keepassKey" | "jsonExport" | "backupExport" | "totpQr";
+
+export interface FileSelection {
+  token: string;
+  name: string;
+  importKind: "plain" | "keepass" | "backup" | null;
+}
+
 export interface PasswordOptions {
   length: number;
   lowercase: boolean;
@@ -233,6 +266,18 @@ export interface PasswordOptions {
 
 /** Who is connected to the broker: a browser extension, or the Windows passkey provider. */
 export type ClientKind = "extension" | "provider";
+
+/** The pairing window for browsers and the Windows provider (9.3c): a new client may only ask
+ * to connect while it is open. */
+export interface PairingWindow {
+  open: boolean;
+  /** The only kind it accepts; null accepts both. */
+  kind: ClientKind | null;
+  /** When it closes unless a pairing has started (ms since the epoch). */
+  expiresMs: number | null;
+  /** The pairing in progress: who asks and the code both sides show. */
+  pending: { name: string; kind: ClientKind; code: string } | null;
+}
 
 export interface BrowserClient {
   id: string;
@@ -263,7 +308,17 @@ export interface BrowserStatus {
   /** Linux: the program of another copy of LocalPass that a browser's registration names. */
   otherCopy: string | null;
   clients: BrowserClient[];
+  /** Whether the browser connection listens, is being tried again, or failed. */
+  listener: ListenerStatus;
 }
+
+/** How the browser connection (named pipe; Linux: socket) stands. `reason` is a short text for the user. */
+export type ListenerStatus =
+  | { state: "starting" }
+  | { state: "running" }
+  | { state: "retrying"; attempt: number; of: number; reason: string; detail: string }
+  | { state: "failed"; reason: string; detail: string }
+  | { state: "unsupported" };
 
 /** Where the Windows passkey provider set-up stands (Settings > Windows passkeys). `available` is false
  *  where the section should be hidden (not Windows, or a development profile). */
@@ -295,17 +350,25 @@ export type UiEvent =
   | { type: "forkDetected" }
   | { type: "extensionPairing"; requestId: number; name: string; code: string; kind: ClientKind }
   | { type: "extensionPairingCancelled"; requestId: number }
+  | { type: "brokerPairingWindow"; status: PairingWindow }
   | { type: "confirmOverwrite"; requestId: number; kind: "login" | "passkey"; title: string; username: string; site: string; savedFor: string | null; sameHost: boolean }
   | { type: "confirmOverwriteCancelled"; requestId: number }
-  | { type: "verifyUser"; requestId: number; reason: string }
+  | { type: "verifyUser"; requestId: number; reason: string; what: string }
   | { type: "verifyUserCancelled"; requestId: number }
   | { type: "windowShown" }
-  | ({ type: "unlockWaiting" } & UnlockWaiting);
+  | ({ type: "unlockWaiting" } & UnlockWaiting)
+  /** Windows Hello checks the user for a browser or the provider: what for, or null once it ended. */
+  | { type: "userCheck"; requestId: number; what: string | null }
+  | { type: "brokerStatus"; status: ListenerStatus }
+  /** A recovery or rejoin replaced the vault (vault ids in hex); `status` and `vaultChanged` follow. */
+  | { type: "vaultReplaced"; oldVault: string; newVault: string };
 
 /** Which browser (broker client) waits for an unlock; `version` grows with every change. */
 export interface UnlockWaiting {
   version: number;
   name: string | null;
+  /** What the waiting request would do ("Chrome extension wants to sign in to example.com with a passkey"). */
+  what: string | null;
 }
 
 /** One part of the phone's set-up: "unknown" means Android does not let an app read it. */
@@ -319,6 +382,182 @@ export interface AndroidSetup {
   localNetwork: SetupState;
 }
 export type SetupTarget = "autofill" | "credentials" | "app" | "security";
+
+// ---- vault recovery and rejoining (Rust: lp_engine::recovery, lp_engine::survivor) ----
+// None of these carries a secret value.
+
+export interface RecoverySource {
+  vaultFingerprint: string;
+  format: number;
+  generation: number;
+  /** Snapshot revision (hex). */
+  revision: string;
+  takenMs: number;
+}
+
+export interface ThisDeviceInfo {
+  fingerprint: string;
+  name: string;
+  platform: string;
+}
+
+export interface RecoveryCounts {
+  liveItems: number;
+  trashedItems: number;
+  /** Folders that are not deleted. */
+  folders: number;
+  /** Passkeys outside the trash. */
+  passkeys: number;
+  historyValues: number;
+  conflictedFields: number;
+  purged: number;
+}
+
+export interface RecoveryReview {
+  futureDated: number;
+  outOfRange: number;
+  flagged: number;
+  undecryptable: number;
+}
+
+export interface RecoveryDevice {
+  name: string;
+  platform: string;
+  /** Preview: "active" | "revoked" | "pending"; report: "mustRejoin"; status: "outstanding" | "rejoined". */
+  status: string;
+  fingerprint: string;
+  isThisDevice: boolean;
+  appliedSeq: number;
+}
+
+export interface RecoveryEffects {
+  devicesThatMustRejoin: number;
+  quickUnlockWillBeDisabled: boolean;
+  browserAndProviderSessionsClose: boolean;
+  sourceKeptAsArchive: boolean;
+  legacyMigration: boolean;
+}
+
+export interface RecoveryPreview {
+  /** Commits (`recoveryCommit`) or cancels (`recoveryCancel`) this preview. Sync is paused meanwhile. */
+  token: string;
+  source: RecoverySource;
+  thisDevice: ThisDeviceInfo;
+  counts: RecoveryCounts;
+  review: RecoveryReview;
+  devices: RecoveryDevice[];
+  effects: RecoveryEffects;
+}
+
+export interface ReplayReport {
+  items: number;
+  folders: number;
+  purges: number;
+  entries: number;
+  ops: number;
+  skippedItems: string[];
+  skippedPurgedItems: string[];
+  skippedPasskeys: string[];
+  skippedFolders: string[];
+  skippedPurges: string[];
+  unresolvedBases: number;
+}
+
+export interface RecoveryReport {
+  newVaultFingerprint: string;
+  newGeneration: number;
+  archivedGeneration: number;
+  replay: ReplayReport;
+  devicesToRejoin: RecoveryDevice[];
+  /** Quick unlock was on before: offer to turn it on again. */
+  quickUnlockWasEnabled: boolean;
+  warnings: string[];
+}
+
+export interface RecoveryArchive {
+  generation: number;
+  vaultFingerprint: string;
+  format: number;
+  archivedMs: number;
+}
+
+export interface RecoveredFrom {
+  vaultFingerprint: string;
+  format: number;
+  takenMs: number;
+}
+
+export interface RecoveryStatus {
+  inProgress: boolean;
+  archives: RecoveryArchive[];
+  /** Unlocked only. */
+  recoveredFrom: RecoveredFrom | null;
+  /** Unlocked only: the source's other devices, "outstanding" or "rejoined". */
+  outstandingDevices: RecoveryDevice[];
+}
+
+export interface SurvivorNewVault {
+  fingerprint: string;
+  recovered: boolean;
+  baselineApplies: boolean;
+  sourceFingerprint: string | null;
+}
+
+export interface SurvivorThisVault {
+  fingerprint: string;
+  format: number;
+}
+
+export type SurvivorChangeKind = "newItem" | "changedField" | "deletedForGood" | "folder";
+
+export interface SurvivorChange {
+  /** Stable id, passed back in `selected`. */
+  id: string;
+  kind: SurvivorChangeKind;
+  conflict: boolean;
+  itemId: string | null;
+  itemTitle: string | null;
+  field: string | null;
+  fieldLabel: string | null;
+  /** A secret field: no value is shown. */
+  secret: boolean;
+  thisValue: string | null;
+  newVaultValue: string | null;
+  note: string | null;
+}
+
+export interface SurvivorSkipped {
+  identical: number;
+  purgedInNewVault: number;
+  undecryptable: number;
+  passkeyAlreadyThere: number;
+}
+
+export interface SurvivorEffects {
+  sourceKeptAsArchive: boolean;
+  quickUnlockWillBeDisabled: boolean;
+  browserAndProviderSessionsClose: boolean;
+}
+
+export interface SurvivorPreview {
+  token: string;
+  newVault: SurvivorNewVault;
+  thisVault: SurvivorThisVault;
+  changes: SurvivorChange[];
+  skipped: SurvivorSkipped;
+  effects: SurvivorEffects;
+}
+
+export interface SurvivorReport {
+  newVaultFingerprint: string;
+  newGeneration: number;
+  archivedGeneration: number;
+  imported: number;
+  skipped: number;
+  conflicts: number;
+  quickUnlockWasEnabled: boolean;
+  warnings: string[];
+}
 
 export function onEvent(handler: (e: UiEvent) => void): Promise<UnlistenFn> {
   return listen<UiEvent>("lp-event", (e) => handler(e.payload));
@@ -349,8 +588,10 @@ export const api = {
 
   listItems: (query: ItemQuery) => invoke<ItemSummary[]>("list_items", { query }),
   findDuplicates: (includeSubdomains: boolean) => invoke<DuplicateGroup[]>("find_duplicates", { includeSubdomains }),
-  getItem: (id: string) => invoke<ItemView>("get_item", { id }),
+  getItem: (id: string) => invoke<ItemDetail>("get_item", { id }),
+  revealItemSecret: (id: string, secret: ItemSecret) => invoke<string>("reveal_item_secret", { id, secret }),
   saveItem: (input: ItemInput) => invoke<string>("save_item", { input }),
+  patchItem: (id: string, patch: ItemPatch) => invoke<void>("patch_item", { id, patch }),
   trashItem: (id: string) => invoke<void>("trash_item", { id }),
   restoreItem: (id: string) => invoke<void>("restore_item", { id }),
   purgeItem: (id: string) => invoke<void>("purge_item", { id }),
@@ -362,7 +603,7 @@ export const api = {
   totpCode: (id: string) => invoke<TotpCode>("totp_code", { id }),
   // Desktop only: a 2FA setup QR code read from a copied picture, a picture file or the screen.
   totpQrFromClipboard: () => invoke<TotpQr>("totp_qr_from_clipboard"),
-  totpQrFromFile: (path: string) => invoke<TotpQr>("totp_qr_from_file", { path }),
+  totpQrFromFile: (selection: string) => invoke<TotpQr>("totp_qr_from_file", { selection }),
   totpQrFromScreen: () => invoke<TotpQr | null>("totp_qr_from_screen"),
   generatePassword: (options: PasswordOptions) =>
     invoke<{ password: string; entropyBits: number }>("generate_password", { options }),
@@ -381,15 +622,27 @@ export const api = {
   syncNow: () => invoke<number>("sync_now"),
   addPeer: (addr: string) => invoke<void>("add_peer", { addr }),
 
-  importFile: (path: string, password: string | null, keyfile: string | null) =>
-    invoke<ImportReport>("import_file", { path, password, keyfile }),
-  exportBackup: (path: string, password: string) => invoke<void>("export_backup", { path, password }),
+  selectFile: (purpose: FilePurpose) => invoke<FileSelection | null>("select_file", { purpose }),
+  discardFileSelection: (selection: string) => invoke<void>("discard_file_selection", { selection }),
+  importFile: (selection: string, password: string | null, keyfile: string | null) =>
+    invoke<ImportReport>("import_file", { selection, password, keyfile }),
+  exportBackup: (selection: string, password: string) => invoke<void>("export_backup", { selection, password }),
   /** Resolves to how many passkeys the plain file leaves out (only the encrypted backup carries them). */
-  exportJson: (path: string) => invoke<number>("export_json", { path }),
+  exportJson: (selection: string) => invoke<number>("export_json", { selection }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   leaveVault: () => invoke<void>("leave_vault"),
+  recoveryPreview: (password: string) => invoke<RecoveryPreview>("recovery_preview", { password }),
+  recoveryCommit: (token: string) => invoke<RecoveryReport>("recovery_commit", { token }),
+  recoveryCancel: (token: string) => invoke<void>("recovery_cancel", { token }),
+  recoveryStatus: () => invoke<RecoveryStatus>("recovery_status"),
+  recoveryDeleteArchive: (generation: number, fingerprint: string) =>
+    invoke<void>("recovery_delete_archive", { generation, fingerprint }),
+  survivorJoin: (input: string, addrs: string[], password: string, deviceName: string) =>
+    invoke<SurvivorPreview>("survivor_join", { input, addrs, password, deviceName }),
+  survivorCommit: (token: string, selected: string[]) => invoke<SurvivorReport>("survivor_commit", { token, selected }),
+  survivorCancel: (token: string) => invoke<void>("survivor_cancel", { token }),
   browserStatus: () => invoke<BrowserStatus>("browser_status"),
   browserInstall: () => invoke<BrowserStatus>("browser_install"),
   browserRemove: () => invoke<BrowserStatus>("browser_remove"),
@@ -397,6 +650,12 @@ export const api = {
   /** False when the request had already ended, so the answer reached no one. */
   brokerRespond: (requestId: number, approve: boolean) => invoke<boolean>("broker_respond", { requestId, approve }),
   brokerUnlockWaiting: () => invoke<UnlockWaiting>("broker_unlock_waiting"),
+  /** Opens the pairing window for two minutes (kind null: any client). Needs an unlocked vault. */
+  brokerPairingOpen: (kind: ClientKind | null) => invoke<PairingWindow>("broker_pairing_open", { kind }),
+  brokerPairingClose: () => invoke<void>("broker_pairing_close"),
+  brokerPairingStatus: () => invoke<PairingWindow>("broker_pairing_status"),
+  /** "Try again" for a browser connection that could not start; false when it is not waiting for that. */
+  brokerRetry: () => invoke<boolean>("broker_retry"),
   /** Linux: the master password for a browser's "is it you?" check. */
   brokerVerify: (requestId: number, password: string) =>
     invoke<"accepted" | "wrong" | "refused">("broker_verify", { requestId, password }),

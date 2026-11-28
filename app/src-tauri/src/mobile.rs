@@ -28,9 +28,19 @@ struct Available {
     available: bool,
 }
 
+#[derive(Deserialize)]
+struct ClearResult {
+    result: String,
+}
+
 #[derive(Serialize)]
 struct Target<'a> {
     target: &'a str,
+}
+
+#[derive(Deserialize)]
+struct FileDisplayName {
+    name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +54,13 @@ struct Secret {
 }
 
 impl<R: Runtime> MobileBridge<R> {
+    pub fn file_display_name(&self, uri: &str) -> Option<String> {
+        self.0
+            .run_mobile_plugin::<FileDisplayName>("fileDisplayName", Target { target: uri })
+            .ok()?
+            .name
+    }
+
     pub fn copy_sensitive(&self, text: &str, clear_after_ms: u64) -> Result<(), String> {
         self.0
             .run_mobile_plugin::<serde_json::Value>(
@@ -54,6 +71,16 @@ impl<R: Runtime> MobileBridge<R> {
                 },
             )
             .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Clears the newest copied secret if the clipboard still holds it (`LpMobilePlugin.clearIfOurs`).
+    /// Answers "cleared", "notOurs", "waiting" (unreadable now, checked when the app has the focus)
+    /// or "nothing". Blocks until the UI thread answers: never call it on the main thread.
+    pub fn clear_if_ours(&self) -> Result<String, String> {
+        self.0
+            .run_mobile_plugin::<ClearResult>("clearIfOurs", ())
+            .map(|r| r.result)
             .map_err(|e| e.to_string())
     }
 

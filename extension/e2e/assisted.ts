@@ -1,7 +1,7 @@
 // ASSISTED Chrome check against the REAL desktop app (Linux; also BROWSER=chromium|brave|vivaldi|edge). A person has to be at
 // the screen.
 //
-//   terminal 1: cd app && LOCALPASS_PROFILE=dev2 bun run tauri dev     (any throwaway profile; its vault must be unlockable by
+//   terminal 1: cd app && LOCALPASS_PROFILE=audit bun run tauri dev     (any throwaway profile; its vault must be unlockable by
 //               you; the app uses your real keyring. Optionally LOCALPASS_RAISE=present|remap for the 8.4 raise variants.)
 //   terminal 2: cd extension && bun run build --e2e && [BROWSER=chromium] bun run e2e/assisted.ts [profile] [path to the localpass binary]
 //
@@ -122,7 +122,7 @@ export async function openControlTab(browser: Browser): Promise<Page> {
 }
 
 async function main() {
-  const profile = process.argv[2] ?? "dev2";
+  const profile = process.argv[2] ?? "audit";
   const appExe = resolve(process.argv[3] ?? join(import.meta.dir, "../../target/debug/localpass"));
   const version = Bun.spawnSync([browserExe, "--version"], { stdout: "pipe", stderr: "ignore", env: { ...process.env, HOME: "/nonexistent" } }).stdout.toString().trim();
   const name = `${browserKind}: ${version || browserExe}`;
@@ -154,14 +154,14 @@ async function main() {
     await control.waitForFunction(() => document.body.innerText.trim() !== "" && !/^Connecting/.test(document.body.innerText.trim()), { timeout: 20000, polling: 250 }).catch(() => {});
     say(`A ${browserKind} window opened (maybe behind this terminal). Click into it once so it has the focus; the LocalPass icon is in its Extensions (puzzle) menu (pin it if you want the toolbar panel).`);
 
-    if ((await controlText()).includes("Connect to LocalPass")) {
+    if ((await controlText()).includes("Pair with LocalPass")) {
       say("A. Pairing: approve the browser in the LocalPass app when it asks (compare the 6-digit code with the one the app shows).");
       // The control tab comes to the front for the click (puppeteer's wait needs animation frames; the popup in a tab is held
       // for 0.6 s, 8.3c), then the test page again.
       await control.bringToFront();
-      await panelClick(control, "Connect");
+      await panelClick(control, "Pair");
       await page.bringToFront();
-      const paired = await person.until("waiting for the pairing...", async () => !(await controlText()).includes("Connect to LocalPass"));
+      const paired = await person.until("waiting for the pairing...", async () => !(await controlText()).includes("Pair with LocalPass"));
       person.note("A pairing", paired ? "paired" : "NOT paired");
       log.print("A");
       if (paired) {

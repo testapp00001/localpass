@@ -11,11 +11,18 @@
 //!
 //! So a lost device can't add devices after its cutoff, and revoking the
 //! genesis device doesn't orphan the devices it added earlier.
+//!
+//! These are the format 1 (legacy) rules. In format 2 ([`OpVersion::V2`]) membership is
+//! genesis plus `DeviceAdded` reachability only: `DeviceRevoked` and unknown roster ops are
+//! stored and relayed but change nothing, so every known device is active and no data op is
+//! ever flagged or skipped for a cutoff. A device is removed by replacing the vault (Phase 9.2
+//! recovery), never by a roster op another member can forge or reorder (audit M-1).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ids::{DeviceId, NoisePublicKey, OpRef, VaultId};
 use crate::model::{DeviceKeys, RosterOp};
+use crate::op::OpVersion;
 
 #[derive(Clone, Debug)]
 pub struct RosterRecord {
@@ -70,9 +77,20 @@ pub struct RosterView {
 }
 
 impl RosterView {
-    /// Builds the view. `records` must already be signature-checked; anything
-    /// not reachable from `genesis` is ignored.
+    /// Builds the view with the legacy (format 1) rules. `records` must already be
+    /// signature-checked; anything not reachable from `genesis` is ignored.
     pub fn compute(vault_id: VaultId, genesis: DeviceId, records: &[RosterRecord]) -> Option<Self> {
+        Self::compute_for(OpVersion::V1, vault_id, genesis, records)
+    }
+
+    /// Builds the view with the rules of `version` (see the module docs). `records` must be
+    /// signature-checked ops of that version.
+    pub fn compute_for(
+        version: OpVersion,
+        vault_id: VaultId,
+        genesis: DeviceId,
+        records: &[RosterRecord],
+    ) -> Option<Self> {
         let mut sorted: Vec<&RosterRecord> = records.iter().collect();
         sorted.sort_by_key(|r| (r.author, r.seq));
 
@@ -106,9 +124,10 @@ impl RosterView {
                         added_ms: *added_ms,
                     });
                 }
+                // Format 2: inert, kept only as stored history.
                 RosterOp::DeviceRevoked {
                     device, cutoff_seq, ..
-                } => {
+                } if version == OpVersion::V1 => {
                     revocations.push((r.author, *device, *cutoff_seq));
                 }
                 _ => {}
@@ -277,6 +296,22 @@ mod tests {
     use super::*;
     use crate::crypto::{NoiseKeypair, SigningKey};
 
+    #[test]
+    #[ignore = "M-1: pending phase 9.2 replacement membership; legacy records must remain migration provenance"]
+    fn audit_post_cutoff_revocation_must_not_remove_a_survivor() {
+        let v = VaultId::random().unwrap();
+        let (owner, lost, survivor) = (dev(&v), dev(&v), dev(&v));
+        let records = vec![
+            genesis(v, &owner),
+            add(&owner, 2, &lost),
+            add(&owner, 3, &survivor),
+            revoke(&owner, 4, &lost, 1),
+            revoke(&lost, 2, &survivor, 0),
+        ];
+        let view = RosterView::compute(v, id(&owner), &records).unwrap();
+        assert!(view.is_active(&id(&survivor)));
+    }
+
     struct Dev {
         sk: SigningKey,
         keys: DeviceKeys,
@@ -429,5 +464,54 @@ mod tests {
         let view = RosterView::compute(v, id(&p), &records).unwrap();
         assert!(view.is_active(&id(&w)));
         assert_eq!(view.proof_path(&id(&w)).unwrap().len(), 3);
+    }
+
+    /// M-1 in format 2: the audit's records (a lost device that the owner revoked then
+    /// "revokes" the survivor) leave every device active, in any order, and no data op is
+    /// flagged or skipped.
+    #[test]
+    fn v2_revocations_never_change_membership() {
+        let v = VaultId::random().unwrap();
+        let (owner, lost, survivor) = (dev(&v), dev(&v), dev(&v));
+        let mut records = vec![
+            genesis(v, &owner),
+            add(&owner, 2, &lost),
+            add(&owner, 3, &survivor),
+            revoke(&owner, 4, &lost, 1),
+            revoke(&lost, 2, &survivor, 0),
+            revoke(&survivor, 1, &owner, 0),
+        ];
+        for round in 0..records.len() {
+            records.rotate_left(1);
+            if round % 2 == 1 {
+                records.reverse();
+            }
+            let view = RosterView::compute_for(OpVersion::V2, v, id(&owner), &records).unwrap();
+            for d in [&owner, &lost, &survivor] {
+                assert!(view.is_active(&id(d)));
+                assert_eq!(view.data_policy(&id(d), 99), DataPolicy::Apply);
+                assert!(view.proof_path(&id(d)).is_some());
+            }
+        }
+        // The same records under the legacy rules do revoke (contained legacy behaviour).
+        let legacy = RosterView::compute(v, id(&owner), &records).unwrap();
+        assert!(!legacy.is_active(&id(&lost)));
+    }
+
+    #[test]
+    fn v2_membership_is_add_reachability_from_genesis() {
+        let v = VaultId::random().unwrap();
+        let (p, h, w, stranger, x) = (dev(&v), dev(&v), dev(&v), dev(&v), dev(&v));
+        let records = vec![
+            genesis(v, &p),
+            add(&p, 2, &h),
+            add(&h, 2, &w),
+            add(&stranger, 1, &x),
+        ];
+        let view = RosterView::compute_for(OpVersion::V2, v, id(&p), &records).unwrap();
+        assert!(view.is_active(&id(&h)) && view.is_active(&id(&w)));
+        assert!(!view.is_known(&id(&x)) && !view.is_known(&id(&stranger)));
+        assert_eq!(view.proof_path(&id(&w)).unwrap().len(), 3);
+        assert!(RosterView::compute_for(OpVersion::V2, v, id(&p), &records[1..]).is_none());
     }
 }

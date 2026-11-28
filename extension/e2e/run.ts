@@ -20,6 +20,8 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++;
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Hosts inside the panel's and popup's sentences sit between LocalPass's own left-to-right isolate marks
+// (U+2066 ... U+2069; L-15, 9.4c), so a right-to-left label cannot reorder the sentence.
 
 // ---- the web sites under test ----
 
@@ -50,6 +52,20 @@ const signupPage = `<!doctype html><title>Sign up</title>
   <button type="submit">Create account</button>
 </form>`;
 
+/**
+ * B-9 (9.4b-2): a sign-in with a show-password toggle and a Cancel button that leaves without signing in. Neither click
+ * is a submission, so nothing typed here may be offered for saving.
+ */
+const showPasswordPage = `<!doctype html><title>Show password</title>
+<form method="post" action="/session" id="login">
+  <input name="username" autocomplete="username" placeholder="Username">
+  <input name="password" type="password" id="pw" placeholder="Password">
+  <button type="button" id="show" aria-label="Show password" aria-controls="pw"
+    onclick="const p = document.getElementById('pw'); p.type = p.type === 'password' ? 'text' : 'password'">Show</button>
+  <button type="button" id="cancel" onclick="location.href = '/dashboard'">Cancel</button>
+  <button type="submit">Sign in</button>
+</form>`;
+
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -73,9 +89,16 @@ const server = Bun.serve({
         new MutationObserver(place).observe(document.documentElement, { childList: true });</script>`;
       return new Response(loginPage("Covered") + script, { headers: { "content-type": "text/html" } });
     }
+    // M-2 (9.4a): a page on the login's own host whose content the site does not trust, isolated only by a sandbox
+    // CSP (its real origin is opaque; its address is still the host's). `?scripts=1` lets its scripts run.
+    if (url.pathname === "/sandboxed") {
+      const csp = url.searchParams.get("scripts") === "1" ? "sandbox allow-scripts allow-forms" : "sandbox";
+      return new Response(loginPage("Sandboxed"), { headers: { "content-type": "text/html", "content-security-policy": csp } });
+    }
     if (url.pathname === "/two-step") return new Response(accountStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/two-step/password") return new Response(passwordStep, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/signup") return new Response(signupPage, { headers: { "content-type": "text/html" } });
+    if (url.pathname === "/show-password") return new Response(showPasswordPage, { headers: { "content-type": "text/html" } });
     if (url.pathname === "/session") return new Response(null, { status: 303, headers: { location: "/dashboard" } });
     if (url.pathname === "/dashboard") return new Response("<!doctype html><title>Dashboard</title><h1>Welcome</h1>", { headers: { "content-type": "text/html" } });
     return new Response("not found", { status: 404 });
@@ -160,12 +183,12 @@ try {
   // 1. Connect the browser to the app.
   const popup = await chrome.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-  await popup.waitForFunction(() => document.body.innerText.includes("Connect to LocalPass"), { timeout: 20000 });
+  await popup.waitForFunction(() => document.body.innerText.includes("Pair with LocalPass"), { timeout: 20000 });
   check("the popup offers to connect an unknown browser", true);
-  await panelClick(popup, "Connect"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
+  await panelClick(popup, "Pair"); // the popup in a tab is held for 0.6 s, like a panel the page caused (8.3c)
   const paired = await waitForHost((l) => l.startsWith("PAIRED"));
   check("the app was asked to approve the browser", /PAIRED .*extension code=\d{6}/.test(paired), paired);
-  await popup.waitForFunction(() => !document.body.innerText.includes("Connect to LocalPass"), { timeout: 10000 });
+  await popup.waitForFunction(() => !document.body.innerText.includes("Pair with LocalPass"), { timeout: 10000 });
 
   // 2. Fill a saved login on the site it belongs to: the badge opens the panel, the panel's row fills.
   const page = await chrome.newPage();
@@ -173,7 +196,7 @@ try {
   await sleep(500);
   const picker = await openPicker(page);
   const pickerText = await panelShows(picker, /alice/);
-  check("the panel lists the saved login for this site", pickerText.includes("Local site") && pickerText.includes("alice") && pickerText.includes(`Fill a login for localhost`), pickerText);
+  check("the panel lists the saved login for this site", pickerText.includes("Local site") && pickerText.includes("alice") && pickerText.includes(`Fill a login for \u2066localhost\u2069`), pickerText);
   check("the only LocalPass control in the page is the badge", JSON.stringify(await inPageControls(page)) === JSON.stringify(["button.badge"]), JSON.stringify(await inPageControls(page)));
   const held = await picker.evaluate(
     () =>
@@ -242,7 +265,7 @@ try {
     await toolbar.waitForFunction(() => document.activeElement?.textContent === "Fill", { timeout: 8000 }).catch(() => {});
     const focus = await toolbar.evaluate(() => ({
       active: document.activeElement?.textContent ?? "",
-      inOwnList: !!document.activeElement?.closest("ul.list") && document.querySelector("h2")?.textContent === "Logins for localhost",
+      inOwnList: !!document.activeElement?.closest("ul.list") && document.querySelector("h2")?.textContent === "Logins for \u2066localhost\u2069",
       held: document.querySelectorAll("[aria-disabled]").length,
     }));
     check("a popup the user opened focuses the first Fill for this site, and nothing is held", focus.active === "Fill" && focus.inOwnList && focus.held === 0, JSON.stringify(focus));
@@ -293,7 +316,7 @@ try {
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   let savePanel = await offer;
   const saveText = await panelShows(savePanel, /Save this login/);
-  check("a new login is offered for saving, in the panel", saveText.includes("Save this login to LocalPass") && saveText.includes("bob on localhost"), saveText);
+  check("a new login is offered for saving, in the panel", saveText.includes("Save this login to LocalPass") && saveText.includes("bob on \u2066localhost\u2069"), saveText);
   check("the save offer draws nothing into the page", (await inPageControls(page)).length === 0, JSON.stringify(await inPageControls(page)));
   check("a waiting save shows the badge on the toolbar icon", (await toolbarBadge(chrome)) === "1");
   await panelClick(savePanel, "Save");
@@ -302,26 +325,32 @@ try {
   check("the new login reached the vault", bob?.password === "bob-secret" && bob.urls.some((u) => u.startsWith(`http://localhost:${port}`)), JSON.stringify(bob));
   check("the panel says it was saved, then closes", /Saved to LocalPass/.test(await panelShows(savePanel, /Saved to LocalPass/)) && (await panelClosed(savePanel)));
 
-  // 3b. Only a new login or a changed password is offered (8.2): the app is asked (checkLogin) before the panel opens.
-  const typeAndSubmit = async (user: string, pass: string) => {
-    await page.goto(`http://localhost:${port}/login`);
+  // 3b. Every typed sign-in gets the same offer, also one that is saved already (L-14, 9.4b-1): nothing is asked of
+  // the app before Save, and what saving did is told after it ("Already saved.", or "Password updated").
+  const typeAndSubmit = async (user: string, pass: string, at = `http://localhost:${port}`) => {
+    await page.goto(`${at}/login`);
     await page.type('input[name="username"]', user);
     await page.type('input[name="password"]', pass);
     await page.click("button[type=submit]");
     await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   };
+  offer = panels.next();
   await typeAndSubmit("alice", "alice-secret");
-  check("a saved login typed by hand is not offered", !(await panels.opens(2500)));
-  await typeAndSubmit(" Alice", "alice-secret");
-  check("a saved login typed with other case and spaces is not offered", !(await panels.opens(2500)));
+  savePanel = await offer;
+  const unchangedText = await panelShows(savePanel, /Save this login/);
+  check("a saved login typed by hand gets the same save offer as a new one", unchangedText.includes("Save this login to LocalPass?") && unchangedText.includes("alice on \u2066localhost\u2069") && !unchangedText.includes("Update"), unchangedText);
+  await panelClick(savePanel, "Save");
+  check("after Save the panel says it was saved already, then closes", /Already saved/.test(await panelShows(savePanel, /Already saved/)) && (await panelClosed(savePanel)));
+  check("no second login was made", vault().filter((i) => i.username === "alice").length === 1);
   offer = panels.next();
   await typeAndSubmit("bob", "bob-changed");
   savePanel = await offer;
-  const updateText = await panelShows(savePanel, /Update the saved password/);
-  check("a changed password is offered as an update", updateText.includes("Update the saved password in LocalPass?") && updateText.includes("bob") && !updateText.includes("Save this login"), updateText);
-  await panelClick(savePanel, "Update");
+  const updateText = await panelShows(savePanel, /Save this login/);
+  check("a changed password gets the same save offer too", updateText.includes("Save this login to LocalPass?") && updateText.includes("bob") && !updateText.includes("Update"), updateText);
+  await panelClick(savePanel, "Save");
   await waitForHost((l) => l.startsWith("VAULT ") && l.includes('"bob-changed"'), 10000);
   check("the saved login got the new password, no second login was made", vault().filter((i) => i.username === "bob").length === 1 && vault().some((i) => i.username === "bob" && i.password === "bob-changed"));
+  check("after Save the panel says the password was updated", /Password updated in LocalPass/.test(await panelShows(savePanel, /Password updated/)));
   await panelClosed(savePanel);
 
   // A two-step sign-in filled by LocalPass on both steps is not offered.
@@ -341,6 +370,15 @@ try {
   await page.click("button[type=submit]");
   await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
   check("a two-step sign-in filled by LocalPass is not offered", !(await panels.opens(2500)));
+  // L-13: what LocalPass filled on localhost is remembered for localhost only. The same tab on another site
+  // (127.0.0.1 is another origin) with that password typed by hand is offered like any sign-in.
+  offer = panels.next();
+  await typeAndSubmit("alice", "alice-secret", `http://127.0.0.1:${port}`);
+  savePanel = await offer;
+  const crossText = await panelShows(savePanel, /Save this login/);
+  check("after a fill on one site, the same password typed on another site in that tab is offered", crossText.includes("Save this login to LocalPass?") && crossText.includes("alice on \u2066127.0.0.1\u2069"), crossText);
+  await panelClick(savePanel, "Not now");
+  await panelClosed(savePanel);
   // Typed by hand with a new account: offered, with the account name from the first step.
   await page.goto(`http://localhost:${port}/two-step`);
   await page.type('input[name="username"]', "frank@localhost");
@@ -368,6 +406,68 @@ try {
   const made = await value(page, "password");
   check("the generated password fills both new password boxes, and not the user name", made.length >= 12 && (await value(page, "confirm")) === made && (await value(page, "username")) === "", `${made.length} characters`);
   check("the generated password never reached the panel", !(await panelText(generator).catch(() => "")).includes(made));
+
+  // B-8 (9.4b-2): the audit's case. The sign-up with the generated password is sent, its save panel opens and is closed
+  // (the offer waits behind the badge), the badge on the next form is used for a pick: the save is still offered
+  // afterwards, from the toolbar icon, and Save stores the generated password.
+  // (The pick's panel first closes: while a panel is open Chrome refuses to open another, and the offer would wait.)
+  check("B-8: the pick's panel has closed", await panelClosed(generator));
+  await page.type('input[name="username"]', "gina");
+  offer = panels.next();
+  await page.click("button[type=submit]");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  savePanel = await offer;
+  check("B-8: the sign-up with a generated password is offered", (await panelShows(savePanel, /gina on \u2066localhost\u2069/)).includes("gina on \u2066localhost\u2069"));
+  await savePanel.evaluate(() => window.close()).catch(() => {});
+  if (!(await panelClosed(savePanel, 2000))) await savePanel.close().catch(() => {});
+  check("B-8: closed, the offer waits behind the toolbar badge", (await panelClosed(savePanel)) && (await sleep(300), (await toolbarBadge(chrome)) === "1"));
+  await page.goto(`http://localhost:${port}/login`);
+  await sleep(500);
+  const between = await openPicker(page);
+  check("B-8: the badge on the next form opens the pick", (await panelShows(between, /Local site/)).includes("Local site"));
+  await panelClick(between, "Cancel");
+  await panelClosed(between);
+  await sleep(500);
+  check("B-8: after the pick the save still waits behind the badge", (await toolbarBadge(chrome)) === "1" && !vault().some((i) => i.username === "gina"));
+  {
+    // The user's click on the toolbar icon (see 8.3c part 2: `openPopup` from the extension's own tab).
+    await page.bringToFront();
+    const again = panels.next();
+    const asked = await popup.evaluate(() => chrome.action.openPopup().then(() => "ok", (e: Error) => e.message));
+    const shownAgain = await again.catch(() => null);
+    const againText = shownAgain ? await panelShows(shownAgain, /gina on \u2066localhost\u2069/) : `openPopup: ${asked}`;
+    check("B-8: the toolbar icon shows the save offer again", againText.includes("Save this login to LocalPass?") && againText.includes("gina on \u2066localhost\u2069"), againText);
+    if (shownAgain) {
+      await panelClick(shownAgain, "Save");
+      await waitForHost((l) => l.startsWith("VAULT ") && l.includes('"gina"'), 10000).catch(() => "");
+      check("B-8: Save stores the generated password", vault().some((i) => i.username === "gina" && i.password === made));
+      await panelClosed(shownAgain);
+    }
+  }
+
+  // B-9 (9.4b-2): a show-password toggle and a Cancel button are not submissions: nothing typed is offered.
+  await page.goto(`http://localhost:${port}/show-password`);
+  await page.type('input[name="username"]', "hank");
+  await page.type('input[name="password"]', "hank-abandoned");
+  await page.click("#show");
+  check("B-9: the show-password button works (the box shows text)", (await page.$eval("#pw", (el) => (el as HTMLInputElement).type)) === "text");
+  offer = panels.next(4000);
+  offer.catch(() => {});
+  await page.click("#cancel");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  check("B-9: show password and Cancel offer nothing to save", (await offer.then(() => false, () => true)) && (await toolbarBadge(chrome)) === "");
+  // The control: the same page's real Sign in is offered.
+  await page.goto(`http://localhost:${port}/show-password`);
+  await page.type('input[name="username"]', "hank");
+  await page.type('input[name="password"]', "hank-real");
+  await page.click("#show");
+  offer = panels.next();
+  await page.click("button[type=submit]");
+  await page.waitForFunction(() => location.pathname === "/dashboard", { timeout: 8000 });
+  savePanel = await offer;
+  check("B-9: the page's Sign in is offered", (await panelShows(savePanel, /hank on \u2066localhost\u2069/)).includes("hank on \u2066localhost\u2069"));
+  await panelClick(savePanel, "Not now");
+  await panelClosed(savePanel);
   await page.goto(`http://localhost:${port}/login`);
   await sleep(500);
   const loginPicker = await openPicker(page);
@@ -381,7 +481,7 @@ try {
   await sleep(500);
   const otherPanel = await openPicker(other);
   const otherText = await panelShows(otherPanel, /No saved logins/);
-  check("another site sees no saved logins", otherText.includes("No saved logins for 127.0.0.1") && !otherText.includes("alice"), otherText);
+  check("another site sees no saved logins", otherText.includes("No saved logins for \u2066127.0.0.1\u2069") && !otherText.includes("alice"), otherText);
   check("nothing was filled on the other site", (await value(other, "username")) === "");
   await panelClick(otherPanel, "Close");
   await panelClosed(otherPanel);
@@ -420,9 +520,13 @@ try {
       check("and it does not open again", !(await panels.opens(2500)));
       continue;
     }
-    await first.close();
+    // The page closes itself, as Chrome's own closing of a panel reaches it (CDP's close only as a fallback), and the
+    // close is checked on its own: a panel the harness could not close is not reported as a missing reopen.
+    await first.evaluate(() => window.close()).catch(() => {});
+    if (!(await panelClosed(first, 2000))) await first.close().catch(() => {});
+    check("the harness closed the panel's page", await panelClosed(first));
     const again = await next.catch(() => null);
-    check("a panel closed after the Unlock worked opens again by itself", again !== null);
+    check("a panel closed after the Unlock worked opens again by itself", again !== null, again ? "" : `${panels.open()} panel(s) open`);
     if (!again) continue;
     const shownAgain = await panelShows(again, /Local site/);
     const held = await again.evaluate(() => [...document.querySelectorAll("button.row")].every((b) => b.getAttribute("aria-disabled") === "true"));
@@ -478,6 +582,47 @@ try {
       }
       await covered.close();
     }
+  }
+
+  // 7. M-2 (9.4a): a top-level page served with `Content-Security-Policy: sandbox` on the login's own host. Its address
+  // is the host's, its real origin is opaque. Before 9.4a the popup's Fill filled it in Chrome (content script injected,
+  // `self.origin` "null" in its isolated world, `location.origin` the host's). The popup's Fill is what the popup page
+  // sends for the tab in front (`state`, then `fillTab`); the plain login page first, as the control.
+  for (const kind of ["plain", "sandbox", "sandbox allow-scripts allow-forms"] as const) {
+    const boxed = await chrome.newPage();
+    const cdp = await boxed.createCDPSession();
+    const contexts: { id: number; origin: string }[] = [];
+    cdp.on("Runtime.executionContextCreated", (e) => contexts.push({ id: e.context.id, origin: e.context.origin }));
+    await cdp.send("Runtime.enable");
+    await boxed.goto(`http://localhost:${port}/${kind === "plain" ? "login" : kind === "sandbox" ? "sandboxed" : "sandboxed?scripts=1"}`);
+    await sleep(800);
+    await boxed.bringToFront();
+    const script = contexts.find((c) => c.origin === `chrome-extension://${EXTENSION_ID}`);
+    const seen = script
+      ? String((await cdp.send("Runtime.evaluate", { contextId: script.id, returnByValue: true, expression: "JSON.stringify([self.origin, location.origin])" })).result.value)
+      : "no content script";
+    const own = `http://localhost:${port}`;
+    const expected = JSON.stringify([kind === "plain" ? own : "null", own]);
+    check(`${kind}: the content script's self.origin is ${kind === "plain" ? "the page's" : '"null"'} and location.origin the host's`, seen === expected, seen);
+    if (kind !== "plain") {
+      await boxed.focus('input[name="username"]');
+      await sleep(1500);
+      check(`${kind}: no badge in the field`, (await boxed.$("pierce/.badge")) === null);
+    }
+    const asked = await popup.evaluate(async () => {
+      const state = (await chrome.runtime.sendMessage({ kind: "state" })) as { data?: { logins?: { id: string }[]; tab?: { id: number } } };
+      const tab = state.data?.tab;
+      const item = state.data?.logins?.[0];
+      if (!tab || !item) return "no login listed";
+      const reply = (await chrome.runtime.sendMessage({ kind: "fillTab", tabId: tab.id, itemId: item.id, force: false })) as { ok: boolean; code?: string };
+      return reply.ok ? "ok" : reply.code ?? "refused";
+    });
+    await sleep(800);
+    const filled = (await value(boxed, "username")) !== "" || (await value(boxed, "password")) !== "";
+    if (kind === "plain") check("plain: the popup's Fill fills the login page", asked === "ok" && (await value(boxed, "password")) === "alice-secret", asked);
+    else check(`${kind}: the popup's Fill is refused and fills nothing`, asked === "invalid" && !filled, `${asked}, filled=${filled}`);
+    await cdp.detach();
+    await boxed.close();
   }
 } catch (e) {
   console.error(e);

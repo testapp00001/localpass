@@ -18,6 +18,9 @@ pub enum CoreError {
     Totp(String),
     #[error("{0}")]
     Invalid(String),
+    /// The vault's logical clock has reached its limit; no more changes can be ordered.
+    #[error("this vault's change counter is used up; no more changes can be saved")]
+    ClockExhausted,
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

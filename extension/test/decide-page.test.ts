@@ -129,10 +129,25 @@ describe("create a passkey", () => {
     await openPage(CREATE_INFO);
     expect(sent[0]).toEqual({ kind: "decisionInfo", id: "abc" });
     expect(document.getElementById("site")!.textContent).toBe("login.example.com");
-    expect(main().querySelector(".lead")!.textContent).toBe("example.com");
+    expect(main().querySelector(".lead")!.textContent).toBe("\u2066example.com\u2069");
     expect(main().querySelector("img")).toBeNull();
     expect(main().textContent).toContain("<img src=x onerror=alert(1)>");
     expect(buttons().map((b) => b.textContent)).toEqual(["Create passkey", "Use another method", "Cancel"]);
+  });
+
+  test("L-15: a long host keeps its right end, in an isolated left-to-right element of its own, and isolated in sentences", async () => {
+    const long = `accounts.google.com.signin-${"x".repeat(200)}.evil.test`;
+    await openPage({ ...CREATE_INFO, origin: `https://${long}`, host: long, request: { ...CREATE_INFO.request, rpId: "" } });
+    const site = document.getElementById("site")!;
+    const bdi = site.querySelector("bdi")!;
+    expect(site.children).toHaveLength(1);
+    expect(bdi.getAttribute("dir")).toBe("ltr");
+    expect(bdi.textContent!.startsWith("…")).toBe(true);
+    expect(bdi.textContent!.endsWith(".evil.test")).toBe(true);
+    expect([...bdi.textContent!]).toHaveLength(80);
+    const lead = main().querySelector(".lead")!.textContent!;
+    expect(lead.startsWith("\u2066")).toBe(true);
+    expect(lead.endsWith(".evil.test\u2069")).toBe(true);
   });
 
   test("Create sends the answer only; Use another method and Cancel send theirs", async () => {
@@ -161,18 +176,50 @@ describe("sign in with a passkey", () => {
   const GET_INFO = { decision: "passkeyGet", origin: "https://login.example.com", host: "login.example.com", rpId: "example.com" };
   const found = [{ itemId: "k1", rpId: "example.com", rpName: "Example", userName: "alice", userDisplayName: "Alice", credentialId: "c", userHandle: "u", createdMs: 0 }];
 
-  test("none found, or the app is unavailable: the request goes back to the browser at once", async () => {
-    for (const reply of [{ ok: true, data: [] }, { ok: false, code: "appNotRunning", message: "x" }]) {
-      installChrome();
-      sent = [];
-      const chromeApi = (globalThis as unknown as { chrome: { runtime: Json } }).chrome.runtime;
-      chromeApi.connect = () => ({});
-      chromeApi.sendMessage = async (m: Json) => (sent.push(m), m.kind === "decisionInfo" ? { ok: true, data: GET_INFO } : m.kind === "decisionCandidates" ? reply : { ok: true, data: {} });
-      document.body.innerHTML = HTML;
-      happy().setURL("moz-extension://uuid/decide.html?id=abc");
-      await import(`../src/decide/index.ts?page=${copies++}`);
-      await until(() => sent.some((m) => m.kind === "decisionAnswer"));
-      expect(sent.at(-1)).toMatchObject({ answer: { action: "fallback" } });
+  /** Opens the passkey sign-in page with `reply` as the answer to `decisionCandidates`. */
+  async function openGet(reply: Json) {
+    installChrome();
+    sent = [];
+    const chromeApi = (globalThis as unknown as { chrome: { runtime: Json } }).chrome.runtime;
+    chromeApi.connect = () => ({});
+    chromeApi.sendMessage = async (m: Json) => (sent.push(m), m.kind === "decisionInfo" ? { ok: true, data: GET_INFO } : m.kind === "decisionCandidates" ? reply : { ok: true, data: {} });
+    document.body.innerHTML = HTML;
+    happy().setURL("moz-extension://uuid/decide.html?id=abc");
+    await import(`../src/decide/index.ts?page=${copies++}`);
+  }
+  const answersSent = () => sent.filter((m) => m.kind === "decisionAnswer");
+
+  test("the app is unavailable: the request goes back to the browser at once (it says nothing about the vault)", async () => {
+    await openGet({ ok: false, code: "appNotRunning", message: "x" });
+    await until(() => answersSent().length > 0);
+    expect(sent.at(-1)).toMatchObject({ answer: { action: "fallback" } });
+  });
+
+  test("none found (L-14): the panel says so and waits; it never answers by itself", async () => {
+    await openGet({ ok: true, data: [] });
+    await until(() => main().textContent!.includes("LocalPass has no passkey for this sign-in."));
+    expect(main().querySelector(".lead")!.textContent).toBe("\u2066example.com\u2069");
+    expect(buttons().map((b) => b.textContent)).toEqual(["Use another method", "Cancel"]);
+    await sleep(100);
+    expect(answersSent()).toEqual([]);
+  });
+
+  test("none found: only the user's Use another method hands it to the browser; Cancel and Esc cancel as with passkeys", async () => {
+    await openGet({ ok: true, data: [] });
+    await until(() => !!button("Use another method"));
+    button("Use another method").click();
+    await until(() => answersSent().length === 1);
+    expect(answersSent()[0]).toEqual({ kind: "decisionAnswer", id: "abc", answer: { action: "fallback" } });
+    for (const way of ["Cancel", "Esc"] as const) {
+      for (const data of [[], found]) {
+        dropListeners();
+        await openGet({ ok: true, data });
+        await until(() => !!button("Cancel") && main().textContent!.includes(data.length ? "Choose a passkey" : "no passkey"));
+        if (way === "Cancel") button("Cancel").click();
+        else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await until(() => answersSent().length === 1);
+        expect(answersSent()).toEqual([{ kind: "decisionAnswer", id: "abc", answer: { action: "cancel" } }]);
+      }
     }
   });
 
@@ -207,7 +254,7 @@ describe("save a login", () => {
   test("shows who and where, and sends Save, Not now or Never", async () => {
     const info = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" };
     await openPage(info);
-    expect(main().textContent).toContain("alice on a.example");
+    expect(main().textContent).toContain("alice on \u2066a.example\u2069");
     answers.decisionAnswer = () => ({ ok: true, data: { message: "Saved to LocalPass." } });
     button("Save").click();
     await until(() => main().textContent!.includes("Saved to LocalPass."));
@@ -220,22 +267,60 @@ describe("save a login", () => {
   });
 });
 
-describe("save or update (8.2)", () => {
-  test("a new login is offered as a save", async () => {
-    await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: false });
-    expect(main().querySelector(".lead")!.textContent).toBe("Save this login to LocalPass?");
-    expect(button("Save")).toBeDefined();
-    expect(button("Update")).toBeUndefined();
+describe("one save offer; what it did is told after Save (L-14, 9.4b-1)", () => {
+  test("every capture is offered the same way, also one the panel was told is an update (an older background)", async () => {
+    for (const extra of [{}, { update: true }, { update: false }]) {
+      await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", ...extra });
+      expect(main().querySelector(".lead")!.textContent).toBe("Save this login to LocalPass?");
+      expect(button("Save")).toBeDefined();
+      expect(button("Update")).toBeUndefined();
+    }
   });
 
-  test("a changed password is offered as an update, and Update sends the same save answer", async () => {
-    await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: true });
-    expect(main().querySelector(".lead")!.textContent).toBe("Update the saved password in LocalPass?");
-    expect(main().textContent).toContain("alice on a.example");
+  test("after Save the panel shows what the app did: already saved, or the password updated", async () => {
+    for (const message of ["Already saved.", "Password updated in LocalPass."]) {
+      await openPage({ decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" });
+      answers.decisionAnswer = () => ({ ok: true, data: { message } });
+      button("Save").click();
+      await until(() => main().textContent!.includes(message));
+      expect(sent.at(-1)).toMatchObject({ kind: "decisionAnswer", answer: { action: "save" } });
+    }
+  });
+});
+
+describe("a save queue's errors are visible (B-8, 9.4b-2)", () => {
+  const info = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" };
+
+  test("the tab's notices are shown under the offer, as text", async () => {
+    await openPage({ ...info, notices: ["The sign-in as <b>bob</b> on a.example was not kept for saving."] });
+    expect(main().textContent).toContain("The sign-in as <b>bob</b> on a.example was not kept for saving.");
+    expect(main().querySelector("b")).toBeNull();
+    expect(button("Save")).toBeDefined();
+  });
+
+  test("an offer whose capture ran out says so and has no Save", async () => {
+    await openPage({ ...info, expired: true });
+    expect(main().textContent).toContain("This offer to save the login ran out. Nothing was saved.");
     expect(button("Save")).toBeUndefined();
-    button("Update").click();
-    await until(() => sent.some((m) => m.kind === "decisionAnswer"));
-    expect(sent.at(-1)).toMatchObject({ answer: { action: "save" } });
+    expect(button("Close")).toBeDefined();
+  });
+
+  test("Save after it ran out says so instead of closing", async () => {
+    await openPage(info);
+    answers.decisionAnswer = () => ({ ok: false, code: "expired", message: "This offer to save the login ran out. Nothing was saved." });
+    button("Save").click();
+    await until(() => main().textContent!.includes("ran out"));
+    expect(button("Close")).toBeDefined();
+  });
+
+  test("an open offer that runs out is redrawn by the keep-alive", async () => {
+    timing.keepAliveMs = 20;
+    let expired = false;
+    await openPage(info, { decisionInfo: () => ({ ok: true, data: expired ? { ...info, expired: true } : info }) });
+    expect(button("Save")).toBeDefined();
+    expired = true;
+    await until(() => main().textContent!.includes("ran out"));
+    expect(button("Save")).toBeUndefined();
   });
 });
 
@@ -648,7 +733,7 @@ describe("the picker's own rows (8.3b)", () => {
   test("with no saved login, Generate is still offered; without the hint it is not", async () => {
     await openPage(info({ newPassword: true }), { decisionLogins: logins([]) });
     await until(() => rows().length === 1);
-    expect(main().querySelector(".lead")!.textContent).toBe("No saved logins for a.example yet.");
+    expect(main().querySelector(".lead")!.textContent).toBe("No saved logins for \u2066a.example\u2069 yet.");
     expect(rows()).toEqual(["Generate a strong passwordFills the new password boxes"]);
     await openPage(info(), { decisionLogins: logins() });
     await until(() => rows().length === 1);
@@ -660,7 +745,7 @@ describe("the picker's own rows (8.3b)", () => {
     await openPage(info({ passkeys: true }), { decisionLogins: logins(), decisionCandidates: () => ({ ok: true, data: found }) });
     await until(() => rows().length === 2);
     expect(rows()[0]).toContain("Passkey: alice");
-    expect(rows()[0]).toContain("a.example (<b>A</b>)");
+    expect(rows()[0]).toContain("\u2066a.example\u2069 (<b>A</b>)");
     expect(main().querySelector(".row b")).toBeNull();
     main().querySelector<HTMLButtonElement>(".row")!.click();
     await until(() => sent.some((m) => m.kind === "decisionAnswer"));
@@ -708,14 +793,14 @@ describe("what the create panel shows (V13, moved from the in-page dialog)", () 
 
   test("the first line is the verified relying party id; the page's name and the account follow", async () => {
     await openPage(withRequest({ rpName: "PayPal Secure Login", userName: "alice", userDisplayName: "Alice A." }));
-    expect(main().querySelector(".lead")!.textContent).toBe("example.com");
+    expect(main().querySelector(".lead")!.textContent).toBe("\u2066example.com\u2069");
     expect(main().textContent).toContain('The site calls itself "PayPal Secure Login"');
     expect(main().textContent).toContain("Account: alice (Alice A.)");
   });
 
   test("with no rp id the page's own host is shown", async () => {
     await openPage(withRequest({ rpId: "", rpName: "" }));
-    expect(main().querySelector(".lead")!.textContent).toBe("login.example.com");
+    expect(main().querySelector(".lead")!.textContent).toBe("\u2066login.example.com\u2069");
   });
 
   test("long names are shortened and control or direction characters are dropped", async () => {
@@ -730,7 +815,7 @@ describe("what the create panel shows (V13, moved from the in-page dialog)", () 
 
 describe("keys and the hold without dimming (8.3c)", () => {
   const CHOOSE = { decision: "chooseLogin", origin: "https://a.example", host: "a.example", newPassword: true, passkeys: false };
-  const SAVE = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice", update: false };
+  const SAVE = { decision: "saveLogin", origin: "https://a.example", host: "a.example", username: "alice" };
   const twoLogins = () => ({ ok: true, data: { status: "ok", logins: [{ id: "i1", title: "One", username: "alice" }, { id: "i2", title: "Two", username: "bob" }] } });
   const rows = () => [...main().querySelectorAll<HTMLButtonElement>(".row")];
   const answers = () => sent.filter((m) => m.kind === "decisionAnswer");

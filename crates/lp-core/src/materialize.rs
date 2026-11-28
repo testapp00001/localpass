@@ -3,17 +3,23 @@
 //! Every field is a last-writer-wins register ordered by [`Stamp`]. All values
 //! ever written are kept, sorted, so the result is the same in any apply order
 //! and old values double as history (password history, conflict recovery).
+//!
+//! Format 1 (legacy) orders by the op's HLC, format 2 by its Lamport counter (see
+//! [`crate::clock`]); author and seq break ties in both. A vault holds only one of the two.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::hlc::Hlc;
+use crate::clock::OpTime;
+use crate::hlc::{Hlc, MAX_FUTURE_DRIFT_MS};
 use crate::ids::{DeviceId, FolderId, ItemId, OpRef};
-use crate::model::{DataOp, FieldValue, keys};
+use crate::model::{DataOp, FieldValue, RecoveryRecord, RejoinRecord, keys};
 
-/// Total order for LWW: HLC first, then author and seq as tie-breakers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Total order for LWW: the op time's order key (HLC in format 1, Lamport counter in format 2;
+/// never format 2's wall time), then author and seq as tie-breakers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stamp {
-    pub hlc: Hlc,
+    pub time: OpTime,
     pub author: DeviceId,
     pub seq: u64,
 }
@@ -24,6 +30,36 @@ impl Stamp {
             author: self.author,
             seq: self.seq,
         }
+    }
+
+    /// The author's wall time (for display).
+    pub fn wall_ms(&self) -> u64 {
+        self.time.wall_ms()
+    }
+}
+
+impl Ord for Stamp {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The trailing wall time only keeps `Ord` consistent with `Eq`: two stamps that agree on
+        // everything before it name the same op (author and seq are unique per op).
+        (
+            self.time.order_key(),
+            self.author,
+            self.seq,
+            self.time.wall_ms(),
+        )
+            .cmp(&(
+                other.time.order_key(),
+                other.author,
+                other.seq,
+                other.time.wall_ms(),
+            ))
+    }
+}
+
+impl PartialOrd for Stamp {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -130,19 +166,52 @@ pub struct DeviceMetaEntry {
     pub platform: String,
 }
 
+/// A [`DataOp::VaultRecovered`] record and the op that carried it.
+#[derive(Clone, Debug)]
+pub struct RecoveryEntry {
+    pub stamp: Stamp,
+    pub record: RecoveryRecord,
+}
+
+/// A [`DataOp::DeviceRejoined`] record and the op that carried it.
+#[derive(Clone, Debug)]
+pub struct RejoinEntry {
+    pub stamp: Stamp,
+    pub record: RejoinRecord,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VaultState {
     pub items: BTreeMap<ItemId, ItemState>,
     pub folders: BTreeMap<FolderId, FolderEntry>,
     pub devices: BTreeMap<DeviceId, DeviceMetaEntry>,
     pub purged: BTreeMap<ItemId, Stamp>,
+    /// Format 2 ops whose Lamport value is 0 or above [`crate::clock::MAX_LAMPORT`]: never
+    /// applied, on every device alike, and listed here for review.
+    pub out_of_range: BTreeSet<OpRef>,
+    /// Recovery records ([`DataOp::VaultRecovered`], format 2 only), by the op that carried
+    /// them. Kept apart from `devices` and from the roster: a record changes no membership.
+    /// Snapshots do not carry them (a snapshot is content and provenance, see
+    /// `crate::snapshot`).
+    pub recoveries: BTreeMap<OpRef, RecoveryEntry>,
+    /// Rejoin records ([`DataOp::DeviceRejoined`], format 2 only), by the op that carried them.
+    /// Unverified here (the reader checks the signature); display only, never membership.
+    pub rejoins: BTreeMap<OpRef, RejoinEntry>,
 }
 
 impl VaultState {
     /// Applies one op. Idempotent and order-independent.
-    pub fn apply(&mut self, author: DeviceId, seq: u64, op: &DataOp) {
-        let Some(hlc) = op.hlc() else { return };
-        let stamp = Stamp { hlc, author, seq };
+    pub fn apply<T: Copy + Into<OpTime>>(&mut self, author: DeviceId, seq: u64, op: &DataOp<T>) {
+        let Some(time) = op.time().map(Into::into) else {
+            return;
+        };
+        if let OpTime::Logical(l) = time
+            && !l.in_range()
+        {
+            self.out_of_range.insert(OpRef { author, seq });
+            return;
+        }
+        let stamp = Stamp { time, author, seq };
         match op {
             DataOp::ItemSet { item, fields, .. } => {
                 if self.purged.contains_key(item) {
@@ -205,22 +274,67 @@ impl VaultState {
                     );
                 }
             }
+            DataOp::VaultRecovered { recovery, .. } => {
+                // Format 2 only; a legacy op never carries one (the writer refuses it).
+                if matches!(stamp.time, OpTime::Logical(_)) {
+                    self.recoveries.insert(
+                        stamp.op_ref(),
+                        RecoveryEntry {
+                            stamp,
+                            record: recovery.clone(),
+                        },
+                    );
+                }
+            }
+            DataOp::DeviceRejoined { rejoin, .. } => {
+                if matches!(stamp.time, OpTime::Logical(_)) {
+                    self.rejoins.insert(
+                        stamp.op_ref(),
+                        RejoinEntry {
+                            stamp,
+                            record: rejoin.clone(),
+                        },
+                    );
+                }
+            }
             DataOp::Unknown => {}
         }
     }
 
-    /// Highest HLC seen, to seed the local clock after loading.
-    pub fn max_hlc(&self) -> Hlc {
-        let items = self.items.values().map(|i| i.updated.hlc);
-        let folders = self.folders.values().map(|f| f.stamp.hlc);
-        let devices = self.devices.values().map(|d| d.stamp.hlc);
-        let purged = self.purged.values().map(|s| s.hlc);
+    fn stamps(&self) -> impl Iterator<Item = &Stamp> {
+        let items = self.items.values().map(|i| &i.updated);
+        let folders = self.folders.values().map(|f| &f.stamp);
+        let devices = self.devices.values().map(|d| &d.stamp);
+        let recoveries = self.recoveries.values().map(|r| &r.stamp);
+        let rejoins = self.rejoins.values().map(|r| &r.stamp);
         items
             .chain(folders)
             .chain(devices)
-            .chain(purged)
+            .chain(recoveries)
+            .chain(rejoins)
+            .chain(self.purged.values())
+    }
+
+    /// Highest legacy HLC seen, to seed the local clock after loading (format 1).
+    pub fn max_hlc(&self) -> Hlc {
+        self.stamps()
+            .filter_map(|s| match s.time {
+                OpTime::Legacy(h) => Some(h),
+                OpTime::Logical(_) => None,
+            })
             .max()
             .unwrap_or_default()
+    }
+
+    /// Highest Lamport value applied, to seed the local clock after loading (format 2).
+    pub fn max_lamport(&self) -> u64 {
+        self.stamps()
+            .filter_map(|s| match s.time {
+                OpTime::Logical(l) => Some(l.lamport),
+                OpTime::Legacy(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn folder_name(&self, id: &FolderId) -> Option<&str> {
@@ -235,7 +349,52 @@ impl VaultState {
         self.items.clear();
         self.folders.clear();
         self.devices.clear();
+        self.out_of_range.clear();
+        self.recoveries.clear();
+        self.rejoins.clear();
     }
+}
+
+/// A legacy field value whose HLC wall time is far ahead of the reader's clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FutureDated {
+    pub item: ItemId,
+    pub field: String,
+    pub op: OpRef,
+    pub wall_ms: u64,
+    /// Whether this value is the field's current (winning) one under legacy ordering.
+    pub current: bool,
+}
+
+/// For the legacy (format 1) migration reader: every item field value whose HLC wall time is
+/// more than [`MAX_FUTURE_DRIFT_MS`] (24 h) ahead of `now_ms`. Legacy ordering let such a value
+/// win over every later edit (audit B-1); the recovery preview lists them for the user to
+/// review instead of guessing which value was meant. Nothing is changed or dropped. Format 2
+/// stamps are never listed (their wall time does not order anything). Sorted by item, field,
+/// then op.
+pub fn future_dated_entries(state: &VaultState, now_ms: u64) -> Vec<FutureDated> {
+    let limit = now_ms.saturating_add(MAX_FUTURE_DRIFT_MS);
+    let mut out = Vec::new();
+    for (id, item) in &state.items {
+        for (key, entries) in &item.fields {
+            let last = entries.len().saturating_sub(1);
+            for (i, e) in entries.iter().enumerate() {
+                if let OpTime::Legacy(h) = e.stamp.time
+                    && h.wall_ms > limit
+                {
+                    out.push(FutureDated {
+                        item: *id,
+                        field: key.clone(),
+                        op: e.stamp.op_ref(),
+                        wall_ms: h.wall_ms,
+                        current: i == last,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.item, &a.field, a.op).cmp(&(b.item, &b.field, b.op)));
+    out
 }
 
 #[cfg(test)]

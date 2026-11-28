@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { FolderOpen, Globe, Trash2 } from "lucide-react";
-import { api, errorText, type BrowserStatus, type Settings as AppSettings } from "../lib/api";
+import { api, errorText, type BrowserStatus, type PairingWindow, type Settings as AppSettings } from "../lib/api";
 import { timeAgo } from "../lib/format";
+import { listenerProblem, pairingView } from "../lib/broker";
 import { Button, Card, IconButton, Toggle } from "../components/ui";
 import { useToast } from "../components/Toaster";
 
@@ -15,6 +16,8 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
   const toast = useToast();
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pairing, setPairing] = useState<PairingWindow | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   const reload = useCallback(() => {
     api.browserStatus().then(setStatus).catch(() => {});
@@ -23,8 +26,33 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
   useEffect(() => {
     reload();
     window.addEventListener("lp-browser-paired", reload);
-    return () => window.removeEventListener("lp-browser-paired", reload);
+    window.addEventListener("lp-broker-status", reload);
+    return () => {
+      window.removeEventListener("lp-browser-paired", reload);
+      window.removeEventListener("lp-broker-status", reload);
+    };
   }, [reload]);
+
+  // The pairing window (9.3c): its state comes from the app, also when it closes by itself.
+  useEffect(() => {
+    api.brokerPairingStatus().then(setPairing).catch(() => {});
+    const onWindow = (e: Event) => {
+      const next = (e as CustomEvent<PairingWindow>).detail;
+      setPairing(next);
+      // The window closes once a pairing has ended: the new browser is in the list by then.
+      if (!next.open) reload();
+    };
+    window.addEventListener("lp-pairing-window", onWindow);
+    return () => window.removeEventListener("lp-pairing-window", onWindow);
+  }, [reload]);
+
+  const pairingOpen = !!pairing?.open;
+  useEffect(() => {
+    if (!pairingOpen) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [pairingOpen]);
 
   if (!status?.available) return null;
 
@@ -36,6 +64,15 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
   const missing = linux ? status.browsers.filter((b) => b.present && !b.registered).map((b) => b.name) : [];
   const otherCopy = linux ? status.otherCopy : null;
   const found = present.length > 0 ? joinNames(present) : "your browsers";
+  const problem = listenerProblem(status.listener);
+
+  const retry = async () => {
+    try {
+      if (!(await api.brokerRetry())) reload();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   const run = async (action: () => Promise<BrowserStatus>) => {
     setBusy(true);
@@ -45,6 +82,26 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
       toast(errorText(e), "error");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const view = pairingView(pairing, now);
+
+  const openPairing = async () => {
+    try {
+      setNow(Date.now());
+      setPairing(await api.brokerPairingOpen("extension"));
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  const closePairing = async () => {
+    try {
+      await api.brokerPairingClose();
+      setPairing(await api.brokerPairingStatus());
+    } catch (e) {
+      toast(errorText(e), "error");
     }
   };
 
@@ -61,6 +118,19 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
     <section className="space-y-2">
       <h2 className="px-1 text-sm font-semibold text-slate-500 uppercase dark:text-slate-400">Browser extension</h2>
       <Card className="divide-y divide-slate-100 py-1 dark:divide-slate-800">
+        {problem && (
+          <div role="alert" className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-red-700 dark:text-red-400">The browser connection is not running</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{problem.text}</div>
+            </div>
+            {problem.canRetry && (
+              <Button className="shrink-0" onClick={() => void retry()}>
+                Try again
+              </Button>
+            )}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-4 px-4 py-3">
           <div className="min-w-0">
             <div className="text-sm font-medium">1. Let {found} reach LocalPass</div>
@@ -146,8 +216,29 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
           ) : (
             <p className="text-xs text-amber-700 dark:text-amber-400">The extension has not been built yet. Run <code>bun run build</code> in the <code>extension</code> folder.</p>
           )}
-          <p className="text-xs text-slate-500 dark:text-slate-400">Then click the LocalPass icon in the browser and choose Connect. You will confirm the code here.</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Then pair it: choose Pair a browser below, click the LocalPass icon in the browser and choose Pair, and compare the code.</p>
           {linux && <p className="text-xs text-slate-500 dark:text-slate-400">Browsers installed as a Flatpak or Snap cannot reach LocalPass.</p>}
+        </div>
+        <div className="flex items-center justify-between gap-4 px-4 py-3">
+          <div className="min-w-0">
+            <div className="text-sm font-medium">3. Pair a browser</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400" aria-live="polite">
+              {view.state === "waiting" || view.state === "comparing"
+                ? view.text
+                : view.state === "other"
+                  ? "Pairing is open for the Windows passkey provider."
+                  : "Opens pairing for two minutes. Then click the LocalPass icon in the browser and choose Pair."}
+            </div>
+          </div>
+          {view.state === "waiting" || view.state === "comparing" ? (
+            <Button className="shrink-0" onClick={() => void closePairing()}>
+              Cancel
+            </Button>
+          ) : (
+            <Button className="shrink-0" variant="primary" disabled={view.state === "other"} onClick={() => void openPairing()}>
+              Pair a browser
+            </Button>
+          )}
         </div>
         <div className="px-4 py-3">
           <div className="mb-1 text-sm font-medium">Connected browsers</div>

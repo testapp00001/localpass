@@ -83,20 +83,45 @@ try {
 
   // The browser's helper path: relays frames to the broker.
   const helper = startHelper(`chrome-extension://${EXTENSION_ID}/`);
-  helper.send({ type: "hello", v: 1, name: "Chrome extension", kind: "extension" });
-  check("the helper relays the handshake", (await helper.recv())?.type === "unpaired");
-  helper.send({ type: "pair" });
-  check("pairing code comes back", (await helper.recv())?.type === "pairing");
-  check("the browser is paired", (await helper.recv())?.type === "paired");
-  helper.send({ id: 1, op: "status" });
+  // Broker protocol 2 (9.3c): the helper ends the encrypted channel and speaks t-messages on stdio.
+  // The dev host keeps its pairing window open while the vault is unlocked.
+  helper.send({ t: "pair", name: "Chrome extension" });
+  const shown = await helper.recv();
+  check("the pairing code comes back", shown?.t === "pairing" && /^\d{6}$/.test(shown?.code), JSON.stringify(shown));
+  const paired = await helper.recv();
+  check("the browser is paired", paired?.t === "paired" && typeof paired?.clientId === "string" && typeof paired?.secret === "string", paired?.t);
+  helper.send({ t: "req", body: { id: 1, op: "status" } });
   const status = await helper.recv();
-  check("requests work through the helper", status?.id === 1 && status?.result?.status === "unlocked");
+  check("requests work through the helper", status?.t === "res" && status?.body?.id === 1 && status?.body?.result?.status === "unlocked", JSON.stringify(status));
   check("closing the browser's side ends the helper", (await helper.finish()) === 0);
+
+  // A second connection opens with the stored pairing.
+  const again = startHelper(`chrome-extension://${EXTENSION_ID}/`);
+  again.send({ t: "open", clientId: paired.clientId, secret: paired.secret });
+  const ready = await again.recv();
+  check("open with the stored pairing is ready", ready?.t === "ready" && ready?.status === "unlocked", JSON.stringify(ready));
+  again.send({ t: "req", body: { id: 7, op: "status" } });
+  check("requests work after open", (await again.recv())?.body?.id === 7);
+  check("the second helper ends", (await again.finish()) === 0);
+
+  // A wrong secret is refused and never turns into a pairing.
+  const wrong = startHelper(`chrome-extension://${EXTENSION_ID}/`);
+  wrong.send({ t: "open", clientId: paired.clientId, secret: "A".repeat(43) });
+  const refused = await wrong.recv();
+  check("a wrong secret gets authFailed", refused?.t === "error" && refused?.code === "authFailed", JSON.stringify(refused));
+  await wrong.finish();
+
+  // A version 1 extension is told to update.
+  const old = startHelper(`chrome-extension://${EXTENSION_ID}/`);
+  old.send({ type: "hello", v: 1, name: "Chrome extension", kind: "extension" });
+  const update = await old.recv();
+  check("an old extension gets updateRequired", update?.t === "error" && update?.code === "updateRequired", JSON.stringify(update));
+  await old.finish();
 
   // Any other extension is refused.
   const stranger = startHelper("chrome-extension://abcdefghijklmnopabcdefghijklmnop/");
   const refusal = await stranger.recv();
-  check("other extensions are refused", refusal?.type === "hostError" && refusal?.code === "forbidden", JSON.stringify(refusal));
+  check("other extensions are refused", refusal?.t === "error" && refusal?.code === "forbidden", JSON.stringify(refusal));
   check("the refused helper exits with an error", (await stranger.finish()) === 1);
 } catch (e) {
   console.error(e);

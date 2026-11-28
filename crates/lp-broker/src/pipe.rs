@@ -1,7 +1,9 @@
 //! The named pipe the app listens on (on Linux, a Unix socket in the user's runtime folder: see
-//! `unix`). Only the user who runs the app can open it, and remote connections are refused. Clients
-//! prove they know their secret, and the app proves the same back, so a process that grabs the pipe
-//! name first still can't pass itself off as the app.
+//! `unix`). Only the user who runs the app can open it, and remote connections are refused. A paired
+//! client and the app run a Noise handshake keyed with the client's secret (protocol 2,
+//! [`crate::channel`]), so a process that grabs the pipe name first, or relays between the two, can
+//! neither pass itself off as the app nor read or change the requests. The name keeps its `v1` so
+//! that older clients still reach the app and are told to update.
 
 use std::io;
 
@@ -46,17 +48,17 @@ pub fn pipe_name() -> String {
     pipe_name_for(profile_from_env().as_deref())
 }
 
-#[cfg(all(windows, feature = "server"))]
-pub use platform::serve;
 #[cfg(windows)]
 pub use platform::{Stream, connect, connect_profile};
+#[cfg(all(windows, feature = "server"))]
+pub use platform::{serve, serve_until};
 
 #[cfg(target_os = "linux")]
 mod unix;
-#[cfg(all(target_os = "linux", feature = "server"))]
-pub use unix::serve;
 #[cfg(target_os = "linux")]
 pub use unix::{Stream, connect, connect_profile};
+#[cfg(all(target_os = "linux", feature = "server"))]
+pub use unix::{serve, serve_until};
 
 #[cfg(windows)]
 mod platform {
@@ -246,11 +248,22 @@ mod platform {
         /// (for example another process already owns the name).
         pub async fn serve<H: Host>(
             broker: Arc<Broker<H>>,
+            stop: watch::Receiver<bool>,
+        ) -> io::Result<()> {
+            serve_until(broker, stop, Box::new(|| {})).await
+        }
+
+        /// Like [`serve`], and calls `ready` once the pipe exists (see
+        /// [`crate::startup::supervise`]).
+        pub async fn serve_until<H: Host>(
+            broker: Arc<Broker<H>>,
             mut stop: watch::Receiver<bool>,
+            ready: crate::startup::Ready,
         ) -> io::Result<()> {
             let name = crate::pipe::pipe_name();
             let mut security = UserOnly::new()?;
             let mut first = true;
+            let mut ready = Some(ready);
             loop {
                 let mut options = ServerOptions::new();
                 options
@@ -262,6 +275,9 @@ mod platform {
                     options.create_with_security_attributes_raw(&name, security.as_ptr())
                 }?;
                 first = false;
+                if let Some(ready) = ready.take() {
+                    ready();
+                }
                 tokio::select! {
                     connected = server.connect() => {
                         if let Err(e) = connected {
@@ -279,7 +295,7 @@ mod platform {
     }
 
     #[cfg(feature = "server")]
-    pub use listener::serve;
+    pub use listener::{serve, serve_until};
 
     /// Connects to the app's pipe, waiting briefly if it is busy. The pipe is the one
     /// `LOCALPASS_PROFILE` selects (or the default).

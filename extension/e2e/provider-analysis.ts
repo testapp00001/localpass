@@ -55,7 +55,7 @@ export interface ProviderAnalysis {
   /** Every line with an `hr=` other than 0 (shortened). */
   nonZero: string[];
   cancelOps: string[];
-  /** "started <exe> with <method> (pid N)": the provider launched LocalPass. */
+  /** The provider launched LocalPass and logged the launch method and process ID. */
   started?: string;
   starting: boolean;
 }

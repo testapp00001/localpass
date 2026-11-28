@@ -374,7 +374,7 @@ pub async fn from_screen() -> Result<Option<Found>, QrError> {
     .map_err(|e| QrError::Unreadable(e.to_string()))?;
     // The picture may show the secret: never leave it in ~/Pictures.
     if let Err(e) = std::fs::remove_file(&path) {
-        tracing::warn!("could not delete the screenshot {}: {e}", path.display());
+        tracing::warn!(error = %e, "could not delete the screenshot");
     }
     read.map(Some)
 }

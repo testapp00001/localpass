@@ -1,5 +1,5 @@
 //! The library client against the real broker (and against fake servers for what the real one
-//! never does): handshake, proof checks, pairing, errors, timeouts and typed requests.
+//! never does): handshake, server authentication, pairing, errors, timeouts and typed requests.
 
 mod common;
 
@@ -9,12 +9,10 @@ use std::time::Duration;
 use common::*;
 use lp_broker::ClientKind;
 use lp_broker::ClientStore;
+use lp_broker::channel;
 use lp_broker::client::{Client, ClientError, Credentials, Options};
 use lp_broker::framing::{read_message, write_message};
-use lp_broker::protocol::{
-    CLIENT_PROOF_LABEL, ClientMessage, Request, SERVER_PROOF_LABEL, ServerMessage,
-    UserVerification, proof,
-};
+use lp_broker::protocol::{ClientMessage, Request, ServerMessage, UserVerification};
 use lp_core::crypto::sha256;
 use lp_core::passkey::{
     PasskeyAssertRequest, PasskeyAssertion, PasskeyCandidate, PasskeyCreateRequest, PasskeyCreated,
@@ -30,14 +28,16 @@ use zeroize::Zeroizing;
 enum Fake {
     /// Follows the protocol with the right secret.
     Honest,
-    /// Proves it knows a different secret.
-    WrongProof,
+    /// Answers the handshake with a different secret (it is not the app).
+    WrongSecret,
     /// Never answers.
     Silent,
     /// Completes the handshake, then never answers a request.
     SilentAfterReady,
     /// Hangs up on the hello.
     HangUp,
+    /// An older app: answers the hello with protocol version 1's refusal.
+    OldApp,
 }
 
 const SECRET: &[u8] = b"a secret of thirty-two bytes....";
@@ -60,52 +60,52 @@ fn fake_server(behavior: Fake, id: &str) -> DuplexStream {
             name,
             kind,
             client_id,
-        } = hello
-        else {
-            panic!("the client starts with a hello")
-        };
-        assert_eq!(v, 1);
+        } = hello;
+        assert_eq!(v, 2);
         assert_eq!(name, "Windows passkey provider");
         assert_eq!(kind, ClientKind::Provider);
         assert_eq!(client_id.as_deref(), Some(id.as_str()));
         if behavior == Fake::HangUp {
             return;
         }
-        let nonce = [9u8; 32];
-        let challenge = ServerMessage::Challenge {
-            nonce: b64u::encode(&nonce),
-        };
+        let first = read_message(&mut server).await.unwrap().unwrap();
         if behavior == Fake::Silent {
             std::future::pending::<()>().await;
         }
-        write_message(&mut server, &serde_json::to_vec(&challenge).unwrap())
-            .await
-            .unwrap();
-        let auth = read_message(&mut server).await.unwrap().unwrap();
-        let ClientMessage::Auth {
-            client_nonce,
-            proof: client_proof,
-        } = serde_json::from_slice(&auth).unwrap()
-        else {
-            panic!("the client answers with auth")
-        };
-        let client_nonce = b64u::decode(&client_nonce).unwrap();
-        // The client must prove itself with the right label and secret.
-        let expected = proof(CLIENT_PROOF_LABEL, SECRET, &nonce, &client_nonce, &id);
-        assert_eq!(b64u::decode(&client_proof).unwrap(), expected);
-        let key: &[u8] = if behavior == Fake::WrongProof {
+        if behavior == Fake::OldApp {
+            let refusal = json!({"type": "error", "code": "version", "message": "protocol version 2 is not supported"});
+            write_message(&mut server, refusal.to_string().as_bytes())
+                .await
+                .unwrap();
+            return;
+        }
+        let key: &[u8] = if behavior == Fake::WrongSecret {
             b"not the secret"
         } else {
             SECRET
         };
+        let mut hs = channel::psk_handshake(false, ClientKind::Provider, &id, key).unwrap();
+        if channel::read_handshake_frame(&mut hs, &first).is_err() {
+            // An impostor that cannot read the first message answers with a made-up one.
+            let mut other = channel::psk_handshake(false, ClientKind::Provider, &id, key).unwrap();
+            let mut client_side =
+                channel::psk_handshake(true, ClientKind::Provider, &id, key).unwrap();
+            let own = channel::handshake_frame(&mut client_side).unwrap();
+            channel::read_handshake_frame(&mut other, &own).unwrap();
+            let reply = channel::handshake_frame(&mut other).unwrap();
+            write_message(&mut server, &reply).await.unwrap();
+            std::future::pending::<()>().await;
+        }
+        let reply = channel::handshake_frame(&mut hs).unwrap();
+        write_message(&mut server, &reply).await.unwrap();
+        let (sealer, _opener) = channel::split(hs).unwrap();
         let ready = ServerMessage::Ready {
             status: VaultStatus::Locked,
-            server_proof: b64u::encode(&proof(SERVER_PROOF_LABEL, key, &nonce, &client_nonce, &id)),
             app_version: "9.9.9".into(),
         };
-        write_message(&mut server, &serde_json::to_vec(&ready).unwrap())
-            .await
-            .unwrap();
+        for frame in sealer.seal(&serde_json::to_vec(&ready).unwrap()).unwrap() {
+            write_message(&mut server, &frame).await.unwrap();
+        }
         if behavior == Fake::SilentAfterReady {
             // Hold the connection open and ignore the requests.
             while let Ok(Some(_)) = read_message(&mut server).await {}
@@ -139,9 +139,10 @@ async fn an_unpaired_client_pairs_once_and_then_reconnects() {
     let s = setup(false, false);
     let options = provider_options();
 
-    // Never paired: the app doesn't know the id.
+    // Never paired: the app doesn't know the id. It is not offered pairing either.
     let stranger = Client::connect(connect_stream(&s), &options, &creds("made-up-id")).await;
     assert!(matches!(stranger, Err(ClientError::Unpaired)));
+    assert!(s.host.prompts.lock().unwrap().is_empty());
 
     // Pairing shows the same code the user is asked to confirm, and the stored kind is ours.
     let (first, paired) = pair(&s, ClientKind::Provider).await;
@@ -176,6 +177,7 @@ async fn an_unpaired_client_pairs_once_and_then_reconnects() {
 async fn a_denied_pairing_is_reported_and_stores_nothing() {
     let s = setup(false, false);
     s.host.approve.store(false, Ordering::SeqCst);
+    open_window(&s);
     let mut shown = None;
     let outcome = Client::pair(connect_stream(&s), &provider_options(), |code| {
         shown = Some(code.to_string())
@@ -189,6 +191,7 @@ async fn a_denied_pairing_is_reported_and_stores_nothing() {
 #[tokio::test]
 async fn a_second_pairing_while_one_waits_is_busy() {
     let s = setup(true, false);
+    open_window(&s);
     let first = tokio::spawn({
         let stream = connect_stream(&s);
         async move { Client::pair(stream, &provider_options(), |_| {}).await }
@@ -216,7 +219,7 @@ async fn a_server_that_cannot_prove_the_secret_is_rejected() {
     assert_eq!(good.app_version(), "9.9.9");
 
     let impostor = Client::connect(
-        fake_server(Fake::WrongProof, "id-2"),
+        fake_server(Fake::WrongSecret, "id-2"),
         &options,
         &creds("id-2"),
     )
@@ -224,6 +227,13 @@ async fn a_server_that_cannot_prove_the_secret_is_rejected() {
     assert!(
         matches!(impostor, Err(ClientError::ServerProofMismatch)),
         "{impostor:?}"
+    );
+
+    // An app from before protocol 2 says so: the client reports it instead of falling back.
+    let old = Client::connect(fake_server(Fake::OldApp, "id-6"), &options, &creds("id-6")).await;
+    assert!(
+        matches!(&old, Err(ClientError::Remote { code, .. }) if code == "version"),
+        "{old:?}"
     );
 }
 
@@ -235,7 +245,7 @@ async fn silence_and_hang_ups_are_errors_not_hangs() {
 
     let silent = Client::connect(fake_server(Fake::Silent, "id-3"), &options, &creds("id-3")).await;
     assert!(
-        matches!(silent, Err(ClientError::Timeout("challenge"))),
+        matches!(silent, Err(ClientError::Timeout("handshake"))),
         "{silent:?}"
     );
 

@@ -128,11 +128,11 @@ fn an_encrypted_backup_restores_passkeys_that_still_sign() {
     signs_in_as(&b, "example.com", &public);
 }
 
-/// The sealed backup's own JSON, to look inside it.
+/// The JSON a version 1 backup (0.3.0 and earlier) carried: the Bitwarden-compatible export of the
+/// live items, passkeys as custom fields. A legacy backup must authenticate before they are read.
 fn backup_json(e: &Engine) -> serde_json::Value {
-    let blob = e.export_backup("backup password").unwrap();
-    let plain = lp_engine::backup::open(&blob, "backup password").unwrap();
-    serde_json::from_slice(&plain).unwrap()
+    let items = e.export_items(true).unwrap();
+    serde_json::from_str(&lp_import::bitwarden::to_json(&items)).unwrap()
 }
 
 #[test]
@@ -177,8 +177,10 @@ fn private_key_of(json: &serde_json::Value, rp_id: &str) -> String {
         .expect("the passkey is in the backup")
 }
 
+/// Since Phase 9.2 a backup keeps the trash (a version 1 backup left trashed items out): the trashed
+/// passkey comes back in the trash, not as a usable credential.
 #[test]
-fn a_trashed_passkey_stays_out_of_the_backup() {
+fn a_trashed_passkey_comes_back_in_the_trash() {
     let (_dir, a, created) = vault_with_passkeys();
     let public = PasskeyPublic::from_cose(&created.public_key).unwrap();
     let second = create(&a, "other.example", "bob", b"handle-2");
@@ -187,6 +189,7 @@ fn a_trashed_passkey_stays_out_of_the_backup() {
         .unwrap();
     assert_eq!(trash[0].credential_id, second.credential_id);
     a.trash_item(&trash[0].item_id).unwrap();
+    let trash_id = trash[0].item_id.clone();
 
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
@@ -194,12 +197,20 @@ fn a_trashed_passkey_stays_out_of_the_backup() {
     let report = b
         .import_file(&blob, Some("backup password"), None, true)
         .unwrap();
-    assert_eq!(report.imported, 2, "{report:?}");
+    assert_eq!(report.imported, 3, "{report:?}");
     assert_eq!(
         b.passkey_list_all().unwrap().len(),
         1,
-        "the trashed passkey is not exported"
+        "the trashed passkey is not offered"
     );
+    let trash = b
+        .list_items(&ItemQuery {
+            trash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, trash_id);
     signs_in_as(&b, "example.com", &public);
 }
 
@@ -217,8 +228,14 @@ fn a_damaged_passkey_in_a_file_is_skipped_with_a_warning_not_turned_into_a_login
     }
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
+    let encrypted = lp_engine::backup::seal(
+        &value.to_string(),
+        "backup password",
+        KdfParams::insecure_for_tests(),
+    )
+    .unwrap();
     let report = b
-        .import_file(value.to_string().as_bytes(), None, None, true)
+        .import_file(&encrypted, Some("backup password"), None, true)
         .unwrap();
     assert_eq!(report.imported, 1, "only the shop login: {report:?}");
     assert!(
@@ -233,6 +250,22 @@ fn a_damaged_passkey_in_a_file_is_skipped_with_a_warning_not_turned_into_a_login
             .iter()
             .all(|i| i.title != "Example"),
         "no stub login named for the site"
+    );
+}
+
+#[test]
+fn plain_json_cannot_restore_reserved_passkeys() {
+    let (_dir, a, _created) = vault_with_passkeys();
+    let encoded = backup_json(&a).to_string();
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = unlocked(dir_b.path());
+    let report = b.import_file(encoded.as_bytes(), None, None, true).unwrap();
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert!(report.warnings.iter().any(|w| w.contains("passkey")));
+    assert!(b.passkey_list_all().unwrap().is_empty());
+    assert_eq!(
+        b.list_items(&ItemQuery::default()).unwrap()[0].title,
+        "Shop"
     );
 }
 

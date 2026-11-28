@@ -8,7 +8,10 @@
 //!   another user, a client refuses a server that another user runs (phase 5.3, RB-5/RC-1);
 //! * a second app on the same name is refused, and a socket a crashed app left behind is replaced.
 //!
-//! A process of this same user is the known same-user case: the secret handshake covers it once paired.
+//! A process of this same user is the known same-user case: once a client is paired, the Noise handshake of
+//! protocol 2 keyed with its secret covers it (a process in the middle can neither finish the handshake nor
+//! read or change what follows); pairing itself is only heard while the user has the app's pairing window
+//! open, and its code comes from the pairing handshake.
 
 use std::ffi::OsStr;
 use std::io;
@@ -200,11 +203,22 @@ mod listener {
     /// (for example another app is already listening).
     pub async fn serve<H: Host>(
         broker: Arc<Broker<H>>,
+        stop: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        serve_until(broker, stop, Box::new(|| {})).await
+    }
+
+    /// Like [`serve`], and calls `ready` once the socket listens (see
+    /// [`crate::startup::supervise`]).
+    pub async fn serve_until<H: Host>(
+        broker: Arc<Broker<H>>,
         mut stop: watch::Receiver<bool>,
+        ready: crate::startup::Ready,
     ) -> io::Result<()> {
         let path = socket_path(super::profile_from_env().as_deref())?;
         let listener = bind_private(&path).await?;
         let _cleanup = RemoveOnDrop(path);
+        ready();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -228,7 +242,7 @@ mod listener {
 }
 
 #[cfg(feature = "server")]
-pub use listener::serve;
+pub use listener::{serve, serve_until};
 
 #[cfg(test)]
 mod tests {

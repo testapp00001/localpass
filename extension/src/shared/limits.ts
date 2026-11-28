@@ -56,10 +56,54 @@ const INVISIBLE = new RegExp(
 /**
  * Text from a page, made safe to show: control characters and the invisible characters that
  * reorder or hide text are dropped, runs of white space collapse, and it is cut to `max`
- * characters. It is only ever shown as text (never as HTML).
+ * characters (keeping the beginning: for names; a host keeps its end, `displayHost`). It is only
+ * ever shown as text (never as HTML).
  */
 export function displayText(text: string, max = 80): string {
-  const clean = text.replace(CONTROL, " ").replace(INVISIBLE, "").replace(/\s+/g, " ").trim();
-  const chars = [...clean];
-  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
+  const chars = [...clean(text)];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
+}
+
+/** Left-to-right isolate and pop directional isolate: LocalPass's own marks around a host inside a sentence. */
+export const LRI = "\u2066";
+export const PDI = "\u2069";
+
+function clean(text: string, keepIsolates = false): string {
+  return text
+    .replace(CONTROL, " ")
+    .replace(INVISIBLE, (c) => (keepIsolates && (c === LRI || c === PDI) ? c : ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * A host name or relying party id, made safe to show like `displayText`, but a long one loses its beginning, not its
+ * end (L-15): the registrable domain is at the right, and `accounts.example.com.aaaa…evil.test` must not show as
+ * `accounts.example.com.aaaa…`. Cut by code points, so a surrogate pair is never split. The same rule as Android's
+ * `ShownText.site`. Shown in an element of its own: put it in `hostNode`; inside a sentence: `isolatedHost`.
+ */
+export function displayHost(host: string, max = 80): string {
+  const chars = [...clean(host)];
+  return chars.length > max ? `…${chars.slice(chars.length - (max - 1)).join("")}` : chars.join("");
+}
+
+/**
+ * `displayHost` between LocalPass's own left-to-right isolate marks, for a host inside a sentence: a right-to-left
+ * label in it cannot reorder the words around it, and the words cannot reorder it. (The page cannot add such marks:
+ * `displayHost` and `displayText` drop every one the text brings.)
+ */
+export function isolatedHost(host: string, max = 80): string {
+  return `${LRI}${displayHost(host, max)}${PDI}`;
+}
+
+/**
+ * A notice the background composed (with `displayText` and `isolatedHost`), shown again: cleaned and cut like
+ * `displayText`, except that it keeps the isolate marks around its host, and closes one that the cut left open.
+ */
+export function displayNotice(text: string, max = 300): string {
+  const chars = [...clean(text, true)];
+  if (chars.length <= max) return chars.join("");
+  const cut = chars.slice(0, max - 1);
+  const open = cut.filter((c) => c === LRI).length - cut.filter((c) => c === PDI).length;
+  return `${cut.join("")}${PDI.repeat(Math.max(0, open))}…`;
 }

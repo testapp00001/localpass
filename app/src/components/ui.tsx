@@ -255,11 +255,16 @@ function openModal(entry: OpenModal): () => void {
   };
 }
 
-export function Modal({ open, onClose, title, children, footer, wide = false }: { open: boolean; onClose: () => void; title: string; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+/**
+ * `locked` keeps the dialog open while something that must not be interrupted runs (a vault
+ * replacement): Esc, a click outside and the close button do nothing, and the close button is disabled.
+ */
+export function Modal({ open, onClose, title, children, footer, wide = false, locked = false }: { open: boolean; onClose: () => void; title: string; children: ReactNode; footer?: ReactNode; wide?: boolean; locked?: boolean }) {
   const closeRef = useRef(onClose);
   const boxRef = useRef<HTMLDivElement>(null);
+  const requestClose = locked ? () => {} : onClose;
   useEffect(() => {
-    closeRef.current = onClose;
+    closeRef.current = requestClose;
   });
   useEffect(() => {
     if (!open) return;
@@ -267,7 +272,7 @@ export function Modal({ open, onClose, title, children, footer, wide = false }: 
   }, [open]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center bg-slate-950/50 p-0 backdrop-blur-sm sm:items-center sm:p-4" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-40 flex items-end justify-center bg-slate-950/50 p-0 backdrop-blur-sm sm:items-center sm:p-4" onMouseDown={requestClose}>
       <div
         ref={boxRef}
         role="dialog"
@@ -278,7 +283,7 @@ export function Modal({ open, onClose, title, children, footer, wide = false }: 
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3 dark:border-slate-800">
           <h2 className="text-base font-semibold">{title}</h2>
-          <IconButton label="Close" onClick={onClose}>
+          <IconButton label="Close" onClick={requestClose} disabled={locked}>
             <X className="size-4" />
           </IconButton>
         </div>
@@ -306,4 +311,35 @@ export function EmptyState({ icon, title, children }: { icon: ReactNode; title: 
 export function ErrorText({ children }: { children: ReactNode }) {
   if (!children) return null;
   return <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">{children}</p>;
+}
+
+/**
+ * Shown while the vault's format is not this version's (Phase 9.1): not dismissable, because the
+ * state lasts until the vault is upgraded (older format) or a newer LocalPass is installed.
+ * With `onUpgrade` (the unlocked app) an older vault gets an upgrade button; without it (the
+ * unlock screen) the notice says that unlocking comes first.
+ */
+export function FormatNotice({ migrationRequired, unsupportedFormat, onUpgrade }: { migrationRequired: boolean; unsupportedFormat: boolean; onUpgrade?: () => void }) {
+  if (!migrationRequired && !unsupportedFormat) return null;
+  const box = "rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/60 dark:text-amber-200";
+  if (unsupportedFormat) {
+    return (
+      <p role="status" className={box}>
+        This vault was made by a newer version of LocalPass. Install that version to open it.
+      </p>
+    );
+  }
+  return (
+    <div role="status" className={`${box} flex flex-wrap items-center gap-x-3 gap-y-2`}>
+      <p className="min-w-0 flex-1">
+        This vault needs an upgrade. Until then it is read-only and sync is off; copying, filling, exporting and backups still work.
+        {!onUpgrade && " Unlock to upgrade it."}
+      </p>
+      {onUpgrade && (
+        <Button variant="secondary" onClick={onUpgrade}>
+          Upgrade this vault…
+        </Button>
+      )}
+    </div>
+  );
 }

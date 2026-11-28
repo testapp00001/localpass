@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writ
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { testProfile } from "../test-profile";
 
 const root = resolve(import.meta.dir, "../../..");
 export const extensionDir = resolve(import.meta.dir, "../../dist-firefox-e2e");
@@ -86,7 +87,7 @@ export class FirefoxHarness {
    * keeps the real runtime folder and display, and finds the app's own executable as the native-messaging helper.
    */
   constructor(private readonly assisted?: { appExe: string; profile: string }) {
-    this.profile = assisted?.profile ?? `e2e${process.pid}`;
+    this.profile = testProfile(assisted?.profile ?? `e2e${process.pid}`);
   }
   /** Events from BiDi, newest last (browsingContext.contextCreated / contextDestroyed). */
   readonly events: { method: string; params: any }[] = [];
@@ -354,9 +355,13 @@ export class FirefoxHarness {
     }
   }
 
-  /** What a decision window shows now (header site, then the main text, rows and buttons separated by " | "). */
+  /**
+   * What a decision window shows now (header site, then the main text, rows and buttons separated by " | "), without
+   * the isolate marks LocalPass puts around a host inside a sentence (U+2066 ... U+2069; L-15, 9.4c).
+   */
   async windowText(ctx: string): Promise<string> {
-    return this.ev<string>(ctx, `(document.getElementById('site')?.textContent ?? '') + ' | ' + [...document.querySelectorAll('#main p, #main button')].map((e) => e.textContent).join(' | ')`);
+    const text = await this.ev<string>(ctx, `(document.getElementById('site')?.textContent ?? '') + ' | ' + [...document.querySelectorAll('#main p, #main button')].map((e) => e.textContent).join(' | ')`);
+    return text.replace(/[\u2066\u2069]/g, "");
   }
 
   async waitWindowText(ctx: string, pattern: RegExp, timeoutMs = 10000): Promise<string> {

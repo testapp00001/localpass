@@ -5,6 +5,7 @@
 //! rotate every hour. Members can recognise them; outsiders can't link the
 //! same device across home and work networks.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
@@ -20,6 +21,9 @@ use crate::{Result, SyncError};
 pub const SYNC_SERVICE: &str = "_localpass._tcp.local.";
 pub const PAIR_SERVICE: &str = "_localpass-pair._tcp.local.";
 const EPOCH_MS: u64 = 60 * 60 * 1000;
+const MAX_DISCOVERY_EVENTS: usize = 32;
+const MAX_FULLNAME_BYTES: usize = 255;
+const MAX_DISCOVERY_ADDRS: usize = 8;
 
 pub fn epoch_of(now_ms: u64) -> u64 {
     now_ms / EPOCH_MS
@@ -119,45 +123,42 @@ impl Discovery {
     }
 
     /// Streams resolved services of `service` type. Only local addresses are kept.
-    pub fn browse(&self, service: &str) -> Result<mpsc::UnboundedReceiver<DiscoveryEvent>> {
+    pub fn browse(&self, service: &str) -> Result<mpsc::Receiver<DiscoveryEvent>> {
         let rx = self.daemon.browse(service).map_err(mdns_err)?;
-        let (tx, out) = mpsc::unbounded_channel();
+        let (tx, out) = mpsc::channel(MAX_DISCOVERY_EVENTS);
         std::thread::Builder::new()
             .name("lp-mdns-browse".into())
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
                     let mapped = match ev {
-                        ServiceEvent::ServiceResolved(info) => {
+                        ServiceEvent::ServiceResolved(info)
+                            if valid_fullname(info.get_fullname()) && info.get_port() != 0 =>
+                        {
                             let port = info.get_port();
-                            let mut addrs: Vec<SocketAddr> = info
-                                .get_addresses()
-                                .iter()
-                                .map(|ip| ip.to_ip_addr())
-                                .filter(|ip| {
-                                    is_local_ip(ip) && !ip.is_loopback() && !is_v6_link_local(ip)
-                                })
-                                .map(|ip| SocketAddr::new(ip, port))
-                                .collect();
-                            addrs.sort_by_key(|a| (a.is_ipv6(), *a));
+                            let addrs = discovery_addrs(
+                                info.get_addresses().iter().map(|ip| ip.to_ip_addr()),
+                                port,
+                            );
+                            if addrs.is_empty() {
+                                continue;
+                            }
                             DiscoveryEvent::Found(Found {
                                 fullname: info.get_fullname().to_string(),
                                 addrs,
-                                vault_tag: info
-                                    .txt_properties
-                                    .get_property_val_str("vt")
-                                    .map(str::to_string),
-                                device_tag: info
-                                    .txt_properties
-                                    .get_property_val_str("dt")
-                                    .map(str::to_string),
+                                vault_tag: discovery_tag(
+                                    info.txt_properties.get_property_val_str("vt"),
+                                ),
+                                device_tag: discovery_tag(
+                                    info.txt_properties.get_property_val_str("dt"),
+                                ),
                             })
                         }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                        ServiceEvent::ServiceRemoved(_, fullname) if valid_fullname(&fullname) => {
                             DiscoveryEvent::Removed(fullname)
                         }
                         _ => continue,
                     };
-                    if tx.send(mapped).is_err() {
+                    if tx.blocking_send(mapped).is_err() {
                         break;
                     }
                 }
@@ -177,6 +178,26 @@ impl Drop for Discovery {
     }
 }
 
+fn valid_fullname(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_FULLNAME_BYTES
+}
+
+fn discovery_tag(tag: Option<&str>) -> Option<String> {
+    tag.filter(|tag| tag.len() == 16 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(str::to_string)
+}
+
+fn discovery_addrs(ips: impl Iterator<Item = IpAddr>, port: u16) -> Vec<SocketAddr> {
+    let mut addrs = BTreeSet::new();
+    for ip in ips.filter(|ip| is_local_ip(ip) && !ip.is_loopback() && !is_v6_link_local(ip)) {
+        addrs.insert(SocketAddr::new(ip, port));
+        if addrs.len() > MAX_DISCOVERY_ADDRS {
+            addrs.pop_last();
+        }
+    }
+    addrs.into_iter().collect()
+}
+
 fn is_v6_link_local(ip: &IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
 }
@@ -184,6 +205,23 @@ fn is_v6_link_local(ip: &IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_addresses_are_local_unique_and_bounded() {
+        let extra = ["127.0.0.1", "fe80::1", "8.8.8.8", "fd00::1", "192.168.1.1"];
+        let ips = extra
+            .into_iter()
+            .map(|ip| ip.parse().unwrap())
+            .chain((1..20).map(|last| IpAddr::from([192, 168, 1, last])));
+        let expected: Vec<_> = (1..=MAX_DISCOVERY_ADDRS)
+            .map(|last| SocketAddr::from(([192, 168, 1, last as u8], 47821)))
+            .collect();
+        assert_eq!(discovery_addrs(ips, 47821), expected);
+        assert!(valid_fullname(&"a".repeat(MAX_FULLNAME_BYTES)));
+        assert!(!valid_fullname(&"a".repeat(MAX_FULLNAME_BYTES + 1)));
+        assert!(discovery_tag(Some("0123456789abcdef")).is_some());
+        assert!(discovery_tag(Some("000000000000000g")).is_none());
+    }
 
     #[test]
     fn tags_rotate_and_differ_per_device() {

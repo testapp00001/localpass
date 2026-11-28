@@ -8,6 +8,7 @@
 import type { DecisionRequest, PasskeyAssertion, PasskeyCreateInput, PasskeyCreated, PasskeyGetParams } from "../shared/messages";
 import { BrokerError } from "../shared/protocol";
 import { ask, askDecision } from "./ask";
+import { opaqueOrigin } from "./origin";
 import { type GetInput, checkCreate, checkGet } from "./validate";
 
 /** Set by `bun run build --firefox`. */
@@ -152,6 +153,8 @@ export function installPasskeyBridge() {
     const data = event.data as PageRequest | undefined;
     if (!data || data.__lp !== "req" || typeof data.id !== "string" || data.id.length > 128) return;
     const id = data.id;
+    // A sandboxed document (opaque origin, whatever its address) is left to the browser, which refuses it (M-2).
+    if ((data.op === "create" || data.op === "get") && opaqueOrigin()) return post(id, { fallback: true });
     // Anything over a limit or of the wrong shape goes back to the browser's own flow.
     if (data.op === "create") {
       const input = checkCreate(data.payload, location.hostname);

@@ -18,7 +18,7 @@ import { adb, find, key, labels, screen, scrollTo, shell, sleep, tap, tapNode, t
 import { MASTER_PASSWORD, PACKAGE, connectToApp } from "./android";
 
 const CHROME = "com.android.chrome";
-const AUTOFILL = `${PACKAGE}/${PACKAGE}.LpAutofillService`;
+const AUTOFILL = `${PACKAGE}/app.localpass.LpAutofillService`;
 const APK = resolve(import.meta.dir, "../../app/src-tauri/gen/android/app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk");
 const HOST = "127.0.0.1";
 const run = Date.now().toString(36);
@@ -62,7 +62,7 @@ try {
   adb("reverse", `tcp:${port}`, `tcp:${port}`);
   shell("am", "force-stop", CHROME);
   shell("input", "keyevent", "KEYCODE_HOME");
-  shell("am", "start", "-W", "-n", `${PACKAGE}/.MainActivity`);
+  shell("am", "start", "-W", "-n", `${PACKAGE}/app.localpass.MainActivity`);
   await sleep(8000);
   const wait = find(/^Wait$/);
   if (wait) tapNode(wait);
@@ -70,7 +70,7 @@ try {
   await app.invoke("app_info");
   await sleep(5000);
   inApp = async <T,>(call: () => Promise<T>): Promise<T> => {
-    shell("am", "start", "-n", `${PACKAGE}/.MainActivity`);
+    shell("am", "start", "-n", `${PACKAGE}/app.localpass.MainActivity`);
     await sleep(700);
     return call();
   };
@@ -92,6 +92,15 @@ try {
     await enabling;
   }
   check("fingerprint unlock is on", await quick());
+  // The app's unlock screen starts its own fingerprint prompt when it first shows a locked vault;
+  // the unlock above went past it, and Android does not always close it when Chrome comes to the
+  // front (seen after a fresh install), so it would cover Chrome's menu. Close it here.
+  await inApp(async () => {
+    if (find(/^Unlock LocalPass$/) && find(/^Use master password$/)) {
+      key("KEYCODE_BACK");
+      await sleep(1000);
+    }
+  });
   const fingerprint = async (prompt: string) => {
     await waitFor(prompt, 20000);
     await sleep(1200);
@@ -106,9 +115,16 @@ try {
       const found: Saved[] = [];
       for (const item of all) {
         if (item.kind !== "login") continue;
-        const v = (await app!.invoke("get_item", { id: item.id })) as any;
+        const v = (await app!.invoke("get_item", { id: item.id })) as Omit<Saved, "password" | "history"> & {
+          hasPassword: boolean;
+          passwordHistory: { op: string }[];
+        };
         if (v.username === name) {
-          found.push({ id: v.id, title: v.title, username: v.username, password: v.password, urls: v.urls, updatedMs: v.updatedMs, history: (v.passwordHistory ?? []).map((h: any) => h.value) });
+          const reveal = (secret: { kind: "password" } | { kind: "passwordHistory"; op: string }) =>
+            app!.invoke("reveal_item_secret", { id: item.id, secret }) as Promise<string>;
+          const password = v.hasPassword ? await reveal({ kind: "password" }) : "";
+          const history = await Promise.all(v.passwordHistory.map(({ op }) => reveal({ kind: "passwordHistory", op })));
+          found.push({ id: v.id, title: v.title, username: v.username, password, urls: v.urls, updatedMs: v.updatedMs, history });
         }
       }
       return found;

@@ -29,6 +29,9 @@ pub struct DeviceInfo {
     pub last_error: Option<String>,
     pub online: bool,
     pub addrs: Vec<String>,
+    /// Whether `Engine::revoke` can remove it: another active device in a legacy vault. A
+    /// format 2 vault removes devices by replacement (not available yet), so this is `false`.
+    pub removable: bool,
 }
 
 pub(crate) fn status_name(s: DeviceStatus) -> &'static str {

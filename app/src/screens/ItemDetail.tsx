@@ -1,8 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowLeft, Copy, ExternalLink, Eye, EyeOff, Fingerprint, History, Pencil, RotateCcw, Star, Trash2 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type ItemView } from "../lib/api";
+import { api, errorText, type ItemDetail as Detail, type ItemSecret } from "../lib/api";
 import { formatDate, openableUrl, timeAgo } from "../lib/format";
 import { Badge, Button, IconButton, Spinner } from "../components/ui";
 import { TotpCode } from "../components/TotpCode";
@@ -29,35 +29,88 @@ function Row({ label, children, actions }: { label: string; children: ReactNode;
   );
 }
 
+const masked = <span className="secret text-slate-400">••••••••••••</span>;
+
+function RevealValue({ id, secret, label, children }: {
+  id: string;
+  secret: ItemSecret;
+  label: string;
+  children: (value: string | null, button: ReactNode) => ReactNode;
+}) {
+  const toast = useToast();
+  const request = useRef<AbortController | null>(null);
+  const [value, setValue] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  useEffect(() => () => request.current?.abort(), []);
+
+  const toggle = async () => {
+    if (value !== null || request.current) {
+      request.current?.abort();
+      request.current = null;
+      setPending(false);
+      setValue(null);
+      return;
+    }
+    const active = new AbortController();
+    request.current = active;
+    setPending(true);
+    try {
+      const revealed = await api.revealItemSecret(id, secret);
+      if (!active.signal.aborted) setValue(revealed);
+    } catch (e) {
+      if (!active.signal.aborted) toast(errorText(e), "error");
+    } finally {
+      if (!active.signal.aborted) {
+        request.current = null;
+        setPending(false);
+      }
+    }
+  };
+
+  const open = value !== null || pending;
+  return children(value, (
+    <IconButton label={`${open ? "Hide" : "Show"} ${label}`} onClick={toggle}>
+      {open ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+    </IconButton>
+  ));
+}
+
 export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit: () => void; onBack: () => void; onGone: () => void }) {
   const toast = useToast();
-  const [item, setItem] = useState<ItemView | null>(null);
-  const [shown, setShown] = useState<Record<string, boolean>>({});
+  const [item, setItem] = useState<Detail | null>(null);
+  const [revision, setRevision] = useState(0);
   const [showHistory, setShowHistory] = useState(false);
+  const [showCode, setShowCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Trash, restore or delete is running: their buttons are busy (no second press).
   const [acting, setActing] = useState(false);
+  const latestLoad = useRef(0);
 
-  const load = () =>
-    api
-      .getItem(id)
-      .then((v) => (setItem(v), setError(null)))
-      .catch((e) => setError(errorText(e)));
-
-  useEffect(() => {
-    setShown({});
-    setShowHistory(false);
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  const load = useCallback(async () => {
+    const request = ++latestLoad.current;
+    setRevision(request);
+    setShowCode(false);
+    try {
+      const detail = await api.getItem(id);
+      if (request !== latestLoad.current) return;
+      // Any reveal started from the previous metadata is also discarded on arrival.
+      setRevision(++latestLoad.current);
+      setShowCode(false);
+      setItem(detail);
+      setError(null);
+    } catch (e) {
+      if (request === latestLoad.current) setError(errorText(e));
+    }
   }, [id]);
 
-  // Reload when sync brings changes.
   useEffect(() => {
-    const onChange = () => load();
-    window.addEventListener("lp-vault-changed", onChange);
-    return () => window.removeEventListener("lp-vault-changed", onChange);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+    void load();
+    window.addEventListener("lp-vault-changed", load);
+    return () => {
+      latestLoad.current++;
+      window.removeEventListener("lp-vault-changed", load);
+    };
+  }, [load]);
 
   if (error) return <p className="p-6 text-sm text-rose-600">{error}</p>;
   if (!item) return <Spinner className="m-6" />;
@@ -72,8 +125,15 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
       <Copy className="size-4" />
     </IconButton>
   );
-  const toggle = (k: string) => setShown((s) => ({ ...s, [k]: !s[k] }));
-  const secret = (k: string, value: string) => (shown[k] ? <span className="secret">{value}</span> : <span className="secret text-slate-400">••••••••••••</span>);
+  const secretRow = (label: string, field: string, secret: ItemSecret, display?: (v: string) => string, heading = label) => (
+    <RevealValue key={field} id={item.id} secret={secret} label={label.toLowerCase()}>
+      {(value, button) => (
+        <Row label={heading} actions={<>{button}{copyButton(field, label)}</>}>
+          {value === null ? masked : <span className="secret whitespace-pre-wrap">{display ? display(value) : value}</span>}
+        </Row>
+      )}
+    </RevealValue>
+  );
 
   const fail = (e: unknown) => toast(errorText(e), "error");
   const trash = async () => {
@@ -115,7 +175,7 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
   };
 
   return (
-    <div className="mx-auto max-w-2xl p-4 sm:p-6">
+    <div key={revision} className="mx-auto max-w-2xl p-4 sm:p-6">
       <div className="mb-4 flex items-start gap-2">
         <IconButton label="Back" onClick={onBack} className="md:hidden">
           <ArrowLeft className="size-5" />
@@ -152,23 +212,25 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
                 {fieldLabels[c.field] ?? c.field}: keeping the version from <b>{c.current.device}</b>. Other version:
               </p>
               {c.alternatives.map((a) => (
-                <div key={a.op} className="flex items-center gap-2 rounded-lg bg-white/70 px-3 py-2 dark:bg-slate-900/60">
-                  <span className="secret min-w-0 flex-1 truncate">{shown[`c-${a.op}`] ? a.value : "••••••••"}</span>
-                  <span className="shrink-0 text-xs text-slate-500">{a.device}</span>
-                  <IconButton label={shown[`c-${a.op}`] ? "Hide" : "Show"} onClick={() => toggle(`c-${a.op}`)}>
-                    {shown[`c-${a.op}`] ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                  </IconButton>
-                  <Button
-                    onClick={() =>
-                      api
-                        .resolveConflict(item.id, c.field, a.op)
-                        .then(() => (toast("Kept the other version"), load()))
-                        .catch((e) => toast(errorText(e), "error"))
-                    }
-                  >
-                    Use this
-                  </Button>
-                </div>
+                <RevealValue key={a.op} id={item.id} secret={{ kind: "conflict", field: c.field, op: a.op }} label="other version">
+                  {(value, button) => (
+                    <div className="flex items-center gap-2 rounded-lg bg-white/70 px-3 py-2 dark:bg-slate-900/60">
+                      <span className="secret min-w-0 flex-1 truncate">{value ?? masked}</span>
+                      <span className="shrink-0 text-xs text-slate-500">{a.device}</span>
+                      {button}
+                      <Button
+                        onClick={() =>
+                          api
+                            .resolveConflict(item.id, c.field, a.op)
+                            .then(() => (toast("Kept the other version"), load()))
+                            .catch(fail)
+                        }
+                      >
+                        Use this
+                      </Button>
+                    </div>
+                  )}
+                </RevealValue>
               ))}
             </div>
           ))}
@@ -181,24 +243,14 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
             {item.username}
           </Row>
         )}
-        {item.password && (
-          <Row
-            label="Password"
-            actions={
-              <>
-                <IconButton label={shown.password ? "Hide password" : "Show password"} onClick={() => toggle("password")}>
-                  {shown.password ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                </IconButton>
-                {copyButton("password", "Password")}
-              </>
-            }
-          >
-            {secret("password", item.password)}
-          </Row>
-        )}
-        {item.totp && (
-          <Row label="2FA code">
-            <TotpCode itemId={item.id} />
+        {item.hasPassword && secretRow("Password", "password", { kind: "password" })}
+        {item.hasTotp && (
+          <Row label="2FA code" actions={
+            <IconButton label={showCode ? "Hide 2FA code" : "Show 2FA code"} onClick={() => setShowCode((shown) => !shown)}>
+              {showCode ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </IconButton>
+          }>
+            {showCode ? <TotpCode itemId={item.id} /> : masked}
           </Row>
         )}
         {item.urls.map((u, i) => {
@@ -235,72 +287,25 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
         {item.card && (
           <>
             {item.card.holder && <Row label="Cardholder">{item.card.holder}</Row>}
-            {item.card.number && (
-              <Row
-                label={item.card.brand || "Card number"}
-                actions={
-                  <>
-                    <IconButton label={shown.card ? "Hide card number" : "Show card number"} onClick={() => toggle("card")}>
-                      {shown.card ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                    </IconButton>
-                    {copyButton("card.number", "Card number")}
-                  </>
-                }
-              >
-                {secret("card", item.card.number.replace(/(\d{4})(?=\d)/g, "$1 "))}
-              </Row>
-            )}
+            {item.card.hasNumber && secretRow("Card number", "card.number", { kind: "cardNumber" },
+              (value) => value.replace(/(\d{4})(?=\d)/g, "$1 "), item.card.brand || "Card number")}
             {(item.card.expMonth || item.card.expYear) && (
               <Row label="Expires">
                 {item.card.expMonth}/{item.card.expYear}
               </Row>
             )}
-            {item.card.cvv && (
-              <Row label="Security code" actions={copyButton("card.cvv", "Security code")}>
-                {secret("cvv", item.card.cvv)}
-              </Row>
-            )}
+            {item.card.hasCvv && secretRow("Security code", "card.cvv", { kind: "cardCvv" })}
           </>
         )}
-        {item.custom.map((f) => (
-          <Row
-            key={f.id}
-            label={f.label || "Field"}
-            actions={
-              <>
-                {f.hidden && (
-                  <IconButton label={shown[`f-${f.id}`] ? "Hide" : "Show"} onClick={() => toggle(`f-${f.id}`)}>
-                    {shown[`f-${f.id}`] ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                  </IconButton>
-                )}
-                {copyButton(`custom.${f.id}`, f.label || "Value")}
-              </>
-            }
-          >
-            {f.hidden ? secret(`f-${f.id}`, f.value) : f.value}
+        {item.custom.map((f) => f.hidden && f.hasValue ? (
+          secretRow(f.label || "Field", `custom.${f.id}`, { kind: "custom", id: f.id })
+        ) : (
+          <Row key={f.id} label={f.label || "Field"} actions={f.hasValue && copyButton(`custom.${f.id}`, f.label || "Value")}>
+            {f.value}
           </Row>
         ))}
-        {item.notes &&
-          (item.kind === "note" ? (
-            <Row
-              label="Notes"
-              actions={
-                <>
-                  <IconButton label={shown.notes ? "Hide note" : "Show note"} onClick={() => toggle("notes")}>
-                    {shown.notes ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                  </IconButton>
-                  {copyButton("notes", "Note")}
-                </>
-              }
-            >
-              {shown.notes ? <p className="whitespace-pre-wrap">{item.notes}</p> : <span className="secret text-slate-400">••••••••••••</span>}
-            </Row>
-          ) : (
-            <Row label="Notes">
-              <p className="whitespace-pre-wrap">{item.notes}</p>
-            </Row>
-          ))}
-        {!item.username && !item.password && !item.notes && !item.urls.length && !item.card && !item.passkey && !item.custom.length && (
+        {item.hasNotes && secretRow("Notes", "notes", { kind: "notes" })}
+        {!item.username && !item.hasPassword && !item.hasTotp && !item.hasNotes && !item.urls.length && !item.card && !item.passkey && !item.custom.length && (
           <p className="py-6 text-center text-sm text-slate-500">No details yet.</p>
         )}
       </div>
@@ -312,16 +317,18 @@ export function ItemDetail({ id, onEdit, onBack, onGone }: { id: string; onEdit:
           </button>
           {showHistory && (
             <ul className="mt-2 space-y-1 rounded-xl bg-white p-2 text-sm ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-800">
-              {item.passwordHistory.map((h, i) => (
-                <li key={i} className="flex items-center gap-2 rounded-lg px-2 py-1.5">
-                  <span className="secret min-w-0 flex-1 truncate">{shown[`h-${i}`] ? h.value : "••••••••"}</span>
-                  <span className="shrink-0 text-xs text-slate-500">
-                    {formatDate(h.setMs)} · {h.device}
-                  </span>
-                  <IconButton label={shown[`h-${i}`] ? "Hide" : "Show"} onClick={() => toggle(`h-${i}`)}>
-                    {shown[`h-${i}`] ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                  </IconButton>
-                </li>
+              {item.passwordHistory.map((h) => (
+                <RevealValue key={h.op} id={item.id} secret={{ kind: "passwordHistory", op: h.op }} label="past password">
+                  {(value, button) => (
+                    <li className="flex items-center gap-2 rounded-lg px-2 py-1.5">
+                      <span className="secret min-w-0 flex-1 truncate">{value ?? masked}</span>
+                      <span className="shrink-0 text-xs text-slate-500">
+                        {formatDate(h.setMs)} · {h.device}
+                      </span>
+                      {button}
+                    </li>
+                  )}
+                </RevealValue>
               ))}
             </ul>
           )}
