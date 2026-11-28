@@ -2,7 +2,7 @@
 
 All notable changes to LocalPass. Generated from commit messages (Conventional Commits) by git-cliff.
 
-## Unreleased
+## 0.4.0 - 2026-11-28
 
 ### Added
 - **recovery:** Commands, app reactions and CLI (9.2 task 3c-1)
@@ -11,6 +11,7 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 
 ### Documentation
 - Record v0.3.0 release and artifact verification
+- Clarify the v0.4.0 release decision
 
 
 ### Fixed
@@ -22,6 +23,17 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 - **e2e:** Vault recovery in the running app (9.2 task 3d)
 - **e2e:** Close the panel reliably in run.ts 5b; handoff for a new session
 - **e2e:** Wait for the closed panel in passkeys.ts step 2
+- Verify passkey sign-ins before and after vault replacement (9.8)
+- **e2e:** Update harnesses for protocol 2 and save the real browser keys (9.8)
+- Prepare v0.4.0 (9.8)
+- **e2e:** Fix the Windows browser disconnect check
+- **windows:** Compare canonical ACL descriptors
+
+
+### Other
+- Merge pull request #3 from testapp00001/phase9/audit-remediation
+
+Phase 9 audit remediation and LocalPass 0.4.0
 
 
 ### Security
@@ -42,7 +54,8 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 - Redact routine logs (9.6)
 - Bound LAN discovery and outbound sync (9.6)
 - Minimize app secret exposure and bind file selections (9.7)
-- Apply the same membership proof limits during pairing and sync
+- Count the genesis record in pairing proofs (9.8)
+- **deps:** Update cookie and url to patched releases
 
 
 ## 0.3.0 - 2026-11-15
