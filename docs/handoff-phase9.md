@@ -37,6 +37,8 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 - (b) `extension/e2e/app.ts` now saves and restores the real Chrome and Edge native-messaging keys (`extension/e2e/regkeys.ts`: `reg export` of each key, `reg delete /f` plus `reg import` to restore, also on exit, SIGINT, SIGTERM and SIGBREAK; it deletes both keys for the run, so the owner's real browser extensions cannot reach LocalPass until the run ends; the export folder's path is printed at the start and kept if an import fails). Verified only by `extension/test/regkeys.test.ts` (5 cases on throwaway `HKCU` keys; extension suite 523 pass, 0 fail; `tsc --noEmit` clean); `e2e/app.ts` itself has not been run since this change.
 - (c) v0.4.0 is not tagged or published until the owner has run the device checks below. A local commit without a push is allowed.
 
+**Owner decision (2026-11-28).** The owner approved publishing v0.4.0 with the remaining device checks open. The Chrome end-to-end run passed. Items 2–9 below remain pending and their results can be recorded as they are run.
+
 **Pending platform checks:**
 - Linux desktop logind lock and sleep, plus the real app's interactive master-password verification dialog. The Linux broker and native helper passed the browser suites in Fedora WSL.
 - 9.4c: the header's left cut of a long host (CSS `direction: rtl` box around a `<bdi dir=ltr>`) has not been looked at on a real screen; a right-to-left label in a real panel neither.
@@ -47,8 +49,9 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 - The real Windows passkey provider package.
 - Devices on this build do not sync or pair with builds before protocol 2 (0.3.0 and earlier): by design, needs coordinated upgrades.
 
-**Device check list for v0.4.0 (2026-11-27, none of these has run):**
+**Device check list for v0.4.0**
 1. Windows PC: `bun run e2e/app.ts` (needs `cargo build -p localpass --features custom-protocol`; it removes and restores the real Chrome/Edge keys; check that the last step prints "the Chrome and Edge keys are back as they were").
+   **Passed on 2026-11-28.** The owner reported that the full Chrome run passed after the Disconnect button selector was corrected. The first run also confirmed both registry keys were restored.
 2. Windows PC: manual steps of 9.3a and 9.3b (Win+L, sleep, Hello from the browser, clipboard on quit, pipe squatting by another account).
 3. Windows PC: Windows Hello re-enrolment after a recovery, and the phone-width layout of the recovery screens.
 4. Windows PC: installer upgrade and the real Windows passkey provider package (plan section 4: Hello, Chrome/Edge, provider integration/cache, cancellation, suspend/session locking); `app/scripts/smoke-installer.ps1` is the installer smoke test.
@@ -57,7 +60,7 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 7. Android phone (Galaxy A54 section, "9.5c-2 Android frame fixture"): Edge autofill, per-frame structure evidence, screen-off state with only the credential service running, runtime backup and device transfer (`<cross-platform-transfer>`).
 8. Android phone (plan section 4): same-site forms, cross-site frames, save/fill, passkeys, biometrics and cold start.
 9. Two machines: a real LAN sync and recovery, with the 9.2.3d phone walkthrough.
-Results go into this handoff (a date and pass/fail per item) before v0.4.0 is tagged.
+Record the date and pass/fail result for each device check as it is run.
 
 **Working rules:** coding is done by agents (Opus at medium effort or Sonnet at high, at most two at once, one task each; CLAUDE.md "Working with agents"); the main session plans, briefs and verifies every result against the code and re-runs the checks. No commit or push unless the user asks. Never touch the owner's real browser profiles, installed LocalPass, real profile/data dir or registry keys (e2e suites use throwaway profiles; see b above).
 

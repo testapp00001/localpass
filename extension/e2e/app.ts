@@ -245,14 +245,20 @@ try {
   const lockedMenu = await panelShows(await lockedPanel, /locked/);
   check("a locked app is reported in the panel", lockedMenu.includes("locked"), lockedMenu);
 
-  // Disconnecting in Settings locks the browser out.
+  // Disconnect the paired browser in Settings and wait for the list to refresh.
   await invoke("unlock", { password: "end to end master password" });
   await waitForText(ui, "Local site");
   await clickButton(ui, "Settings");
   await waitForText(ui, "Connected browsers");
-  await (await ui.eval<boolean>(`(() => { const b = document.querySelector('button[aria-label="Disconnect"]'); if (!b) return false; b.click(); return true; })()`));
-  await sleep(500);
-  check("disconnecting removes the browser from the list", (await text(ui)).includes("None yet"));
+  const clickedDisconnect = await ui.eval<boolean>(`(() => {
+    const button = document.querySelector('button[aria-label^="Disconnect "]:not(:disabled)');
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  if (!clickedDisconnect) throw new Error("the connected browser has no enabled Disconnect button");
+  await waitForText(ui, "None yet.");
+  check("disconnecting removes the browser from the list", true);
 
   // Remove the registration through Settings.
   await clickButton(ui, "Remove");
