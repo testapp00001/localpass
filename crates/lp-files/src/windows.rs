@@ -376,11 +376,15 @@ fn replacement_keeps_only_the_current_users_access() {
     std::fs::write(&path, b"old").unwrap();
     crate::write(&path, b"secret").unwrap();
     let file = File::open(path).unwrap();
-    let mut descriptor = null_mut();
-    let mut text = null_mut();
-    let mut len = 0;
-    // SAFETY: GetSecurityInfo and the conversion both allocate their output buffers.
-    let sddl = unsafe {
+    let sid = current_user_sid().unwrap();
+    let expected_sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: the expected SDDL is NUL-terminated. Both APIs allocate the descriptors,
+    // and the string conversion allocates a NUL-terminated buffer whose length it returns.
+    let [actual, expected] = unsafe {
+        let mut actual_descriptor = null_mut();
         assert_eq!(
             GetSecurityInfo(
                 file.as_raw_handle(),
@@ -390,24 +394,41 @@ fn replacement_keeps_only_the_current_users_access() {
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                &mut descriptor
+                &mut actual_descriptor
             ),
             0,
         );
-        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
+        let mut expected_descriptor = null_mut();
+        win_result(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            expected_sddl.as_ptr(),
             1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            &mut len,
-        );
-        LocalFree(descriptor);
-        win_result(ok).unwrap();
-        let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize - 1));
-        LocalFree(text.cast());
-        sddl
+            &mut expected_descriptor,
+            null_mut(),
+        ))
+        .unwrap();
+
+        // Windows can abbreviate a SID when formatting SDDL, for example as LA for the
+        // built-in local Administrator. Format the actual and expected descriptors alike.
+        [actual_descriptor, expected_descriptor].map(|descriptor| {
+            let mut text = null_mut();
+            let mut len = 0;
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            );
+            LocalFree(descriptor);
+            win_result(ok).unwrap();
+            let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize - 1));
+            LocalFree(text.cast());
+            sddl
+        })
     };
-    let sid = current_user_sid().unwrap();
-    assert!(sddl.starts_with("D:P"));
-    assert_eq!(&sddl[sddl.find('(').unwrap()..], format!("(A;;FA;;;{sid})"));
+    assert!(actual.starts_with("D:P"));
+    assert_eq!(
+        &actual[actual.find('(').unwrap()..],
+        &expected[expected.find('(').unwrap()..]
+    );
 }
