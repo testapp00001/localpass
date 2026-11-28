@@ -5,7 +5,7 @@ Historical evidence: [original audit report](../audit/REPORT.md), commit `742c89
 
 ## Resume here
 
-**Continue with 9.8.** Release preparation and the source review are recorded under [9.8 integration and release preparation](#98-integration-and-release-preparation-2026-11-22). As of 2026-11-27 the Fedora RPM is built and the four-file checksum manifest is complete; the decisions (a), (b) and (c) were made on 2026-11-27 (see "Owner decisions (2026-11-27)" below) and only the device checks remain open. Carry forward the outstanding platform verification listed below.
+**Continue with 9.8.** The [integration results](#98-integration-and-release-preparation-2026-11-22) cover the source review and the four local packages. On 2026-11-28 the owner reported a passing Chrome end-to-end run and approved publication with device checks 2–9 open. Merge Phase 9 after GitHub CI passes, cut v0.4.0 from `main`, and verify the official draft packages before publishing.
 
 This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9/audit-remediation`. **9.0–9.7 are complete in code.** The device matrix remains open.
 
@@ -34,8 +34,8 @@ This checkpoint was prepared on 2026-11-22 on the Windows laptop, branch `phase9
 
 **Owner decisions (2026-11-27):**
 - (a) Double Windows Hello: keep two Hellos, no code change. It stays as built and tested, and the passkey check always follows a screen that names the site.
-- (b) `extension/e2e/app.ts` now saves and restores the real Chrome and Edge native-messaging keys (`extension/e2e/regkeys.ts`: `reg export` of each key, `reg delete /f` plus `reg import` to restore, also on exit, SIGINT, SIGTERM and SIGBREAK; it deletes both keys for the run, so the owner's real browser extensions cannot reach LocalPass until the run ends; the export folder's path is printed at the start and kept if an import fails). Verified only by `extension/test/regkeys.test.ts` (5 cases on throwaway `HKCU` keys; extension suite 523 pass, 0 fail; `tsc --noEmit` clean); `e2e/app.ts` itself has not been run since this change.
-- (c) v0.4.0 is not tagged or published until the owner has run the device checks below. A local commit without a push is allowed.
+- (b) `extension/e2e/app.ts` now saves and restores the real Chrome and Edge native-messaging keys (`extension/e2e/regkeys.ts`: `reg export` of each key, `reg delete /f` plus `reg import` to restore, also on exit, SIGINT, SIGTERM and SIGBREAK; it deletes both keys for the run, so the owner's real browser extensions cannot reach LocalPass until the run ends; the export folder's path is printed at the start and kept if an import fails). At this checkpoint, verification covered five cases on throwaway `HKCU` keys in `extension/test/regkeys.test.ts`. The extension suite had 523 passes and zero failures, and `tsc --noEmit` passed. The full app run followed on 2026-11-28.
+- (c) The owner deferred tagging and publication until the device checks below were complete. The 2026-11-28 decision supersedes this gate.
 
 **Owner decision (2026-11-28).** The owner approved publishing v0.4.0 with the remaining device checks open. The Chrome end-to-end run passed. Items 2–9 below remain pending and their results can be recorded as they are run.
 
@@ -818,7 +818,7 @@ Builds and logs are under the ignored `target/phase9-8/` directory on Windows. T
 
 `SHA256SUMS.txt` lists four files (installer, RPM, universal APK, extension ZIP) and every hash matches its file. `stage-release-artifacts.ps1` writes it with CRLF line endings, so on Linux verify it with `tr -d '\r' < SHA256SUMS.txt | sha256sum -c -`. The Fedora build copy matches the shipping source of the working tree; it lacks only `extension/e2e/adb.ts`, `extension/e2e/android-release.ts` and five lines of this handoff, none of which ship.
 
-The release is still a local draft: nothing is committed, pushed, tagged or published. Commit, push and tag only when the user asks. The device and assisted checks in "Pending platform checks" and open decisions (a) and (b) are unchanged and still open.
+These local packages were prepared before the official release workflow ran. See "Resume here" for the current release decision and device checklist.
 
 ## Checks
 

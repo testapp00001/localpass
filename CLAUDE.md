@@ -6,7 +6,7 @@ LocalPass is a fully local password manager. The vault lives only on the user's 
 
 ## Current work
 
-**Phase 9 is the active approved work.** Start at “Resume here” in `docs/handoff-phase9.md` and use the approved plan in `docs/plans/2026-11-16-phase9-audit-remediation.md`. Phase 9.8 covers integration, release preparation and the remaining device checks. v0.4.0 is not tagged or published until the owner has run the device checks (owner's decision of 2026-11-27, list in the handoff).
+**Phase 9 is the active approved work.** Start at “Resume here” in `docs/handoff-phase9.md` and use the approved plan in `docs/plans/2026-11-16-phase9-audit-remediation.md`. Phase 9.8 covers integration, release preparation and the remaining device checks. On 2026-11-28 the owner approved publishing v0.4.0 with the remaining device checks open. The handoff tracks those checks.
 
 Phases 0-4 (shared core, browser extension, passkeys, Android provider, Windows system passkey
 provider) are done. Phase 5 (hardening and release builds) is in progress: 5.1 (property tests),
